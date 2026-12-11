@@ -3,9 +3,9 @@
 
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
+use ccm::Ccm;
 use ccm::aead::AeadInPlace;
 use ccm::consts::{U8, U13};
-use ccm::Ccm;
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
@@ -180,14 +180,28 @@ pub fn parse_gtk_kde(key_data: &[u8]) -> Option<(u8, [u8; 16])> {
 /// `group_cipher` should match the AP's advertised Group Data Cipher Suite (usually `CIPHER_CCMP`).
 pub fn build_rsn_ie(group_cipher: [u8; 4]) -> [u8; 22] {
     [
-        0x30, 0x14, // Element ID = 48 (RSN), Length = 20
-        0x01, 0x00, // Version = 1
-        group_cipher[0], group_cipher[1], group_cipher[2], group_cipher[3], // Group Cipher
-        0x01, 0x00, // Pairwise Cipher Suite Count = 1
-        0x00, 0x0F, 0xAC, 0x04, // Pairwise Cipher = CCMP-128
-        0x01, 0x00, // AKM Suite Count = 1
-        0x00, 0x0F, 0xAC, 0x02, // AKM = PSK
-        0x00, 0x00, // RSN Capabilities
+        0x30,
+        0x14, // Element ID = 48 (RSN), Length = 20
+        0x01,
+        0x00, // Version = 1
+        group_cipher[0],
+        group_cipher[1],
+        group_cipher[2],
+        group_cipher[3], // Group Cipher
+        0x01,
+        0x00, // Pairwise Cipher Suite Count = 1
+        0x00,
+        0x0F,
+        0xAC,
+        0x04, // Pairwise Cipher = CCMP-128
+        0x01,
+        0x00, // AKM Suite Count = 1
+        0x00,
+        0x0F,
+        0xAC,
+        0x02, // AKM = PSK
+        0x00,
+        0x00, // RSN Capabilities
     ]
 }
 
@@ -196,9 +210,17 @@ pub fn build_rsn_ie(group_cipher: [u8; 4]) -> [u8; 22] {
 pub struct CcmpSession {
     tk: [u8; 16],
     tx_pn: u64,
-    rx_ptk_pn: u64,
+    rx_ptk_pn: [u64; 17],
     gtk: Option<(u8, [u8; 16])>,
-    rx_gtk_pn: u64,
+    rx_gtk_pn: [u64; 17],
+}
+
+/// Authenticated but not yet released from the RX reorder window.
+#[derive(Clone, Copy)]
+pub(crate) struct RxPn {
+    group: bool,
+    queue: usize,
+    pn: u64,
 }
 
 impl CcmpSession {
@@ -207,9 +229,9 @@ impl CcmpSession {
         Self {
             tk,
             tx_pn: 0,
-            rx_ptk_pn: 0,
+            rx_ptk_pn: [0; 17],
             gtk,
-            rx_gtk_pn: 0,
+            rx_gtk_pn: [0; 17],
         }
     }
 
@@ -332,7 +354,7 @@ impl CcmpSession {
         mpdu: &[u8],
         out: &mut [u8],
         hw_aes: Option<&mut crate::crypto::Aes<'_>>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, RxPn)> {
         if mpdu.len() < 24 + 8 + 8 {
             return None;
         }
@@ -354,15 +376,20 @@ impl CcmpSession {
             | (u64::from(ccmp[6]) << 32)
             | (u64::from(ccmp[7]) << 40);
 
+        let queue = if is_qos {
+            usize::from(mpdu[24] & 15)
+        } else {
+            16
+        };
         let is_group = (mpdu[4] & 1) != 0;
         let key = if is_group {
             let (gtk_id, gtk) = self.gtk?;
-            if key_id != gtk_id || pn <= self.rx_gtk_pn {
+            if key_id != gtk_id || pn <= self.rx_gtk_pn[queue] {
                 return None;
             }
             gtk
         } else {
-            if key_id != 0 || pn <= self.rx_ptk_pn {
+            if key_id != 0 || pn <= self.rx_ptk_pn[queue] {
                 return None;
             }
             self.tk
@@ -403,11 +430,29 @@ impl CcmpSession {
                 .ok()?;
         }
 
-        if is_group {
-            self.rx_gtk_pn = pn;
+        Some((
+            ct_len,
+            RxPn {
+                group: is_group,
+                queue,
+                pn,
+            },
+        ))
+    }
+
+    // Arrival order may differ from sequence order. Only advance the replay
+    // counter on delivery, checking again against packets released meanwhile.
+    pub(crate) fn release(&mut self, packet: RxPn) -> Option<()> {
+        let counters = if packet.group {
+            &mut self.rx_gtk_pn
         } else {
-            self.rx_ptk_pn = pn;
+            &mut self.rx_ptk_pn
+        };
+        let last = &mut counters[packet.queue];
+        if packet.pn <= *last {
+            return None;
         }
-        Some(ct_len)
+        *last = packet.pn;
+        Some(())
     }
 }

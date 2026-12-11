@@ -1,0 +1,496 @@
+//! Immediate compressed Block Ack, with independent receive agreements.
+//! NXMAC sends the on-air ACKs. Only authenticated unicast data enters the
+//! software window. Sequence numbers are 12 bits; comparisons span < 2048.
+use super::{Error, RATE_6M_OFDM, Wifi, mtime_now_us, pac, rf};
+use crate::wifi_wpa2::{CcmpSession, RxPn};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+const WINDOW: usize = 8;
+// Vendor reorder timeout: 50 ms, in the same units as schedule_wake.
+const GAP_TICKS: u64 = embassy_time_driver::TICK_HZ.div_ceil(20);
+const BA_ENABLE: u32 = 0x80;
+const MAX_FRAME: usize = 1536;
+const HALF: u16 = 2048;
+const MASK: u16 = 4095;
+const WMM: [u8; 9] = [221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0];
+
+pub(super) static HE_RX: AtomicU32 = AtomicU32::new(0);
+pub(super) static HE_TX: AtomicU32 = AtomicU32::new(0);
+pub(super) static ACCEPTED: AtomicU32 = AtomicU32::new(0);
+pub(super) static RELEASED: AtomicU32 = AtomicU32::new(0);
+pub(super) static BUFFERED: AtomicU32 = AtomicU32::new(0);
+pub(super) static RECOVERED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+struct Packet {
+    seq: u16,
+    pn: RxPn,
+    len: usize,
+    arrived: u64,
+}
+type Payloads = [[u8; MAX_FRAME]; WINDOW];
+
+/// Caller-owned cached payload storage. Place this in a `StaticCell`, not
+/// on the E907 stack. No DMA engine accesses these authenticated frames.
+pub struct RxStorage([Payloads; 2]);
+
+impl RxStorage {
+    pub const fn new() -> Self {
+        Self([[[0; MAX_FRAME]; WINDOW]; 2])
+    }
+}
+
+// Reserve the first agreement for best effort. Some APs set up a
+// high-priority TID before sending any ordinary network traffic.
+#[derive(Default)]
+pub(super) struct Rx(Option<[Window; 2]>);
+
+impl Rx {
+    pub(super) fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+    pub(super) fn clear(&mut self) {
+        if let Some(windows) = &mut self.0 {
+            for w in windows {
+                w.clear();
+            }
+        }
+    }
+    fn candidate(&mut self, tid: u8) -> Option<&mut Window> {
+        let w = &mut self.0.as_mut()?[usize::from(tid != 0)];
+        w.agreement
+            .as_ref()
+            .is_none_or(|a| a.tid == tid)
+            .then_some(w)
+    }
+    pub(super) fn active(&mut self, tid: u8) -> Option<&mut Window> {
+        self.candidate(tid).filter(|w| w.agreement.is_some())
+    }
+    pub(super) fn pop(&mut self, session: &mut CcmpSession, out: &mut [u8]) -> Option<usize> {
+        self.0
+            .as_mut()?
+            .iter_mut()
+            .find_map(|w| w.pop(session, out))
+    }
+    pub(super) fn arm(&self, cx: &core::task::Context<'_>) {
+        if let Some(windows) = &self.0 {
+            for w in windows {
+                w.arm(cx);
+            }
+        }
+    }
+}
+impl Default for RxStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+struct Agreement {
+    tid: u8,
+    token: u8,
+    size: u16,
+    head: u16,
+    // Number of positions to retire, including gaps, after BAR/window advance.
+    advance: u16,
+}
+
+enum Transition {
+    Steady,
+    DrainThen(Option<Agreement>),
+}
+
+pub(super) struct Window {
+    agreement: Option<Agreement>,
+    transition: Transition,
+    slots: [Option<Packet>; WINDOW],
+    data: &'static mut Payloads,
+}
+
+impl Window {
+    fn new(data: &'static mut Payloads) -> Self {
+        Self {
+            agreement: None,
+            transition: Transition::Steady,
+            slots: [None; WINDOW],
+            data,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.agreement = None;
+        self.transition = Transition::Steady;
+        self.slots.fill(None);
+    }
+
+    // DELBA and renegotiation must deliver already acknowledged packets.
+    // poll_rx_ethernet drains ready packets before taking another descriptor.
+    fn replace(&mut self, next: Option<Agreement>) {
+        if self.slots.iter().all(Option::is_none) {
+            self.agreement = next;
+            self.transition = Transition::Steady;
+        } else {
+            self.transition = Transition::DrainThen(next);
+        }
+    }
+
+    pub(super) fn insert(&mut self, seq: u16, pn: RxPn, frame: &[u8]) {
+        let Some(a) = &mut self.agreement else { return };
+        let distance = seq.wrapping_sub(a.head) & MASK;
+        if distance >= HALF
+            || frame.len() > MAX_FRAME
+            || self.slots.iter().flatten().any(|p| p.seq == seq)
+        {
+            return;
+        }
+        // Pop all ready packets before taking another MPDU from the ring.
+        // There can be at most size-1 packets waiting behind a hole.
+        let Some(index) = self.slots.iter().position(Option::is_none) else {
+            return;
+        };
+        self.data[index][..frame.len()].copy_from_slice(frame);
+        self.slots[index] = Some(Packet {
+            seq,
+            pn,
+            len: frame.len(),
+            arrived: embassy_time_driver::now(),
+        });
+        if distance != 0 {
+            BUFFERED.fetch_add(1, Relaxed);
+        } else if self.slots.iter().flatten().count() > 1 {
+            RECOVERED.fetch_add(1, Relaxed);
+        }
+        a.advance = a.advance.max((distance + 1).saturating_sub(a.size));
+    }
+
+    pub(super) fn pop(&mut self, session: &mut CcmpSession, out: &mut [u8]) -> Option<usize> {
+        let a = self.agreement.as_mut()?;
+        let now = embassy_time_driver::now();
+        loop {
+            let mut first = None;
+            let mut gap = HALF;
+            for (index, slot) in self.slots.iter().enumerate() {
+                if let Some(p) = slot {
+                    let d = p.seq.wrapping_sub(a.head) & MASK;
+                    if now.wrapping_sub(p.arrived) >= GAP_TICKS
+                        || matches!(self.transition, Transition::DrainThen(_))
+                    {
+                        a.advance = a.advance.max(d);
+                    }
+                    if d < gap {
+                        gap = d;
+                        first = Some(index);
+                    }
+                }
+            }
+            if first.is_none()
+                && let Transition::DrainThen(next) =
+                    core::mem::replace(&mut self.transition, Transition::Steady)
+            {
+                self.agreement = next;
+                return None;
+            }
+            let skip = gap.min(a.advance);
+            a.head = (a.head + skip) & MASK;
+            a.advance -= skip;
+            if gap > skip {
+                return None;
+            }
+            let index = first?;
+            let p = self.slots[index].take()?;
+            a.head = (a.head + 1) & MASK;
+            a.advance = a.advance.saturating_sub(1);
+            // An undersized caller buffer drops this MSDU, as for non-BA
+            // traffic. Keep draining before taking another RX descriptor.
+            if p.len <= out.len() && session.release(p.pn).is_some() {
+                out[..p.len].copy_from_slice(&self.data[index][..p.len]);
+                RELEASED.fetch_add(1, Relaxed);
+                return Some(p.len);
+            }
+        }
+    }
+
+    pub(super) fn arm(&self, cx: &core::task::Context<'_>) {
+        if let Some(oldest) = self.slots.iter().flatten().map(|p| p.arrived).min() {
+            embassy_time_driver::schedule_wake(oldest.saturating_add(GAP_TICKS), cx.waker());
+        }
+    }
+}
+
+pub(super) fn capabilities(out: &mut [u8]) -> usize {
+    // HT20, disabled SM power save, 8 KiB A-MPDU, 16 us spacing,
+    // one stream, MCS 0..7, identical TX/RX sets.
+    out[..28].fill(0);
+    out[..6].copy_from_slice(&[45, 26, 12, 0, 0x1c, 255]);
+    out[17] = 1;
+    let mut end = 28;
+    #[cfg(feature = "wifi-he")]
+    if rf::mmio_read(0x24c0_0000) & (1 << 30) != 0 {
+        // Extension ID 35, six HE MAC and eleven HE PHY octets, then
+        // RX/TX <=80 MHz maps: one spatial stream at MCS 0..7, 20 MHz only.
+        let he = &mut out[end..end + 24];
+        he.fill(0);
+        he[..3].copy_from_slice(&[255, 22, 35]);
+        // Match the local HDMCONFIG LDPC bit used by phy_init.
+        he[10] = 0x40 | ((((rf::mmio_read(0x24c0_0000) >> 21) & 1) as u8) << 5);
+        he[18] = 0x80; // nominal packet padding: 16 us
+        he[20..].copy_from_slice(&[0xfc, 0xff, 0xfc, 0xff]);
+        end += 24;
+    }
+    out[end..end + WMM.len()].copy_from_slice(&WMM);
+    end += WMM.len();
+    end
+}
+
+/// BSS Color Information from the HE Operation element.
+#[cfg(feature = "wifi-he")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BssColor {
+    Disabled,
+    Enabled { color: u8, partial: bool },
+}
+
+#[cfg(feature = "wifi-he")]
+impl BssColor {
+    fn decode(info: u8) -> Self {
+        if info & 0x80 != 0 {
+            Self::Disabled
+        } else {
+            Self::Enabled {
+                color: info & 63,
+                partial: info & 64 != 0,
+            }
+        }
+    }
+
+    fn register(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::Enabled { color, partial } => {
+                0x100 | (u32::from(partial) << 9) | u32::from(color)
+            }
+        }
+    }
+}
+
+/// PHY family agreed upon during association.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Mode {
+    Legacy,
+    Ht20,
+    #[cfg(feature = "wifi-he")]
+    He20 {
+        color: BssColor,
+        short_gi: bool,
+    },
+}
+
+pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
+    #[cfg(feature = "wifi-he")]
+    let (mut he, mut operation) = (None, None);
+    let (mut ht, mut wmm) = (false, false);
+    while let [id, n, rest @ ..] = ies {
+        let Some((ie, tail)) = rest.split_at_checked(*n as usize) else {
+            break;
+        };
+        match *id {
+            #[cfg(feature = "wifi-he")]
+            255 if ie.len() >= 22 && ie[0] == 35 && ie[18] & 3 != 3 && ie[20] & 3 != 3 => {
+                he = Some(ie[8] & 0x40 != 0)
+            }
+            #[cfg(feature = "wifi-he")]
+            255 if ie.len() >= 7 && ie[0] == 36 => {
+                // No mandatory TWT or basic rates above our 1SS MCS0..7 map.
+                let basic = u16::from_le_bytes([ie[5], ie[6]]);
+                if ie[1] & 8 == 0 && basic == 0xfffc {
+                    operation = Some(BssColor::decode(ie[4]));
+                }
+            }
+            45 if ie.len() == 26 => ht = ie[3] & 128 != 0,
+            221 if ie.len() == 24 && ie.starts_with(&[0, 0x50, 0xf2, 2, 1, 1]) => wmm = true,
+            _ => (),
+        }
+        ies = tail;
+    }
+    if !ht || !wmm {
+        return Mode::Legacy;
+    }
+    #[cfg(feature = "wifi-he")]
+    if let (Some(short_gi), Some(color)) = (he, operation)
+        && rf::mmio_read(0x24c0_0000) & (1 << 30) != 0
+    {
+        return Mode::He20 { color, short_gi };
+    }
+    Mode::Ht20
+}
+
+impl Wifi<'_> {
+    /// Negotiated PHY family, independent of the rate used for a retry.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Request HT20 and WMM on the next WPA2 association. Without storage
+    /// the station stays in legacy mode and never accepts Block Ack.
+    pub fn with_rx_window(mut self, storage: &'static mut RxStorage) -> Self {
+        let [best_effort, other] = &mut storage.0;
+        self.ba = Rx(Some([Window::new(best_effort), Window::new(other)]));
+        self
+    }
+
+    // mm_sta_add -> mm_sec_machwaddr_wr: station 0, VIF 0, address-only
+    // match in slot 8. This enables peer recognition for automatic BA.
+    // Leave cipher selection empty: CCMP still runs on SEC_ENG.
+    pub(super) fn register_peer(&self, aid: u16, _mode: Mode) -> Result<(), Error> {
+        if !(1..=2007).contains(&aid) {
+            return Err(Error::ConnectFailed);
+        }
+        if let Err(e) = Self::write_peer(Some(self.bssid)) {
+            let _ = Self::write_peer(None);
+            return Err(e);
+        }
+        #[cfg(feature = "wifi-he")]
+        if let Mode::He20 { color, .. } = _mode {
+            // me_build_bss_color_reg / mm_set_bss_color_req_handler.
+            rf::mmio_write(0x24b0_0034, color.register());
+            // phy_set_aid: accept the assigned and broadcast user IDs.
+            rf::mmio_write(0x24c0_08c0, u32::from(aid));
+            rf::mmio_write(0x24c0_08c4, 0);
+            rf::mmio_write(0x24c0_08c8, 0x7ff);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset_link(&mut self) {
+        self.ba.clear();
+        if self.mode != Mode::Legacy {
+            pac::WIFI.mac_cntrl_2().modify(|v| *v &= !BA_ENABLE);
+            #[cfg(feature = "wifi-he")]
+            if matches!(self.mode, Mode::He20 { .. }) {
+                rf::mmio_write(0x24b0_0034, 0);
+                rf::mmio_write(0x24c0_08c0, 0);
+            }
+            let _ = Self::write_peer(None);
+        }
+        self.mode = Mode::Legacy;
+        self.ccmp = None;
+        self.associated = false;
+    }
+
+    fn write_peer(peer: Option<[u8; 6]>) -> Result<(), Error> {
+        Self::wait_peer_idle()?;
+        let (lo, hi, command) = match peer {
+            Some([a, b, c, d, e, f]) => (
+                u32::from_le_bytes([a, b, c, d]),
+                u16::from_le_bytes([e, f]) as u32,
+                0x4008_0002,
+            ),
+            None => (u32::MAX, u32::MAX, 0x4008_0000),
+        };
+        rf::mmio_write(0x24b0_00bc, lo);
+        rf::mmio_write(0x24b0_00c0, hi);
+        for offset in [0xac, 0xb0, 0xb4, 0xb8, 0xc8, 0xcc, 0xd0, 0xd4] {
+            rf::mmio_write(0x24b0_0000 + offset, 0);
+        }
+        rf::mmio_write(0x24b0_00c4, command);
+        Self::wait_peer_idle()
+    }
+
+    fn wait_peer_idle() -> Result<(), Error> {
+        let start = mtime_now_us();
+        while rf::mmio_read(0x24b0_00c4) & 0x4000_0000 != 0 {
+            if mtime_now_us().wrapping_sub(start) > 10000 {
+                return Err(Error::ConnectFailed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn block_ack(&mut self, frame: &[u8]) {
+        if self.mode == Mode::Legacy
+            || frame.len() < 20
+            || frame[4..10] != self.mac
+            || frame[10..16] != self.bssid
+        {
+            return;
+        }
+        if frame[0] == 0x84 && frame[16] & 0x1e == 4 {
+            let tid = frame[17] >> 4;
+            if let Some(a) = self.ba.active(tid).and_then(|w| w.agreement.as_mut()) {
+                let ssn = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
+                let d = ssn.wrapping_sub(a.head) & MASK;
+                if d < HALF {
+                    a.advance = a.advance.max(d);
+                }
+            }
+            return;
+        }
+        if frame.len() < 30
+            || frame[0] != 0xd0
+            || frame[1] & 0x47 != 0
+            || frame[16..22] != self.bssid
+            || frame[24] != 3
+        {
+            return;
+        }
+        if frame[25] == 2
+            && frame[27] & 8 != 0
+            && let Some(w) = self.ba.active(frame[27] >> 4)
+        {
+            w.replace(None);
+            if !self.ba.0.as_ref().is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|w| w.agreement.is_some() && matches!(w.transition, Transition::Steady))
+            }) {
+                pac::WIFI.mac_cntrl_2().modify(|v| *v &= !BA_ENABLE);
+            }
+            return;
+        }
+        if frame[25] != 0 || frame.len() < 33 {
+            return;
+        }
+        let token = frame[26];
+        let params = u16::from_le_bytes([frame[27], frame[28]]);
+        let tid = ((params >> 2) & 15) as u8;
+        let size = match params >> 6 {
+            0 => WINDOW as u16,
+            n => n.min(WINDOW as u16),
+        };
+        let head = u16::from_le_bytes([frame[31], frame[32]]) >> 4;
+        let accept = self.associated
+            && self.ccmp.is_some()
+            && tid < 8
+            && params & 2 != 0
+            && self.ba.candidate(tid).is_some();
+        let mut rsp = [0; 33];
+        rsp[0] = 0xd0;
+        rsp[4..10].copy_from_slice(&self.bssid);
+        rsp[10..16].copy_from_slice(&self.mac);
+        rsp[16..22].copy_from_slice(&self.bssid);
+        rsp[22..24].copy_from_slice(&self.next_seq_ctrl());
+        rsp[24..29].copy_from_slice(&[3, 1, token, if accept { 0 } else { 37 }, 0]);
+        // Immediate BA only. Do not advertise A-MSDU support or inactivity timeout.
+        rsp[29..31].copy_from_slice(&((size << 6) | (params & 62)).to_le_bytes());
+        // The AP can start transmitting even if its ACK to our response is
+        // lost. Install before sending, but never rewind on a retry.
+        if accept
+            && let Some(w) = self.ba.candidate(tid)
+            && !w
+                .agreement
+                .as_ref()
+                .is_some_and(|a| a.token == token && frame[1] & 8 != 0)
+        {
+            pac::WIFI.mac_cntrl_2().modify(|v| *v |= BA_ENABLE);
+            w.replace(Some(Agreement {
+                tid,
+                token,
+                size,
+                head,
+                advance: 0,
+            }));
+            ACCEPTED.fetch_add(1, Relaxed);
+        }
+        let _ = self.send_raw_80211(&rsp, RATE_6M_OFDM);
+    }
+}

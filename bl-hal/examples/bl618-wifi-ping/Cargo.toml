@@ -8,6 +8,8 @@ license = "MIT OR Apache-2.0"
 
 [features]
 udp-bench = ["embassy-net/udp"]
+he = ["ht", "bl-hal/wifi-he"]
+ht = ["bl-hal/wifi-ht"]
 tcp-echo = ["embassy-net/tcp"]
 
 [dependencies]

@@ -82,7 +82,8 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
     // Let the host initiate the flow, so its UDP socket is ready before timing.
     loop {
         if let Ok((len, src)) = socket.recv_from(&mut packet).await
-            && src.endpoint == peer && &packet[..len] == b"start"
+            && src.endpoint == peer
+            && &packet[..len] == b"start"
         {
             break;
         }
@@ -126,7 +127,7 @@ extern "C" fn main() -> ! {
         core::arch::asm!(
             "fence",
             ".word 0x0030000b", // E907 dcache.ciall
-            "csrsi 0x7c1, 15", // MHCR: I-cache, D-cache, write-back, write-allocate
+            "csrsi 0x7c1, 15",  // MHCR: I-cache, D-cache, write-back, write-allocate
             "fence",
             "fence.i",
         );
@@ -153,7 +154,10 @@ async fn wifi_main(spawner: Spawner) {
     .unwrap();
 
     let mut line: String<160> = String::new();
-    let _ = writeln!(line, "\r\n=== bl-hal BL616/BL618 pure-Rust Wi-Fi DHCP + Ping ===\r");
+    let _ = writeln!(
+        line,
+        "\r\n=== bl-hal BL616/BL618 pure-Rust Wi-Fi DHCP + Ping ===\r"
+    );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
@@ -198,6 +202,13 @@ async fn wifi_main(spawner: Spawner) {
     }
 
     let mut wifi = Wifi::new(p.WIFI).expect("wifi init").with_hw_aes(parts.aes);
+    #[cfg(feature = "ht")]
+    {
+        use bl_hal::wifi::RxStorage;
+        static WINDOW: static_cell::ConstStaticCell<RxStorage> =
+            static_cell::ConstStaticCell::new(RxStorage::new());
+        wifi = wifi.with_rx_window(WINDOW.take());
+    }
     wifi.set_mac_address(mac);
     wifi.set_data_rate(RATE_54M_OFDM);
 
@@ -281,7 +292,13 @@ async fn wifi_main(spawner: Spawner) {
     let conn = if target_pass.is_empty() {
         wifi.connect_open(&ap, 5000)
     } else {
-        wifi.connect_wpa2_with_sha(&ap, target_pass.as_bytes(), snonce, Some(&mut parts.sha), 5000)
+        wifi.connect_wpa2_with_sha(
+            &ap,
+            target_pass.as_bytes(),
+            snonce,
+            Some(&mut parts.sha),
+            5000,
+        )
     };
 
     match conn {
@@ -291,7 +308,7 @@ async fn wifi_main(spawner: Spawner) {
             line.clear();
             let _ = writeln!(
                 line,
-                "Associated! AID={} ({}ms w/ HW SHA-1) null_keepalive_ack={} | starting DHCP (HW AES-CCM, 54M OFDM)...\r",
+                "Associated! AID={} ({}ms w/ HW SHA-1) null_keepalive_ack={} | starting DHCP (HW AES-CCM)...\r",
                 aid, conn_ms, null_ack
             );
             let _ = console.write_all(line.as_bytes()).await;
@@ -308,9 +325,16 @@ async fn wifi_main(spawner: Spawner) {
         }
     }
 
+    #[cfg(feature = "ht")]
+    {
+        line.clear();
+        let _ = writeln!(line, "PHY {:?}\r", wifi.mode());
+        let _ = console.write_all(line.as_bytes()).await;
+    }
     let driver = WifiNetDriver::new(wifi, Irqs);
     let config = NetConfig::dhcpv4(DhcpConfig::default());
-    let (stack, runner) = embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
+    let (stack, runner) =
+        embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
     spawner.spawn(net_task(runner).unwrap());
     #[cfg(feature = "tcp-echo")]
     spawner.spawn(echo_task(stack).unwrap());
@@ -343,6 +367,23 @@ async fn wifi_main(spawner: Spawner) {
     {
         stack.wait_config_up().await;
         let (sent, received) = bench(stack).await;
+        #[cfg(feature = "ht")]
+        {
+            let d = bl_hal::wifi::diagnostics();
+            line.clear();
+            let _ = writeln!(
+                line,
+                "BA accepted={} released={} buffered={} recovered={} ccmp_fail={} he_rx={} he_tx={}\r",
+                d.ba_accepted,
+                d.ba_released,
+                d.ba_buffered,
+                d.ba_recovered,
+                d.ccmp_fail,
+                d.he_rx,
+                d.he_tx
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+        }
         line.clear();
         let _ = writeln!(
             line,

@@ -42,6 +42,8 @@ embassy = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
 time-driver-mtime = ["embassy"]
 memory-x = ["bl-metapac/memory-x"]
 openthread = ["dep:openthread-driver"]
+wifi-he = ["wifi-ht"]
+wifi-ht = ["wifi-net", "embassy"]
 wifi-net = [
     "dep:embassy-net-driver",
     "dep:aes",
