@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "bl618-selftest"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bl-hal = { path = "../..", features = ["bl618", "memory-x"] }
+embassy-executor = { version = "0.10", features = ["platform-riscv32", "executor-thread"] }
+embassy-time = "0.5"
+embedded-hal = "1.0"
+embedded-io-async = "0.7"
+heapless = "0.9"
+panic-halt = "1.0"
+static_cell = "2.1"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = true
+opt-level = "s"
