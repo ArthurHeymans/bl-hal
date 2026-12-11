@@ -39,9 +39,11 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
     let host: core::net::Ipv4Addr = env!("UDP_PEER").parse().expect("UDP_PEER IPv4");
     let peer = embassy_net::IpEndpoint::new(host.into(), 5001);
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
-    let mut tx_meta = [PacketMetadata::EMPTY; 1];
+    // Keep multiple datagrams ready for a single smoltcp egress batch.
+    const BURST: usize = 6;
+    let mut tx_meta = [PacketMetadata::EMPTY; BURST];
     let mut rx = [0; SIZE * 4];
-    let mut tx = [0; SIZE];
+    let mut tx = [0; SIZE * BURST];
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     socket.bind(5001).unwrap();
     let mut packet = [0; SIZE];
