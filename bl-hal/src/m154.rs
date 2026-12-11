@@ -149,15 +149,14 @@ pub struct CalSummary {
 }
 
 // --- M154 interrupt status/enable bits (0x2C00_0020 / 0x2C00_0024 / 0x2C00_0030) ---
-// Verified against liblmac154_bl616.a (LMAC154_ISR):
-// - bit 19: RX done (filtered)
-// - bits 20..23: RX frame-type group interrupts
+// Verified against liblmac154_bl616.a (LMAC154_ISR / lmac154_init / lmac154_setRxFiltering):
+// - bit 19: RX filter-mismatch notification (not enabled by default)
+// - bits 20..23: RX passed-filter frame-type interrupts (Beacon, Data, Ack, Command)
 // - bit 24: RX raw / promiscuous
 // - bits 26..27: TX CSMA-CA failed
 // - bit 28: TX done
 // - bit 29: hardware auto-TX ACK done
 // - bit 31: TX aborted
-const INT_RX_DONE: u32 = 1 << 19;
 const INT_RX_GROUP: u32 = 0x00F0_0000; // bits 20..23
 const INT_RX_RAW: u32 = 1 << 24;
 const INT_TX_CSMA_FAIL: u32 = 0x0C00_0000; // bits 26..27
@@ -272,9 +271,7 @@ impl Handler<crate::interrupt::typelevel::M154_INT> for InterruptHandler {
         let status = regs.int_status().read();
         regs.int_clr().write_value(status);
 
-        if (status & (INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW)) != 0
-            && RX_ACTIVE.load(Ordering::Acquire)
-        {
+        if (status & (INT_RX_GROUP | INT_RX_RAW)) != 0 && RX_ACTIVE.load(Ordering::Acquire) {
             if let Some(frame) = read_rx_sram() {
                 unsafe {
                     (*RX_RING.0.get()).push(frame);
@@ -344,9 +341,7 @@ impl Drop for RxSession<'_, '_> {
             RX_ACTIVE.store(false, Ordering::Release);
             pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
             rx_off();
-            pac::M154
-                .int_clr()
-                .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+            pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
         });
     }
 }
@@ -404,7 +399,7 @@ impl<'d> Radio<'d, Blocking> {
         let timeout_syms = ms_to_symbols(timeout_ms);
         let res = loop {
             let st = pac::M154.int_status().read();
-            if (st & (INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW)) != 0 {
+            if (st & (INT_RX_GROUP | INT_RX_RAW)) != 0 {
                 pac::M154.int_clr().write_value(st);
                 if let Some(frame) = read_rx_sram() {
                     break Ok(frame);
@@ -491,9 +486,7 @@ impl<'d> Radio<'d, Async> {
     pub fn rx_session(&mut self) -> RxSession<'_, 'd> {
         critical_section::with(|_| {
             unsafe { (*RX_RING.0.get()).clear() };
-            pac::M154
-                .int_clr()
-                .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+            pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
             RX_ACTIVE.store(true, Ordering::Release);
             pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
             pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
@@ -525,9 +518,7 @@ impl<'d, M: Mode> Radio<'d, M> {
     /// Tune the radio to an IEEE 802.15.4 channel (`11..=26`).
     pub fn set_channel(&mut self, channel: Channel) {
         self.channel = channel;
-        let freq = channel.freq_mhz();
-        rf::config_channel(freq);
-        pac::M154.ctrl().modify(|w| w.set_freq_mhz(freq));
+        pac::M154.ctrl().modify(|w| w.set_freq_mhz(channel.freq_mhz()));
     }
 
     /// Set the 16-bit PAN ID used by hardware frame filtering.
@@ -540,6 +531,30 @@ impl<'d, M: Mode> Radio<'d, M> {
         pac::M154
             .pan_short()
             .modify(|w| w.set_short_addr(short_addr));
+    }
+
+    /// Set the 64-bit IEEE extended address used by hardware frame filtering.
+    pub fn set_ext_addr(&mut self, ext_addr: u64) {
+        let m = pac::M154;
+        let lo = ext_addr as u32;
+        let hi = (ext_addr >> 32) as u32;
+        m.ext_addr_lo().write_value(lo);
+        m.ext_addr_hi().write_value(hi);
+        if (m.rx_filter().read() & (1 << 12)) == 0 {
+            m.ext_addr2_lo().write_value(lo);
+            m.ext_addr2_hi().write_value(hi);
+        }
+    }
+
+    /// Enable or disable hardware automatic ACK transmission for matching frames with `ack_req`.
+    pub fn set_auto_ack(&mut self, enable: bool) {
+        pac::M154.tx_ctrl().modify(|v| {
+            if enable {
+                *v |= 0x10;
+            } else {
+                *v &= !0x10;
+            }
+        });
     }
 
     /// Enable or disable promiscuous receive mode.
@@ -622,14 +637,13 @@ fn m154_init_hw(config: Config) {
     m.int_en().write_value(0);
     m.int_en2().write_value(0);
     m.int_clr().write_value(0xFFFF_FFFF);
-    let mut mask = INT_MASK_DEFAULT | INT_RX_DONE;
+    let mut mask = INT_MASK_DEFAULT;
     if (m.rx_filter().read() & (1 << 16)) != 0 {
         mask |= INT_RX_RAW;
     }
     m.int_en().write_value(mask);
 
-    // Apply user config
-    rf::config_channel(config.channel.freq_mhz());
+    // Apply user config (M154 hardware tunes the RF LO automatically from ctrl.freq_mhz).
     m.ctrl().modify(|w| w.set_freq_mhz(config.channel.freq_mhz()));
     m.pan_short().modify(|w| {
         w.set_pan_id(config.pan_id);
@@ -1077,28 +1091,6 @@ mod rf {
         }
     }
 
-    /// Tune the RF LO & transition the RF FSM to LO-ready (`rfc_config_channel`).
-    pub(super) fn config_channel(freq_mhz: u16) {
-        mmio_rmw(RF_BASE + 0x228, !0x8, 0x8);
-        mmio_rmw(RF_BASE + 0x02C, !0x40, 0x40);
-        mmio_rmw(RF_BASE + 0x02C, !0x200, 0x200);
-        mmio_rmw(RF_BASE + 0x02C, !0x1, 0x1);
-        mmio_rmw(RF_BASE + 0x264, 0xFFFF_F000, freq_mhz as u32 & 0xFFF);
-        mmio_rmw(RF_BASE + 0x268, 0xFFFD_FFFF, 0x0002_0000);
-        mmio_rmw(RF_BASE + 0x268, 0xFFFD_FFFF, 0);
-        mmio_rmw(RF_BASE + 0x004, !0x2, 0x2);
-        delay_us(1);
-        mmio_rmw(RF_BASE + 0x26C, !0x7, 0x1);
-        delay_us(1);
-        mmio_rmw(RF_BASE + 0x26C, !0x8, 0x8);
-        delay_us(1);
-        mmio_rmw(RF_BASE + 0x26C, !0x7, 0x2);
-        delay_us(100);
-        mmio_rmw(RF_BASE + 0x26C, !0x8, 0);
-        delay_us(1);
-        mmio_rmw(RF_BASE + 0x228, !0x8, 0);
-    }
-
     pub(super) fn init_40mhz(pkg: crate::efuse::Package) -> Result<CalSummary, super::Error> {
         // 1. Power on RF wireless block (AON_SW_WB_EN_AON) and AON RF bias (rf_pri_efuse_init).
         mmio_rmw(AON_MISC, !0x2, 0x2);
@@ -1230,8 +1222,7 @@ mod openthread_impl {
     };
 
     use super::{
-        Channel, Error, INT_RX_DONE, INT_RX_GROUP, INT_RX_RAW, RX_ACTIVE, RX_RING, RX_WAKER,
-        Radio, rx_off,
+        Channel, Error, INT_RX_GROUP, INT_RX_RAW, RX_ACTIVE, RX_RING, RX_WAKER, Radio, rx_off,
     };
     use crate::mode::Async;
     use crate::pac;
@@ -1284,7 +1275,11 @@ mod openthread_impl {
                     w.set_short_addr(alt);
                 });
             }
+            if let Some(ext) = config.ext_addr {
+                self.set_ext_addr(ext);
+            }
             self.set_promiscuous(config.promiscuous);
+            self.set_auto_ack(!config.promiscuous);
             Ok(())
         }
 
@@ -1301,9 +1296,7 @@ mod openthread_impl {
                 self.set_channel(ch);
             }
             critical_section::with(|_| {
-                pac::M154
-                    .int_clr()
-                    .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+                pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
                 RX_ACTIVE.store(true, Ordering::Release);
                 pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
                 pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
@@ -1318,9 +1311,7 @@ mod openthread_impl {
                 pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
                 rx_off();
                 unsafe { (*RX_RING.0.get()).clear() };
-                pac::M154
-                    .int_clr()
-                    .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+                pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
             });
             self.in_rx = false;
             Ok(())

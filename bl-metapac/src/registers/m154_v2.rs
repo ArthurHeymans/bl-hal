@@ -95,12 +95,32 @@ impl M154 {
     ) -> crate::common::Reg<regs::PanShort, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xccusize) as _) }
     }
+    ///Primary 64-bit IEEE extended address (low 32 bits).
+    #[inline(always)]
+    pub const fn ext_addr_lo(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xd0usize) as _) }
+    }
+    ///Primary 64-bit IEEE extended address (high 32 bits).
+    #[inline(always)]
+    pub const fn ext_addr_hi(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xd4usize) as _) }
+    }
     ///Secondary PAN ID (bits 31..16) and short address (bits 15..0).
     #[inline(always)]
     pub const fn pan_short_2(
         self,
     ) -> crate::common::Reg<regs::PanShort, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xd8usize) as _) }
+    }
+    ///Secondary 64-bit IEEE extended address (low 32 bits).
+    #[inline(always)]
+    pub const fn ext_addr2_lo(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xdcusize) as _) }
+    }
+    ///Secondary 64-bit IEEE extended address (high 32 bits).
+    #[inline(always)]
+    pub const fn ext_addr2_hi(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xe0usize) as _) }
     }
     ///RX enable/disable triggers and promiscuous filter policy.
     #[inline(always)]

@@ -50,10 +50,22 @@ block/M154:
       description: Primary PAN ID (bits 31..16) and short address (bits 15..0).
       byte_offset: 0x0cc
       fieldset: PanShort
+    - name: ext_addr_lo
+      description: Primary 64-bit IEEE extended address (low 32 bits).
+      byte_offset: 0x0d0
+    - name: ext_addr_hi
+      description: Primary 64-bit IEEE extended address (high 32 bits).
+      byte_offset: 0x0d4
     - name: pan_short_2
       description: Secondary PAN ID (bits 31..16) and short address (bits 15..0).
       byte_offset: 0x0d8
       fieldset: PanShort
+    - name: ext_addr2_lo
+      description: Secondary 64-bit IEEE extended address (low 32 bits).
+      byte_offset: 0x0dc
+    - name: ext_addr2_hi
+      description: Secondary 64-bit IEEE extended address (high 32 bits).
+      byte_offset: 0x0e0
     - name: rx_cfg
       description: RX enable/disable triggers and promiscuous filter policy.
       byte_offset: 0x0e4
