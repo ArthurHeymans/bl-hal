@@ -23,6 +23,26 @@ impl Wifi {
     pub const fn as_ptr(&self) -> *mut () {
         self.ptr as _
     }
+    ///Station MAC address low 32 bits (bytes 0..3, 0x24B0_0010, confirmed mm_hw_info_set).
+    #[inline(always)]
+    pub const fn mac_addr_lo(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x10usize) as _) }
+    }
+    ///Station MAC address high 16 bits (bytes 4..5, 0x24B0_0014, confirmed mm_hw_info_set).
+    #[inline(always)]
+    pub const fn mac_addr_hi(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x14usize) as _) }
+    }
+    ///Associated BSSID low 32 bits (bytes 0..3, 0x24B0_0020, confirmed mm_hw_config_handler).
+    #[inline(always)]
+    pub const fn bssid_lo(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x20usize) as _) }
+    }
+    ///Associated BSSID high 16 bits (bytes 4..5, 0x24B0_0024, confirmed mm_hw_config_handler).
+    #[inline(always)]
+    pub const fn bssid_hi(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x24usize) as _) }
+    }
     ///MAC state control (bits 3..0 = current state, bits 7..4 = next state, 0=IDLE, 3=ACTIVE).
     #[inline(always)]
     pub const fn state_cntrl(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -53,7 +73,7 @@ impl Wifi {
     pub const fn tsf_lo(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0120usize) as _) }
     }
-    ///Platform DMA / MAC software reset (0x24B0_8050).
+    ///Platform DMA / MAC software reset (self-clearing, 0x24B0_8050).
     #[inline(always)]
     pub const fn dma_sw_rst(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8050usize) as _) }
@@ -87,6 +107,41 @@ impl Wifi {
     #[inline(always)]
     pub const fn txrx_int_enable(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8080usize) as _) }
+    }
+    ///TX/RX DMA control set (write 0x400 to trigger AC1/BE new head, 0x24B0_8180).
+    #[inline(always)]
+    pub const fn dma_cntrl_set(self) -> crate::common::Reg<u32, crate::common::W> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8180usize) as _) }
+    }
+    ///TX DMA channel state register (AC1/BE bits 9..8, 0x24B0_8188).
+    #[inline(always)]
+    pub const fn dma_status_2(self) -> crate::common::Reg<u32, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8188usize) as _) }
+    }
+    ///Beacon queue TX header descriptor pointer (0x24B0_8198).
+    #[inline(always)]
+    pub const fn tx_bcn_head_ptr(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8198usize) as _) }
+    }
+    ///AC0 (BK) TX header descriptor pointer (0x24B0_819C).
+    #[inline(always)]
+    pub const fn tx_ac0_head_ptr(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x819cusize) as _) }
+    }
+    ///AC1 (BE) TX header descriptor pointer (0x24B0_81A0).
+    #[inline(always)]
+    pub const fn tx_ac1_head_ptr(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x81a0usize) as _) }
+    }
+    ///AC2 (VI) TX header descriptor pointer (0x24B0_81A4).
+    #[inline(always)]
+    pub const fn tx_ac2_head_ptr(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x81a4usize) as _) }
+    }
+    ///AC3 (VO) TX header descriptor pointer (0x24B0_81A8).
+    #[inline(always)]
+    pub const fn tx_ac3_head_ptr(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x81a8usize) as _) }
     }
     ///Hardware RX ring buffer 1 start pointer (0x24B0_81C8).
     #[inline(always)]

@@ -3,6 +3,18 @@
 block/Wifi:
   description: RivieraWaves NXMAC 802.11 Wi-Fi MAC controller (0x24B0_0000).
   items:
+    - name: mac_addr_lo
+      description: Station MAC address low 32 bits (bytes 0..3, 0x24B0_0010, confirmed mm_hw_info_set).
+      byte_offset: 0x0010
+    - name: mac_addr_hi
+      description: Station MAC address high 16 bits (bytes 4..5, 0x24B0_0014, confirmed mm_hw_info_set).
+      byte_offset: 0x0014
+    - name: bssid_lo
+      description: Associated BSSID low 32 bits (bytes 0..3, 0x24B0_0020, confirmed mm_hw_config_handler).
+      byte_offset: 0x0020
+    - name: bssid_hi
+      description: Associated BSSID high 16 bits (bytes 4..5, 0x24B0_0024, confirmed mm_hw_config_handler).
+      byte_offset: 0x0024
     - name: state_cntrl
       description: "MAC state control (bits 3..0 = current state, bits 7..4 = next state, 0=IDLE, 3=ACTIVE)."
       byte_offset: 0x0038
@@ -23,8 +35,31 @@ block/Wifi:
       byte_offset: 0x0120
       access: Read
     - name: dma_sw_rst
-      description: Platform DMA / MAC software reset (0x24B0_8050).
+      description: Platform DMA / MAC software reset (self-clearing, 0x24B0_8050).
       byte_offset: 0x8050
+    - name: dma_cntrl_set
+      description: TX/RX DMA control set (write 0x400 to trigger AC1/BE new head, 0x24B0_8180).
+      byte_offset: 0x8180
+      access: Write
+    - name: dma_status_2
+      description: TX DMA channel state register (AC1/BE bits 9..8, 0x24B0_8188).
+      byte_offset: 0x8188
+      access: Read
+    - name: tx_bcn_head_ptr
+      description: Beacon queue TX header descriptor pointer (0x24B0_8198).
+      byte_offset: 0x8198
+    - name: tx_ac0_head_ptr
+      description: AC0 (BK) TX header descriptor pointer (0x24B0_819C).
+      byte_offset: 0x819c
+    - name: tx_ac1_head_ptr
+      description: AC1 (BE) TX header descriptor pointer (0x24B0_81A0).
+      byte_offset: 0x81a0
+    - name: tx_ac2_head_ptr
+      description: AC2 (VI) TX header descriptor pointer (0x24B0_81A4).
+      byte_offset: 0x81a4
+    - name: tx_ac3_head_ptr
+      description: AC3 (VO) TX header descriptor pointer (0x24B0_81A8).
+      byte_offset: 0x81a8
     - name: gen_int_status
       description: General MAC interrupt status (0x24B0_806C).
       byte_offset: 0x806c

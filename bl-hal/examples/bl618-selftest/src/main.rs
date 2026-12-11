@@ -385,7 +385,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     }
 
     // 1k. Read-only eFuse shadow reader (MAC + package/flash/PSRAM info)
-    {
+    let board_mac = {
         let efuse = bl_hal::efuse::Efuse::new(p.EFUSE);
         let mac = efuse.mac_address();
         let info = efuse.device_info();
@@ -412,13 +412,15 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         }
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
-    }
+        mac.unwrap_or([0x02, 0xB6, 0x16, 0x00, 0x00, 0x01])
+    };
 
-    // 1l. Wi-Fi 2.4 GHz passive 802.11 beacon scan (pure Rust, zero C blobs)
+    // 1m. Wi-Fi 2.4 GHz passive scan + active 802.11 Probe Request TX test (pure Rust, zero C blobs)
     {
         let wifi_res = bl_hal::wifi::Wifi::new(p.WIFI);
         match wifi_res {
             Ok(mut wifi) => {
+                wifi.set_mac_address(board_mac);
                 let mut aps = [bl_hal::wifi::ApInfo::EMPTY; 16];
                 let mut total_rx = 0u32;
                 let mut total_aps = 0usize;
@@ -461,6 +463,46 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
                         ap.bssid[5],
                         ap.ssid_str()
                     );
+                    let _ = console.write_all(line.as_bytes()).await;
+                    let _ = console.flush().await;
+                }
+                if let Some(best) = aps[..total_aps].iter().max_by_key(|a| a.rssi_dbm) {
+                    let probe = wifi.active_probe(
+                        best.channel,
+                        best.bssid,
+                        best.ssid_str().as_bytes(),
+                        300,
+                    );
+                    line.clear();
+                    match probe {
+                        Ok((acked, Some(resp))) => {
+                            let _ = writeln!(
+                                line,
+                                "[1n] WIFI active TX probe ch={} -> tx_acked={} ProbeResp rssi={}dBm ssid=\"{}\": PASS\r",
+                                best.channel,
+                                acked,
+                                resp.rssi_dbm,
+                                resp.ssid_str()
+                            );
+                        }
+                        Ok((acked, None)) => {
+                            let _ = writeln!(
+                                line,
+                                "[1n] WIFI active TX probe ch={} -> tx_acked={} ProbeResp=None: {}\r",
+                                best.channel,
+                                acked,
+                                if acked { "TX_ACK_ONLY" } else { "NO_RESP" }
+                            );
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                line,
+                                "[1n] WIFI active TX probe ch={} err={:?}: FAIL\r",
+                                best.channel,
+                                e
+                            );
+                        }
+                    }
                     let _ = console.write_all(line.as_bytes()).await;
                     let _ = console.flush().await;
                 }
