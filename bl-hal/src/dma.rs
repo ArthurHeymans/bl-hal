@@ -344,6 +344,40 @@ impl<'d> DmaChannel<'d, Async> {
         Ok(())
     }
 
+    /// Async repeated-value memory-to-peripheral DMA transfer (non-incrementing source).
+    ///
+    /// Useful for clocking out dummy bytes during DMA-backed SPI reads.
+    ///
+    /// # Safety
+    /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
+    /// with the peripheral's DMA TX enable bit set.
+    pub async unsafe fn write_repeat_to_periph<T: Word>(
+        &mut self,
+        req: Request,
+        periph_addr: *mut u32,
+        word: &T,
+        count: usize,
+    ) -> Result<(), Error> {
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_TRANSFER_WORDS);
+            let cfg = TransferConfig {
+                src_addr: (word as *const T) as u32,
+                dst_addr: periph_addr as u32,
+                count: chunk as u16,
+                width: T::WIDTH,
+                src_inc: false,
+                dst_inc: false,
+                direction: Direction::MEM_TO_PERIPH,
+                src_req: None,
+                dst_req: Some(req),
+            };
+            self.run_chunk_async(&cfg).await?;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+
     /// Async peripheral-to-memory DMA transfer.
     ///
     /// # Safety

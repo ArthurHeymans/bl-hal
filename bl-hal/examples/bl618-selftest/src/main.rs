@@ -98,6 +98,15 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
+    // 1c. UART0 DMA TX test (DMA0_CH0 -> UART0 FIFO_WDATA via Request::Uart0Tx)
+    let _ = console
+        .write_dma(
+            &mut dma0,
+            b"[1c] UART0 DMA TX (DMA0_CH0 -> UART0): PASS\r\n",
+        )
+        .await;
+    let _ = console.flush().await;
+
     // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
     let gpio_ok = {
         let mut ok = true;

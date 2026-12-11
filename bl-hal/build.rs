@@ -134,6 +134,8 @@ fn main() {
             let idx = p.name.strip_prefix("UART").expect("UART peripheral name");
             let tx_sig = format_ident!("TXD{idx}");
             let rx_sig = format_ident!("RXD{idx}");
+            let tx_dma_req = format_ident!("Uart{idx}Tx");
+            let rx_dma_req = format_ident!("Uart{idx}Rx");
             let state_ident = format_ident!("{}_STATE", p.name);
             let irq_name = p
                 .interrupts
@@ -156,6 +158,12 @@ fn main() {
                     fn rx_signal() -> crate::pac::glb::vals::UartSignal {
                         crate::pac::glb::vals::UartSignal::#rx_sig
                     }
+                    fn tx_dma_request() -> crate::dma::Request {
+                        crate::dma::Request::#tx_dma_req
+                    }
+                    fn rx_dma_request() -> crate::dma::Request {
+                        crate::dma::Request::#rx_dma_req
+                    }
                 }
                 impl crate::uart::Instance for peripherals::#peri_ident {
                     type Interrupt = crate::interrupt::typelevel::#irq_ident;
@@ -164,6 +172,9 @@ fn main() {
         } else if p.kind == "spi" {
             let peri_ident = format_ident!("{}", p.name);
             let func_ident = format_ident!("{}", p.name);
+            let idx = p.name.strip_prefix("SPI").expect("SPI peripheral name");
+            let tx_dma_req = format_ident!("Spi{idx}Tx");
+            let rx_dma_req = format_ident!("Spi{idx}Rx");
             let state_ident = format_ident!("{}_STATE", p.name);
             let irq_name = p
                 .interrupts
@@ -182,6 +193,12 @@ fn main() {
                     }
                     fn gpio_func() -> crate::pac::glb::vals::GpioFunc {
                         crate::pac::glb::vals::GpioFunc::#func_ident
+                    }
+                    fn tx_dma_request() -> crate::dma::Request {
+                        crate::dma::Request::#tx_dma_req
+                    }
+                    fn rx_dma_request() -> crate::dma::Request {
+                        crate::dma::Request::#rx_dma_req
                     }
                 }
                 impl crate::spi::Instance for peripherals::#peri_ident {

@@ -6,6 +6,7 @@ use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::dma::{self, DmaChannel};
 use crate::gpio::{self, PadDirection, Pin, Pull};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
@@ -72,6 +73,7 @@ pub enum ConfigError {
 pub enum Error {
     Parity,
     Overrun,
+    Dma(dma::Error),
 }
 
 impl core::fmt::Display for Error {
@@ -79,6 +81,7 @@ impl core::fmt::Display for Error {
         match self {
             Self::Parity => f.write_str("UART parity error"),
             Self::Overrun => f.write_str("UART FIFO overrun"),
+            Self::Dma(_) => f.write_str("UART DMA transfer error"),
         }
     }
 }
@@ -110,6 +113,8 @@ pub(crate) trait SealedInstance {
     fn state() -> &'static State;
     fn tx_signal() -> UartSignal;
     fn rx_signal() -> UartSignal;
+    fn tx_dma_request() -> dma::Request;
+    fn rx_dma_request() -> dma::Request;
 }
 
 /// Sealed trait implemented by UART peripheral singletons (`UART0`, `UART1`).
@@ -565,6 +570,146 @@ impl<T: Instance> UartRx<'_, T, Async> {
             *slot = regs.fifo_rdata().read();
         }
         Ok(n)
+    }
+}
+
+impl<T: Instance, M: Mode> UartTx<'_, T, M> {
+    /// Asynchronously transmit `buf` using a DMA channel.
+    pub async fn write_dma(
+        &mut self,
+        dma: &mut DmaChannel<'_, Async>,
+        buf: &[u8],
+    ) -> Result<(), Error> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let regs = T::regs();
+        struct TxDmaGuard(pac::uart::Uart);
+        impl Drop for TxDmaGuard {
+            fn drop(&mut self) {
+                critical_section::with(|_| {
+                    self.0.fifo_config_0().modify(|w| w.set_dma_tx_en(false));
+                });
+            }
+        }
+        critical_section::with(|_| {
+            regs.fifo_config_1().modify(|w| w.set_tx_fifo_th(0));
+            regs.fifo_config_0().modify(|w| w.set_dma_tx_en(true));
+        });
+        let _guard = TxDmaGuard(regs);
+        unsafe {
+            dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr().cast(), buf)
+                .await
+                .map_err(Error::Dma)
+        }
+    }
+
+    /// Blocking transmit of `buf` using a DMA channel.
+    pub fn blocking_write_dma<DM: Mode>(
+        &mut self,
+        dma: &mut DmaChannel<'_, DM>,
+        buf: &[u8],
+    ) -> Result<(), Error> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let regs = T::regs();
+        critical_section::with(|_| {
+            regs.fifo_config_1().modify(|w| w.set_tx_fifo_th(0));
+            regs.fifo_config_0().modify(|w| w.set_dma_tx_en(true));
+        });
+        let res = unsafe {
+            dma.blocking_write_to_periph(
+                T::tx_dma_request(),
+                regs.fifo_wdata().as_ptr().cast(),
+                buf,
+            )
+            .map_err(Error::Dma)
+        };
+        critical_section::with(|_| {
+            regs.fifo_config_0().modify(|w| w.set_dma_tx_en(false));
+        });
+        res
+    }
+}
+
+impl<T: Instance, M: Mode> UartRx<'_, T, M> {
+    /// Asynchronously receive `buf.len()` bytes using a DMA channel.
+    pub async fn read_exact_dma(
+        &mut self,
+        dma: &mut DmaChannel<'_, Async>,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let regs = T::regs();
+        struct RxDmaGuard(pac::uart::Uart);
+        impl Drop for RxDmaGuard {
+            fn drop(&mut self) {
+                critical_section::with(|_| {
+                    self.0.fifo_config_0().modify(|w| w.set_dma_rx_en(false));
+                });
+            }
+        }
+        critical_section::with(|_| {
+            regs.fifo_config_1().modify(|w| w.set_rx_fifo_th(0));
+            regs.fifo_config_0().modify(|w| w.set_dma_rx_en(true));
+        });
+        let _guard = RxDmaGuard(regs);
+        unsafe {
+            dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr().cast(), buf)
+                .await
+                .map_err(Error::Dma)
+        }
+    }
+
+    /// Blocking receive of `buf.len()` bytes using a DMA channel.
+    pub fn blocking_read_exact_dma<DM: Mode>(
+        &mut self,
+        dma: &mut DmaChannel<'_, DM>,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let regs = T::regs();
+        critical_section::with(|_| {
+            regs.fifo_config_1().modify(|w| w.set_rx_fifo_th(0));
+            regs.fifo_config_0().modify(|w| w.set_dma_rx_en(true));
+        });
+        let res = unsafe {
+            dma.blocking_read_from_periph(
+                T::rx_dma_request(),
+                regs.fifo_rdata().as_ptr().cast(),
+                buf,
+            )
+            .map_err(Error::Dma)
+        };
+        critical_section::with(|_| {
+            regs.fifo_config_0().modify(|w| w.set_dma_rx_en(false));
+        });
+        res
+    }
+}
+
+impl<T: Instance, M: Mode> Uart<'_, T, M> {
+    /// Asynchronously transmit `buf` using a DMA channel.
+    pub async fn write_dma(
+        &mut self,
+        dma: &mut DmaChannel<'_, Async>,
+        buf: &[u8],
+    ) -> Result<(), Error> {
+        self.tx.write_dma(dma, buf).await
+    }
+
+    /// Asynchronously receive `buf.len()` bytes using a DMA channel.
+    pub async fn read_exact_dma(
+        &mut self,
+        dma: &mut DmaChannel<'_, Async>,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
+        self.rx.read_exact_dma(dma, buf).await
     }
 }
 
