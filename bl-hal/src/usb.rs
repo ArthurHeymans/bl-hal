@@ -580,12 +580,19 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
             return Err(EndpointError::BufferOverflow);
         }
 
+        let mut bounce = [0u8; 512];
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
         if buf.is_empty() {
             pac::USB.dev_inmps(fifo).modify(|w| w.set_tx0byte(true));
         } else {
+            let dma_ptr = if (buf.as_ptr() as u32) >= 0xA000_0000 {
+                bounce[..buf.len()].copy_from_slice(buf);
+                bounce.as_ptr() as u32
+            } else {
+                buf.as_ptr() as u32
+            };
             EP_XFER_LEN[fifo].store(buf.len() as u32, Ordering::Release);
-            vdma_start_fifo(fifo, buf.as_ptr() as u32, buf.len() as u32, true);
+            vdma_start_fifo(fifo, dma_ptr, buf.len() as u32, true);
         }
 
         poll_fn(|cx| {
@@ -663,11 +670,18 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
         _first: bool,
         last: bool,
     ) -> Result<(), EndpointError> {
+        let mut bounce = [0u8; 64];
         if !data.is_empty() {
             let len = data.len().min(self.max_packet_size);
+            let dma_ptr = if (data.as_ptr() as u32) >= 0xA000_0000 {
+                bounce[..len].copy_from_slice(&data[..len]);
+                bounce.as_ptr() as u32
+            } else {
+                data.as_ptr() as u32
+            };
             EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel);
             EP0_XFER_LEN.store(len as u32, Ordering::Release);
-            vdma_start_cxf(data.as_ptr() as u32, len as u32, true);
+            vdma_start_cxf(dma_ptr, len as u32, true);
 
             poll_fn(|cx| {
                 EP0_WAKER.register(cx.waker());

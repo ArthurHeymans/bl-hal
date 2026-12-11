@@ -9,6 +9,8 @@ members = [
 exclude = [
     "bl-hal/examples/bl618-embassy",
     "bl-hal/examples/bl618-selftest",
+    "bl-hal/examples/bl618-usb-cdc",
+    "bl-hal/examples/bl618-usb-boot",
 ]
 
 [workspace.package]
