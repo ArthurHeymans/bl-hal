@@ -136,6 +136,22 @@ impl Window {
         }
     }
 
+    /// An authenticated frame at the head is already in the caller's
+    /// Ethernet buffer. No need to round-trip it through a reorder slot.
+    pub(super) fn take_head(&mut self, seq: u16) -> bool {
+        let Some(a) = &mut self.agreement else {
+            return false;
+        };
+        if a.head != seq || a.advance != 0 || !matches!(self.transition, Transition::Steady) {
+            return false;
+        }
+        if self.slots.iter().any(Option::is_some) {
+            RECOVERED.fetch_add(1, Relaxed);
+        }
+        a.head = (a.head + 1) & MASK;
+        true
+    }
+
     pub(super) fn insert(&mut self, seq: u16, pn: RxPn, frame: &[u8]) {
         let Some(a) = &mut self.agreement else { return };
         let distance = seq.wrapping_sub(a.head) & MASK;
@@ -159,8 +175,6 @@ impl Window {
         });
         if distance != 0 {
             BUFFERED.fetch_add(1, Relaxed);
-        } else if self.slots.iter().flatten().count() > 1 {
-            RECOVERED.fetch_add(1, Relaxed);
         }
         a.advance = a.advance.max((distance + 1).saturating_sub(a.size));
     }
@@ -229,13 +243,13 @@ pub(super) fn capabilities(out: &mut [u8]) -> usize {
     #[cfg(feature = "wifi-he")]
     if supports_he() {
         // Extension ID 35, six HE MAC and eleven HE PHY octets, then
-        // RX/TX <=80 MHz maps: one spatial stream at MCS 0..7, 20 MHz only.
+        // BL616 WIFI6_HE_MCS=1: one spatial stream, MCS 0..9, 20 MHz only.
         let he = &mut out[end..end + 24];
         he.fill(0);
         he[..3].copy_from_slice(&[255, 22, 35]);
         he[10] = 0x40 | (u8::from(pac::WIFI.hdm_config().read().ldpc_rx()) << 5);
         he[18] = 0x80; // nominal packet padding: 16 us
-        he[20..].copy_from_slice(&[0xfc, 0xff, 0xfc, 0xff]);
+        he[20..].copy_from_slice(&[0xfd, 0xff, 0xfd, 0xff]);
         end += 24;
     }
     out[end..end + WMM.len()].copy_from_slice(&WMM);
@@ -275,6 +289,15 @@ impl BssColor {
     }
 }
 
+/// Maximum HE transmit index shared by our TX map and the peer's RX map.
+#[cfg(feature = "wifi-he")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum HeMaxMcs {
+    Mcs7 = 7,
+    Mcs9 = 9,
+}
+
 /// PHY family agreed upon during association.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -285,6 +308,7 @@ pub enum Mode {
     He20 {
         color: BssColor,
         short_gi: bool,
+        max_mcs: HeMaxMcs,
     },
 }
 
@@ -299,13 +323,18 @@ pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
         match *id {
             #[cfg(feature = "wifi-he")]
             255 if ie.len() >= 22 && ie[0] == 35 && ie[18] & 3 != 3 && ie[20] & 3 != 3 => {
-                he = Some(ie[8] & 0x40 != 0)
+                let max_mcs = if ie[18] & 3 == 0 {
+                    HeMaxMcs::Mcs7
+                } else {
+                    HeMaxMcs::Mcs9
+                };
+                he = Some((ie[8] & 0x40 != 0, max_mcs))
             }
             #[cfg(feature = "wifi-he")]
             255 if ie.len() >= 7 && ie[0] == 36 => {
-                // No mandatory TWT or basic rates above our 1SS MCS0..7 map.
+                // No mandatory TWT or basic rates above our 1SS MCS0..9 map.
                 let basic = u16::from_le_bytes([ie[5], ie[6]]);
-                if ie[1] & 8 == 0 && matches!(basic, 0xfffc | 0xffff) {
+                if ie[1] & 8 == 0 && matches!(basic, 0xfffc | 0xfffd | 0xffff) {
                     operation = Some(BssColor::decode(ie[4]));
                 }
             }
@@ -319,10 +348,14 @@ pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
         return Mode::Legacy;
     }
     #[cfg(feature = "wifi-he")]
-    if let (Some(short_gi), Some(color)) = (he, operation)
+    if let (Some((short_gi, max_mcs)), Some(color)) = (he, operation)
         && supports_he()
     {
-        return Mode::He20 { color, short_gi };
+        return Mode::He20 {
+            color,
+            short_gi,
+            max_mcs,
+        };
     }
     Mode::Ht20
 }

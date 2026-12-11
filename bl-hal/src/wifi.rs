@@ -20,12 +20,12 @@ use crate::wifi_agcmem::AGCMEM;
 #[cfg(feature = "wifi-ht")]
 mod ba;
 #[cfg(feature = "wifi-he")]
-pub use ba::BssColor;
+pub use ba::{BssColor, HeMaxMcs};
 #[cfg(feature = "wifi-ht")]
 pub use ba::{Mode, RxStorage};
 // fhost_rc_rate_ctrl_info: format 5 = HE SU, BW 0 = 20 MHz.
 #[cfg(feature = "wifi-he")]
-const HE_SU_MCS7: u32 = (5 << 11) | 7;
+const HE_SU: u32 = 5 << 11;
 
 static RX_WAKER: AtomicWaker = AtomicWaker::new();
 static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -1395,7 +1395,9 @@ impl<'d> Wifi<'d> {
                 Mode::Legacy => (),
                 Mode::Ht20 => return RATE_HT_MCS7,
                 #[cfg(feature = "wifi-he")]
-                Mode::He20 { short_gi, .. } => return HE_SU_MCS7 | (u32::from(!short_gi) << 9),
+                Mode::He20 {
+                    short_gi, max_mcs, ..
+                } => return HE_SU | (u32::from(!short_gi) << 9) | max_mcs as u32,
             }
         }
         self.data_rate
@@ -1614,6 +1616,11 @@ impl<'d> Wifi<'d> {
                 && let Some(w) = self.ba.active(mpdu[24] & 15)
             {
                 let seq = u16::from_le_bytes([mpdu[22], mpdu[23]]) >> 4;
+                if w.take_head(seq) {
+                    session.release(pn)?;
+                    ba::RELEASED.fetch_add(1, Ordering::Relaxed);
+                    return Some(eth_len);
+                }
                 w.insert(seq, pn, &out[..eth_len]);
                 return self.ba.pop(session, out);
             }
