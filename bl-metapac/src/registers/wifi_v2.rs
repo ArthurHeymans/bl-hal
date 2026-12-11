@@ -73,6 +73,11 @@ impl Wifi {
     pub const fn tsf_lo(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0120usize) as _) }
     }
+    ///EDCA AC1 (Best Effort) parameters (AIFSN/CWmin/CWmax/TXOP, 0x24B0_0204).
+    #[inline(always)]
+    pub const fn edca_ac1(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0204usize) as _) }
+    }
     ///Platform DMA / MAC software reset (self-clearing, 0x24B0_8050).
     #[inline(always)]
     pub const fn dma_sw_rst(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -108,12 +113,27 @@ impl Wifi {
     pub const fn txrx_int_enable(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8080usize) as _) }
     }
-    ///TX/RX DMA control set (write 0x400 to trigger AC1/BE new head, 0x24B0_8180).
+    ///Secondary MAC/VIF address mask low (zeroed in mm_hw_info_set, 0x24B0_80A4).
+    #[inline(always)]
+    pub const fn bss_addr_mask_lo(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x80a4usize) as _) }
+    }
+    ///Secondary MAC/VIF address mask high (zeroed in mm_hw_info_set, 0x24B0_80A8).
+    #[inline(always)]
+    pub const fn bss_addr_mask_hi(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x80a8usize) as _) }
+    }
+    ///TX/RX DMA control set (newhead/newtail/halt triggers, 0x24B0_8180).
     #[inline(always)]
     pub const fn dma_cntrl_set(self) -> crate::common::Reg<u32, crate::common::W> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8180usize) as _) }
     }
-    ///TX DMA channel state register (AC1/BE bits 9..8, 0x24B0_8188).
+    ///TX/RX DMA control clear (clear halt/status bits, 0x24B0_8184).
+    #[inline(always)]
+    pub const fn dma_cntrl_clear(self) -> crate::common::Reg<u32, crate::common::W> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8184usize) as _) }
+    }
+    ///TX DMA channel states (2 bits per queue: BCN/AC0/AC1/AC2/AC3, 0x24B0_8188).
     #[inline(always)]
     pub const fn dma_status_2(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x8188usize) as _) }

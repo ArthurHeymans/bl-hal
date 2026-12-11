@@ -5,13 +5,13 @@
 //! scanning with zero C blobs.
 
 use core::cell::UnsafeCell;
-use core::mem::offset_of;
+use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{Ordering, compiler_fence};
 
 use crate::Peri;
-use crate::m154::rf;
 use crate::pac;
 use crate::peripherals::WIFI;
+use crate::rf::{self, RadioClient, RadioLease};
 use crate::wifi_agcmem::AGCMEM;
 
 /// Wi-Fi driver error.
@@ -80,7 +80,7 @@ pub struct ScanStats {
 }
 
 const RX_BUF1_LEN: usize = 16 * 1024;
-const RX_BUF2_LEN: usize = 1024;
+const RX_BUF2_LEN: usize = 4 * 1024;
 const RXDESC_SIZE: u32 = 0x9C;
 const RX_HD_OFFSET: usize = 0x14;
 const RX_HD_PATTERN: u32 = 0xBAAD_F00D;
@@ -155,10 +155,13 @@ const TX_POL_PATTERN: u32 = 0xBADC_AB1E;
 const TX_STAT_DONE: u32 = 0x8000_0000;
 const TX_STAT_SUCCESS: u32 = 0x0080_0000;
 
-/// Legacy 1 Mbps DSSS/CCK rate control word (`nRetryRC = 4, mcsIndex = 0`).
+/// Legacy 1 Mbps DSSS/CCK rate control word (`mcsIndex = 0`, 2.4 GHz long-preamble bit 10 set).
 pub const RATE_1M_DSSS: u32 = 0x0000_0400;
-/// Legacy 6 Mbps OFDM rate control word (`nRetryRC = 4, formatMod = 0, mcsIndex = 4`).
-pub const RATE_6M_OFDM: u32 = 0x0000_0404;
+/// Legacy 6 Mbps OFDM rate control word (`formatMod = 0`, `mcsIndex = 4`).
+pub const RATE_6M_OFDM: u32 = 0x0000_0004;
+
+/// 802.11g/b supported rates IE payload (1, 2, 5.5, 11, 6, 12, 24, 54 Mbps).
+const SUPPORTED_RATES_IE: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x0C, 0x18, 0x30, 0x6C];
 
 const _: () = {
     assert!(core::mem::size_of::<RxHd>() == 68);
@@ -198,41 +201,11 @@ struct WifiDmaMem {
     tx_buf: [u8; TX_BUF_LEN],
 }
 
-struct WifiDmaCell(UnsafeCell<WifiDmaMem>);
+struct WifiDmaCell(UnsafeCell<MaybeUninit<WifiDmaMem>>);
 unsafe impl Sync for WifiDmaCell {}
 
 #[unsafe(link_section = ".wifi_ram")]
-static WIFI_DMA: WifiDmaCell = WifiDmaCell(UnsafeCell::new(WifiDmaMem {
-    rx_buf1: [0; RX_BUF1_LEN],
-    rx_buf2: [0; RX_BUF2_LEN],
-    tx_hd: TxHd {
-        upatterntx: 0,
-        nextfrmexseq_ptr: 0,
-        nextmpdudesc_ptr: 0,
-        first_pbd_ptr: 0,
-        datastartptr: 0,
-        dataendptr: 0,
-        frmlen: 0,
-        frmlifetime: 0,
-        phyctrlinfo: 0,
-        policyentryaddr: 0,
-        optlen: [0; 3],
-        macctrlinfo1: 0,
-        macctrlinfo2: 0,
-        statinfo: 0,
-        mediumtimeused: 0,
-    },
-    tx_pol: TxPolicyTbl {
-        upatterntx: 0,
-        phycntrlinfo1: 0,
-        phycntrlinfo2: 0,
-        maccntrlinfo1: 0,
-        maccntrlinfo2: 0,
-        ratecntrlinfo: [0; 4],
-        powercntrlinfo: [0; 4],
-    },
-    tx_buf: [0; TX_BUF_LEN],
-}));
+static WIFI_DMA: WifiDmaCell = WifiDmaCell(UnsafeCell::new(MaybeUninit::uninit()));
 
 #[inline]
 fn fence_before_dma() {
@@ -280,16 +253,157 @@ fn mtime_now_us() -> u64 {
     }
 }
 
+struct RxRing {
+    start: u32,
+    end: u32,
+    rd: u32,
+    is_buf2: bool,
+}
+
+impl RxRing {
+    #[inline]
+    fn read_wr(&self) -> u32 {
+        if self.is_buf2 {
+            pac::WIFI.rx_buf2_wr().read()
+        } else {
+            pac::WIFI.rx_buf1_wr().read()
+        }
+    }
+
+    #[inline]
+    fn write_rd(&mut self, val: u32) {
+        self.rd = val;
+        if self.is_buf2 {
+            pac::WIFI.rx_buf2_rd().write_value(val);
+        } else {
+            pac::WIFI.rx_buf1_rd().write_value(val);
+        }
+    }
+
+    fn reset_hw(&mut self) {
+        self.rd = self.start;
+        if self.is_buf2 {
+            pac::WIFI.rx_buf2_start().write_value(self.start);
+            pac::WIFI.rx_buf2_end().write_value(self.end - 4);
+            pac::WIFI.rx_buf2_rd().write_value(self.start);
+            pac::WIFI.rx_buf2_wr().write_value(self.start);
+        } else {
+            pac::WIFI.rx_buf1_start().write_value(self.start);
+            pac::WIFI.rx_buf1_end().write_value(self.end - 4);
+            pac::WIFI.rx_buf1_rd().write_value(self.start);
+            pac::WIFI.rx_buf1_wr().write_value(self.start);
+        }
+    }
+
+    fn drain(&mut self) {
+        let wr = self.read_wr();
+        self.write_rd(wr);
+    }
+
+    fn poll_raw(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8)> {
+        let wr = self.read_wr();
+        if self.rd == wr {
+            return None;
+        }
+
+        fence_after_dma();
+
+        // Hardware skips the tail if fewer than 156 bytes (sizeof(rxdesc)) remain before end.
+        let mut rd_addr = self.rd & 0x7FFF_FFFF;
+        let mut wrap_bit = self.rd & 0x8000_0000;
+        if self.end.saturating_sub(rd_addr) < RXDESC_SIZE {
+            if self.start < rd_addr {
+                wrap_bit ^= 0x8000_0000;
+            }
+            rd_addr = self.start;
+            self.rd = wrap_bit | rd_addr;
+        }
+
+        if (rd_addr & 3) != 0 || rd_addr < self.start || rd_addr > self.end - RXDESC_SIZE {
+            self.write_rd(wr);
+            return None;
+        }
+
+        let hd_ptr = core::ptr::with_exposed_provenance::<RxHd>(rd_addr as usize + RX_HD_OFFSET);
+        let pattern = unsafe { core::ptr::addr_of!((*hd_ptr).upatternrx).read_volatile() };
+        if pattern != RX_HD_PATTERN {
+            self.write_rd(wr);
+            return None;
+        }
+
+        let first_pbd = unsafe { core::ptr::addr_of!((*hd_ptr).first_pbd_ptr).read_volatile() };
+        let frmlen = unsafe { core::ptr::addr_of!((*hd_ptr).frmlen).read_volatile() } as usize;
+        let rssi1 = unsafe {
+            core::ptr::addr_of!((*hd_ptr).rx_vec_1)
+                .cast::<i8>()
+                .add(5)
+                .read_volatile()
+        };
+
+        // Walk the rx_pbd chain (port of rxl_go_to_last_rbd): copy payload segments without
+        // pulling ring headers across wrap boundaries, and compute the exact next read pointer.
+        let mut copied = 0usize;
+        let target_len = frmlen.min(out.len());
+        let mut pbd_addr = first_pbd;
+        let mut last_end: Option<u32> = None;
+
+        for _ in 0..16 {
+            if pbd_addr == 0
+                || (pbd_addr & 3) != 0
+                || pbd_addr < self.start
+                || pbd_addr > self.end - 20
+            {
+                break;
+            }
+            let pbd = core::ptr::with_exposed_provenance::<RxPbd>(pbd_addr as usize);
+            let seg_start = unsafe { core::ptr::addr_of!((*pbd).datastartptr).read_volatile() };
+            let seg_end = unsafe { core::ptr::addr_of!((*pbd).dataendptr).read_volatile() };
+            let bufstat = unsafe { core::ptr::addr_of!((*pbd).bufstatinfo).read_volatile() };
+            let next_pbd = unsafe { core::ptr::addr_of!((*pbd).next).read_volatile() };
+
+            if seg_start >= self.start && seg_end >= seg_start && seg_end < self.end {
+                last_end = Some(seg_end);
+                let seg_len = (seg_end - seg_start + 1) as usize;
+                let take = seg_len.min(target_len.saturating_sub(copied));
+                for i in 0..take {
+                    out[copied + i] = unsafe {
+                        core::ptr::with_exposed_provenance::<u8>(seg_start as usize + i)
+                            .read_volatile()
+                    };
+                }
+                copied += take;
+            }
+            if (bufstat & 1) != 0 {
+                break;
+            }
+            pbd_addr = next_pbd;
+        }
+
+        let mut next_rd_addr = match last_end {
+            Some(end_byte) => (end_byte & !3).wrapping_add(4),
+            None => rd_addr.wrapping_add(RXDESC_SIZE),
+        };
+        if next_rd_addr >= self.end || next_rd_addr < self.start {
+            next_rd_addr = self.start;
+        }
+        if next_rd_addr < rd_addr {
+            wrap_bit ^= 0x8000_0000;
+        }
+        self.write_rd(wrap_bit | next_rd_addr);
+
+        Some((copied, frmlen, rssi1))
+    }
+}
+
 /// Pure-Rust BL616/BL618 2.4 GHz Wi-Fi driver (passive scan + active TX/STA/Ethernet bridge).
 ///
-/// Note: BL616 shares the 2.4 GHz RF front-end and coex arbiter between Wi-Fi and 802.15.4/BLE.
-/// Creating `Wifi` configures the shared RF/coex path for Wi-Fi and resets BLE/802.15.4 bits in
-/// `GLB_SWRST_CFG0`; drop `Wifi` before using `m154::Radio`.
+/// Shares the 2.4 GHz RF front-end and coexistence arbiter with [`crate::m154::Radio`] via
+/// [`crate::rf::RadioLease`].
 pub struct Wifi<'d> {
     _peri: Peri<'d, WIFI>,
-    rx1_start: u32,
-    rx1_end: u32,
-    rx1_rd: u32,
+    _rf_lease: RadioLease,
+    rx1: RxRing,
+    rx2: RxRing,
     tx_hd_addr: u32,
     tx_pol_addr: u32,
     tx_buf_addr: u32,
@@ -305,10 +419,16 @@ impl<'d> Wifi<'d> {
     ///
     /// Requires the linker script to place `.wifi_ram` inside BL616 WRAM (`> WRAM`).
     pub fn new(peri: Peri<'d, WIFI>) -> Result<Self, Error> {
-        let dma_base = WIFI_DMA.0.get();
-        let rx1_start = wram_uncached_addr(unsafe { (*dma_base).rx_buf1.as_mut_ptr() }, RX_BUF1_LEN)?;
+        let dma_base = unsafe { (*WIFI_DMA.0.get()).as_mut_ptr() };
+        let rx1_start = wram_uncached_addr(
+            unsafe { core::ptr::addr_of_mut!((*dma_base).rx_buf1).cast::<u8>() },
+            RX_BUF1_LEN,
+        )?;
         let rx1_end = rx1_start + RX_BUF1_LEN as u32;
-        let rx2_start = wram_uncached_addr(unsafe { (*dma_base).rx_buf2.as_mut_ptr() }, RX_BUF2_LEN)?;
+        let rx2_start = wram_uncached_addr(
+            unsafe { core::ptr::addr_of_mut!((*dma_base).rx_buf2).cast::<u8>() },
+            RX_BUF2_LEN,
+        )?;
         let rx2_end = rx2_start + RX_BUF2_LEN as u32;
         let tx_hd_addr = wram_uncached_addr(
             unsafe { core::ptr::addr_of_mut!((*dma_base).tx_hd).cast::<u8>() },
@@ -318,7 +438,10 @@ impl<'d> Wifi<'d> {
             unsafe { core::ptr::addr_of_mut!((*dma_base).tx_pol).cast::<u8>() },
             core::mem::size_of::<TxPolicyTbl>(),
         )?;
-        let tx_buf_addr = wram_uncached_addr(unsafe { (*dma_base).tx_buf.as_mut_ptr() }, TX_BUF_LEN)?;
+        let tx_buf_addr = wram_uncached_addr(
+            unsafe { core::ptr::addr_of_mut!((*dma_base).tx_buf).cast::<u8>() },
+            TX_BUF_LEN,
+        )?;
 
         // 1. Ungate Wi-Fi AHB clock (GLB_CGEN_CFG2 bit 4) and release Wi-Fi reset (GLB_SWRST_CFG0 bit 4).
         rf::mmio_rmw(0x2000_0588, !0x10, 0x10);
@@ -327,12 +450,9 @@ impl<'d> Wifi<'d> {
         rf::mmio_rmw(0x2000_0540, !0x10, 0x00);
         rf::delay_us(5);
 
-        // 2. Shared 40 MHz RF front-end + VCO calibration.
-        rf::init_40mhz(crate::efuse::read_package()).map_err(|_| Error::CalibrationFailed)?;
-
-        // Configure coex arbiter for Wi-Fi (matching bl616_coex_combo_recipe_apply + hal_machw_coex_default_init).
-        rf::mmio_write(0x2492_0028, 0x0000_000A);
-        rf::mmio_write(0x2492_0004, 0x5010_001F);
+        // 2. Acquire shared 40 MHz RF front-end lease (runs LO cal, Wi-Fi/BZ power tables, and coex policy).
+        let rf_lease = rf::acquire(RadioClient::Wifi, crate::efuse::read_package())
+            .map_err(|_| Error::CalibrationFailed)?;
 
         // Complete rf_pri_init + modem_init_core tail (RF FSM, Wi-Fi DFE, RF-to-PHY bridge, RC2 timing).
         rf::mmio_rmw(0x2000_1220, 0xF3FF_E61C, 0x0800_0000);
@@ -367,9 +487,19 @@ impl<'d> Wifi<'d> {
         let default_mac = [0x02, 0xB1, 0x61, 0x60, 0x00, 0x01];
         let mut wifi = Self {
             _peri: peri,
-            rx1_start,
-            rx1_end,
-            rx1_rd: rx1_start,
+            _rf_lease: rf_lease,
+            rx1: RxRing {
+                start: rx1_start,
+                end: rx1_end,
+                rd: rx1_start,
+                is_buf2: false,
+            },
+            rx2: RxRing {
+                start: rx2_start,
+                end: rx2_end,
+                rd: rx2_start,
+                is_buf2: true,
+            },
             tx_hd_addr,
             tx_pol_addr,
             tx_buf_addr,
@@ -383,13 +513,28 @@ impl<'d> Wifi<'d> {
         Ok(wifi)
     }
 
-    /// Program the station MAC address into `NXMAC_MAC_ADDR_LO/HI`.
+    /// Execute `f` while NXMAC is in IDLE state, restoring ACTIVE afterwards if it was ACTIVE.
+    fn with_mac_idle<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let was_active = (pac::WIFI.state_cntrl().read() & 0xF) == 3;
+        if was_active {
+            let _ = machw_set_state(0);
+        }
+        let res = f(self);
+        if was_active {
+            let _ = machw_set_state(3);
+        }
+        res
+    }
+
+    /// Program the station MAC address into `NXMAC_MAC_ADDR_LO/HI` (in IDLE state).
     pub fn set_mac_address(&mut self, mac: [u8; 6]) {
-        self.mac = mac;
-        let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-        let hi = u32::from_le_bytes([mac[4], mac[5], 0, 0]);
-        pac::WIFI.mac_addr_lo().write_value(lo);
-        pac::WIFI.mac_addr_hi().write_value(hi);
+        self.with_mac_idle(|w| {
+            w.mac = mac;
+            let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+            let hi = u32::from_le_bytes([mac[4], mac[5], 0, 0]);
+            pac::WIFI.mac_addr_lo().write_value(lo);
+            pac::WIFI.mac_addr_hi().write_value(hi);
+        });
     }
 
     /// Current station MAC address.
@@ -397,30 +542,56 @@ impl<'d> Wifi<'d> {
         self.mac
     }
 
-    /// Program the target BSSID into `NXMAC_BSSID_LO/HI`.
+    /// Program the target BSSID into `NXMAC_BSSID_LO/HI` (in IDLE state).
     pub fn set_bssid(&mut self, bssid: [u8; 6]) {
-        self.bssid = bssid;
-        let lo = u32::from_le_bytes([bssid[0], bssid[1], bssid[2], bssid[3]]);
-        let hi = u32::from_le_bytes([bssid[4], bssid[5], 0, 0]);
-        pac::WIFI.bssid_lo().write_value(lo);
-        pac::WIFI.bssid_hi().write_value(hi);
+        self.with_mac_idle(|w| {
+            w.bssid = bssid;
+            let lo = u32::from_le_bytes([bssid[0], bssid[1], bssid[2], bssid[3]]);
+            let hi = u32::from_le_bytes([bssid[4], bssid[5], 0, 0]);
+            pac::WIFI.bssid_lo().write_value(lo);
+            pac::WIFI.bssid_hi().write_value(hi);
+        });
     }
 
-    /// Switch NXMAC into active STA mode (enables hardware ACK generation for unicast frames
-    /// addressed to `self.mac`).
+    /// Switch NXMAC into active infrastructure STA mode (matches `mm_hw_info_set` +
+    /// `rxl_hwdesc_monitor(0)`): preserves PHY mode bits 16:14, clears only monitor auto-response
+    /// disable bits (`0x0700`), sets BSS type = infrastructure (`bit 0 = 1, bit 1 = 0`), sets
+    /// STA RX filter (`0x3503_858C`), and programs 802.11 BE EDCA defaults on AC1.
     pub fn set_sta_mode(&mut self) {
-        pac::WIFI.mac_cntrl_1().modify(|v| *v &= !0x0000_E700);
+        self.with_mac_idle(|w| {
+            pac::WIFI.mac_cntrl_1().modify(|v| {
+                *v = (*v & !0x0000_0702) | 0x0000_0001;
+            });
+            pac::WIFI.bss_addr_mask_lo().write_value(0);
+            pac::WIFI.bss_addr_mask_hi().write_value(0);
+            pac::WIFI.rx_cntrl().write_value(0x3503_858C);
+            // rxl_hwdesc_monitor(0) -> rxl_hwdesc_init: clear monitor bits and reset both RX rings.
+            rf::mmio_rmw(0x24B0_0324, !(1 << 10), 0);
+            rf::mmio_rmw(0x24B0_010C, !(1 << 19), 0);
+            w.rx1.reset_hw();
+            w.rx2.reset_hw();
+            // Standard 802.11 BE EDCA parameters: AIFSN=3, CWmin=4 (15), CWmax=10 (1023), TXOP=0.
+            pac::WIFI.edca_ac1().write_value(0x0000_0A43);
+        });
     }
 
-    /// Switch NXMAC back into passive monitor mode (disables all hardware auto-responses).
+    /// Switch NXMAC back into passive monitor mode (disables all hardware auto-responses and
+    /// accepts all frames).
     pub fn set_monitor_mode(&mut self) {
-        pac::WIFI
-            .mac_cntrl_1()
-            .modify(|v| *v = (*v & 0xFFFE_3FFF) | 0x0000_E700);
+        self.with_mac_idle(|w| {
+            pac::WIFI
+                .mac_cntrl_1()
+                .modify(|v| *v = (*v & 0xFFFE_3FFF) | 0x0000_E700);
+            pac::WIFI.rx_cntrl().write_value(0x7FFF_FFDE);
+            rf::mmio_rmw(0x24B0_0324, !(1 << 10), 1 << 10);
+            rf::mmio_rmw(0x24B0_010C, !(1 << 19), 1 << 19);
+            w.rx1.reset_hw();
+            w.rx2.reset_hw();
+        });
     }
 
     /// Tune the Wi-Fi PHY and RF LO to a 2.4 GHz 20 MHz channel (`1..=13`), discarding any
-    /// frames buffered in the RX ring from the previous channel.
+    /// frames buffered in the RX rings from the previous channel.
     pub fn set_channel(&mut self, ch: u8) -> Result<(), Error> {
         if !(1..=13).contains(&ch) {
             return Err(Error::InvalidChannel);
@@ -428,9 +599,8 @@ impl<'d> Wifi<'d> {
         let freq_mhz = 2412u16 + 5 * u16::from(ch - 1);
         machw_set_state(0)?; // IDLE before retune
         // Discard any frames buffered on the previous channel while MAC is idle.
-        let wr = pac::WIFI.rx_buf1_wr().read();
-        self.rx1_rd = wr;
-        pac::WIFI.rx_buf1_rd().write_value(wr);
+        self.rx1.drain();
+        self.rx2.drain();
         phy_hw_set_channel_20m(freq_mhz);
         machw_set_state(3)?; // ACTIVE
         self.channel = ch;
@@ -448,103 +618,10 @@ impl<'d> Wifi<'d> {
         (seq << 4).to_le_bytes()
     }
 
-    /// Pop one received 802.11 MPDU from the WRAM circular RX ring into `out`.
+    /// Pop one received 802.11 MPDU from the WRAM circular RX rings (`RX_BUF1` or `RX_BUF2`) into `out`.
     /// Returns `Some((copied_len, total_frmlen, rssi_dbm))` if a valid frame was dequeued.
     pub fn poll_rx_raw(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8)> {
-        let wr = pac::WIFI.rx_buf1_wr().read();
-        if self.rx1_rd == wr {
-            return None;
-        }
-
-        fence_after_dma();
-
-        // Hardware skips the tail if fewer than 156 bytes (sizeof(rxdesc)) remain before end.
-        let mut rd_addr = self.rx1_rd & 0x7FFF_FFFF;
-        let mut wrap_bit = self.rx1_rd & 0x8000_0000;
-        if self.rx1_end.saturating_sub(rd_addr) < RXDESC_SIZE {
-            if self.rx1_start < rd_addr {
-                wrap_bit ^= 0x8000_0000;
-            }
-            rd_addr = self.rx1_start;
-            self.rx1_rd = wrap_bit | rd_addr;
-        }
-
-        if (rd_addr & 3) != 0 || rd_addr < self.rx1_start || rd_addr > self.rx1_end - RXDESC_SIZE {
-            self.rx1_rd = wr;
-            pac::WIFI.rx_buf1_rd().write_value(self.rx1_rd);
-            return None;
-        }
-
-        let hd_ptr = core::ptr::with_exposed_provenance::<RxHd>(rd_addr as usize + RX_HD_OFFSET);
-        let pattern = unsafe { core::ptr::addr_of!((*hd_ptr).upatternrx).read_volatile() };
-        if pattern != RX_HD_PATTERN {
-            self.rx1_rd = wr;
-            pac::WIFI.rx_buf1_rd().write_value(self.rx1_rd);
-            return None;
-        }
-
-        let first_pbd = unsafe { core::ptr::addr_of!((*hd_ptr).first_pbd_ptr).read_volatile() };
-        let frmlen = unsafe { core::ptr::addr_of!((*hd_ptr).frmlen).read_volatile() } as usize;
-        let rssi1 = unsafe {
-            core::ptr::addr_of!((*hd_ptr).rx_vec_1)
-                .cast::<i8>()
-                .add(5)
-                .read_volatile()
-        };
-
-        // Walk the rx_pbd chain (port of rxl_go_to_last_rbd): copy payload segments without
-        // pulling ring headers across wrap boundaries, and compute the exact next read pointer.
-        let mut copied = 0usize;
-        let target_len = frmlen.min(out.len());
-        let mut pbd_addr = first_pbd;
-        let mut last_end: Option<u32> = None;
-
-        for _ in 0..16 {
-            if pbd_addr == 0
-                || (pbd_addr & 3) != 0
-                || pbd_addr < self.rx1_start
-                || pbd_addr > self.rx1_end - 20
-            {
-                break;
-            }
-            let pbd = core::ptr::with_exposed_provenance::<RxPbd>(pbd_addr as usize);
-            let seg_start = unsafe { core::ptr::addr_of!((*pbd).datastartptr).read_volatile() };
-            let seg_end = unsafe { core::ptr::addr_of!((*pbd).dataendptr).read_volatile() };
-            let bufstat = unsafe { core::ptr::addr_of!((*pbd).bufstatinfo).read_volatile() };
-            let next_pbd = unsafe { core::ptr::addr_of!((*pbd).next).read_volatile() };
-
-            if seg_start >= self.rx1_start && seg_end >= seg_start && seg_end < self.rx1_end {
-                last_end = Some(seg_end);
-                let seg_len = (seg_end - seg_start + 1) as usize;
-                let take = seg_len.min(target_len.saturating_sub(copied));
-                for i in 0..take {
-                    out[copied + i] = unsafe {
-                        core::ptr::with_exposed_provenance::<u8>(seg_start as usize + i)
-                            .read_volatile()
-                    };
-                }
-                copied += take;
-            }
-            if (bufstat & 1) != 0 {
-                break;
-            }
-            pbd_addr = next_pbd;
-        }
-
-        let mut next_rd_addr = match last_end {
-            Some(end_byte) => (end_byte & !3).wrapping_add(4),
-            None => rd_addr.wrapping_add(RXDESC_SIZE),
-        };
-        if next_rd_addr >= self.rx1_end || next_rd_addr < self.rx1_start {
-            next_rd_addr = self.rx1_start;
-        }
-        if next_rd_addr < rd_addr {
-            wrap_bit ^= 0x8000_0000;
-        }
-        self.rx1_rd = wrap_bit | next_rd_addr;
-        pac::WIFI.rx_buf1_rd().write_value(self.rx1_rd);
-
-        Some((copied, frmlen, rssi1))
+        self.rx1.poll_raw(out).or_else(|| self.rx2.poll_raw(out))
     }
 
     /// Transmit a raw 802.11 MPDU (without 4-byte FCS; NXMAC appends FCS) on the `AC1` (BE) queue.
@@ -576,7 +653,7 @@ impl<'d> Wifi<'d> {
         unsafe {
             core::ptr::addr_of_mut!((*pol).upatterntx).write_volatile(TX_POL_PATTERN);
             core::ptr::addr_of_mut!((*pol).phycntrlinfo1).write_volatile(0);
-            core::ptr::addr_of_mut!((*pol).phycntrlinfo2).write_volatile(1); // antenna 0
+            core::ptr::addr_of_mut!((*pol).phycntrlinfo2).write_volatile(1); // antenna-set mask (1 << ntx) - 1
             core::ptr::addr_of_mut!((*pol).maccntrlinfo1).write_volatile(0);
             core::ptr::addr_of_mut!((*pol).maccntrlinfo2).write_volatile(0xFFFF_0704);
             core::ptr::addr_of_mut!((*pol).ratecntrlinfo).write_volatile([rate_code, 0, 0, 0]);
@@ -615,12 +692,22 @@ impl<'d> Wifi<'d> {
 
         let tx_start = mtime_now_us();
         loop {
-            fence_after_dma();
             let stat = unsafe { core::ptr::addr_of!((*hd).statinfo).read_volatile() };
+            fence_after_dma();
             if (stat & TX_STAT_DONE) != 0 {
                 return Ok((stat & TX_STAT_SUCCESS) != 0);
             }
-            if mtime_now_us().wrapping_sub(tx_start) > 50_000 {
+            if mtime_now_us().wrapping_sub(tx_start) > 150_000 {
+                // Halt AC1 cleanly (txl_cntrl_halt_ac(1)) so DMA no longer owns tx_hd/tx_buf.
+                pac::WIFI.dma_cntrl_set().write_value(0x0002_0000);
+                let halt_start = mtime_now_us();
+                while ((pac::WIFI.dma_status_2().read() >> 8) & 0x3) != 0 {
+                    if mtime_now_us().wrapping_sub(halt_start) > 10_000 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                pac::WIFI.dma_cntrl_clear().write_value(0x0002_0000);
                 return Err(Error::TxTimeout);
             }
             core::hint::spin_loop();
@@ -639,7 +726,12 @@ impl<'d> Wifi<'d> {
         timeout_ms: u32,
     ) -> Result<(bool, Option<ApInfo>), Error> {
         self.set_channel(channel)?;
+        self.set_bssid(bssid);
         self.set_sta_mode();
+        // During active probe scanning, accept Probe Responses and management frames from any BSSID.
+        self.with_mac_idle(|_| {
+            pac::WIFI.rx_cntrl().write_value(0x7FFF_FFDE);
+        });
 
         let ssid_len = ssid.len().min(32);
         let mut req = [0u8; 96];
@@ -660,11 +752,10 @@ impl<'d> Wifi<'d> {
         req[pos + 2..pos + 2 + ssid_len].copy_from_slice(&ssid[..ssid_len]);
         pos += 2 + ssid_len;
         // IE 1: Supported Rates (1, 2, 5.5, 11, 6, 12, 24, 54 Mbps)
-        const RATES: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x0C, 0x18, 0x30, 0x6C];
         req[pos] = 1;
-        req[pos + 1] = RATES.len() as u8;
-        req[pos + 2..pos + 2 + RATES.len()].copy_from_slice(&RATES);
-        pos += 2 + RATES.len();
+        req[pos + 1] = SUPPORTED_RATES_IE.len() as u8;
+        req[pos + 2..pos + 2 + SUPPORTED_RATES_IE.len()].copy_from_slice(&SUPPORTED_RATES_IE);
+        pos += 2 + SUPPORTED_RATES_IE.len();
 
         let tx_acked = self.send_raw_80211(&req[..pos], RATE_1M_DSSS)?;
 
@@ -751,11 +842,10 @@ impl<'d> Wifi<'d> {
         assoc[pos + 1] = ssid_len as u8;
         assoc[pos + 2..pos + 2 + ssid_len].copy_from_slice(&ap.ssid[..ssid_len]);
         pos += 2 + ssid_len;
-        const RATES: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x0C, 0x18, 0x30, 0x6C];
         assoc[pos] = 1;
-        assoc[pos + 1] = RATES.len() as u8;
-        assoc[pos + 2..pos + 2 + RATES.len()].copy_from_slice(&RATES);
-        pos += 2 + RATES.len();
+        assoc[pos + 1] = SUPPORTED_RATES_IE.len() as u8;
+        assoc[pos + 2..pos + 2 + SUPPORTED_RATES_IE.len()].copy_from_slice(&SUPPORTED_RATES_IE);
+        pos += 2 + SUPPORTED_RATES_IE.len();
 
         if !self.send_raw_80211(&assoc[..pos], RATE_1M_DSSS)? {
             return Err(Error::ConnectFailed);
@@ -802,18 +892,19 @@ impl<'d> Wifi<'d> {
         self.send_raw_80211(&mpdu[..30 + rest_len], RATE_6M_OFDM)
     }
 
-    /// Poll for an incoming 802.11 Data frame (FromDS=1, LLC/SNAP) addressed to `self.mac` or
-    /// broadcast/multicast, and decapsulate it into an Ethernet II frame in `out`.
+    /// Poll for an incoming 802.11 Data frame (FromDS=1, LLC/SNAP, unencrypted, non-A-MSDU)
+    /// from our associated BSSID addressed to `self.mac` or broadcast/multicast, and decapsulate
+    /// it into an Ethernet II frame in `out`.
     pub fn poll_rx_ethernet(&mut self, out: &mut [u8]) -> Option<usize> {
         let mut mpdu = [0u8; 1600];
-        let (copied, _, _) = self.poll_rx_raw(&mut mpdu)?;
-        if copied < 32 {
+        let (copied, frmlen, _) = self.poll_rx_raw(&mut mpdu)?;
+        if copied < frmlen || copied < 32 {
             return None;
         }
         let fc0 = mpdu[0];
         let fc1 = mpdu[1];
-        // Data (type = 2 -> bits 3:2 == 0b10), FromDS = 1, ToDS = 0
-        if (fc0 & 0x0C) != 0x08 || (fc1 & 0x03) != 0x02 {
+        // Data (type = 2 -> bits 3:2 == 0b10), FromDS = 1, ToDS = 0, Protected = 0
+        if (fc0 & 0x0C) != 0x08 || (fc1 & 0x43) != 0x02 {
             return None;
         }
         let is_qos = (fc0 & 0x80) != 0;
@@ -821,9 +912,16 @@ impl<'d> Wifi<'d> {
         if copied < hdr_len + 8 {
             return None;
         }
+        // Reject A-MSDU subframes (QoS Control bit 7)
+        if is_qos && (mpdu[24] & 0x80) != 0 {
+            return None;
+        }
         // addr1 = DA, addr2 = BSSID, addr3 = SA
         let da = &mpdu[4..10];
         if da != self.mac && (da[0] & 1) == 0 {
+            return None;
+        }
+        if self.bssid != [0; 6] && mpdu[10..16] != self.bssid {
             return None;
         }
         if mpdu[hdr_len..hdr_len + 6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
@@ -967,7 +1065,6 @@ const MODEM_INIT_CORE_TAIL: &[(usize, u32, u32)] = &[
     (0x2000_1400, 0xFFFF_BFFF, 0x0000_4000),
     (0x2000_1400, 0xFFFF_FDFF, 0x0000_0200),
     (0x2000_1400, 0xFFFF_FEFF, 0x0000_0100),
-    (0x2000_0540, 0xFFFF_F0FF, 0x0000_0C00),
     (0x2000_0544, 0xFFFF_FFFB, 0x0000_0000),
     (0x2000_1220, 0xF7FF_FFFF, 0x0000_0000),
     (0x2000_2CA8, 0xF0FF_FFFF, 0x0700_0000),

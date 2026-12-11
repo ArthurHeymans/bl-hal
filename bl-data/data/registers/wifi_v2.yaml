@@ -34,15 +34,28 @@ block/Wifi:
       description: Local TSF timer low 32 bits (microseconds).
       byte_offset: 0x0120
       access: Read
+    - name: edca_ac1
+      description: EDCA AC1 (Best Effort) parameters (AIFSN/CWmin/CWmax/TXOP, 0x24B0_0204).
+      byte_offset: 0x0204
     - name: dma_sw_rst
       description: Platform DMA / MAC software reset (self-clearing, 0x24B0_8050).
       byte_offset: 0x8050
+    - name: bss_addr_mask_lo
+      description: Secondary MAC/VIF address mask low (zeroed in mm_hw_info_set, 0x24B0_80A4).
+      byte_offset: 0x80a4
+    - name: bss_addr_mask_hi
+      description: Secondary MAC/VIF address mask high (zeroed in mm_hw_info_set, 0x24B0_80A8).
+      byte_offset: 0x80a8
     - name: dma_cntrl_set
-      description: TX/RX DMA control set (write 0x400 to trigger AC1/BE new head, 0x24B0_8180).
+      description: TX/RX DMA control set (newhead/newtail/halt triggers, 0x24B0_8180).
       byte_offset: 0x8180
       access: Write
+    - name: dma_cntrl_clear
+      description: TX/RX DMA control clear (clear halt/status bits, 0x24B0_8184).
+      byte_offset: 0x8184
+      access: Write
     - name: dma_status_2
-      description: TX DMA channel state register (AC1/BE bits 9..8, 0x24B0_8188).
+      description: "TX DMA channel states (2 bits per queue: BCN/AC0/AC1/AC2/AC3, 0x24B0_8188)."
       byte_offset: 0x8188
       access: Read
     - name: tx_bcn_head_ptr
