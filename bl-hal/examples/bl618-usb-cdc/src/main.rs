@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::Write as _;
+
 use bl_hal::bind_interrupts;
 use bl_hal::peripherals;
 use bl_hal::uart::{self, Config as UartConfig, Uart};
@@ -10,8 +12,26 @@ use embassy_futures::join::join;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config as UsbConfig};
 use embedded_io_async::Write as _;
-use panic_halt as _;
 use static_cell::StaticCell;
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    struct RawUart0;
+    impl core::fmt::Write for RawUart0 {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let regs = bl_hal::pac::UART0;
+            for b in s.bytes() {
+                while regs.fifo_config_1().read().tx_fifo_cnt() == 0 {}
+                regs.fifo_wdata().write_value(b);
+            }
+            Ok(())
+        }
+    }
+    let _ = writeln!(RawUart0, "\r\nPANIC: {info}\r");
+    loop {
+        core::hint::spin_loop();
+    }
+}
 
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
@@ -63,6 +83,11 @@ async fn usb_task(p: bl_hal::Peripherals) {
 
     let mut class = CdcAcmClass::new(&mut builder, &mut state, 64);
     let mut usb = builder.build();
+
+    let _ = console
+        .write_all(b"USB built, starting usb.run()...\r\n")
+        .await;
+    let _ = console.flush().await;
 
     let usb_fut = usb.run();
     let echo_fut = async {

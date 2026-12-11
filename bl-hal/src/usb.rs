@@ -290,8 +290,20 @@ fn phy_and_clock_init() {
             .modify(|w| w.set_usbpll_rstb(true));
     });
 
-    // BL616 USB PHY power-on sequence (exact bouffalo_sdk bflb_usb_phy_init).
+    // Power-cycle the USB PHY briefly so the host hub detects a clean disconnect
+    // if the BootROM had already enumerated USB ISP before handoff.
     let pds = pac::PDS;
+    pds.usb_phy_ctrl().modify(|w| {
+        w.set_pu_usb20_psw(false);
+        w.set_ponrst(false);
+    });
+    pds.usb_ctl().modify(|w| {
+        w.set_sw_rst_n(false);
+        w.set_ext_susp_n(false);
+    });
+    delay_us(50_000);
+
+    // BL616 USB PHY power-on sequence (exact bouffalo_sdk bflb_usb_phy_init).
     pds.usb_phy_ctrl().modify(|w| w.set_xtlsel(0));
     pds.usb_phy_ctrl().modify(|w| w.set_pu_usb20_psw(true));
     pds.usb_phy_ctrl().modify(|w| w.set_ponrst(true));
@@ -477,6 +489,8 @@ impl<'d> embassy_usb_driver::Driver<'d> for Driver<'d> {
 
     fn start(self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
         HIGH_SPEED.store(self.config.high_speed, Ordering::Relaxed);
+        // Signal initial VBUS power so embassy-usb transitions Unpowered -> enable().
+        BUS_EVENTS.store(BUS_EVT_POWER, Ordering::Release);
         (
             Bus {
                 _peri: self._peri,
@@ -716,6 +730,9 @@ impl embassy_usb_driver::Bus for Bus<'_> {
         let usb = pac::USB;
         usb.dev_ctl().modify(|w| w.set_glint_en(false));
         usb.phy_tst().modify(|w| w.set_unplug(true));
+        // Hold D+ pull-up disconnected long enough for the host hub to detect
+        // disconnect if the BootROM had already enumerated USB ISP.
+        delay_us(50_000);
         usb.dev_ctl().modify(|w| {
             w.set_cap_rmwakup(false);
             w.set_chip_en(true);
@@ -780,9 +797,6 @@ impl embassy_usb_driver::Bus for Bus<'_> {
         usb.dev_ctl().modify(|w| w.set_glint_en(true));
 
         crate::rt::enable_irq(UsbIrq::IRQ);
-
-        BUS_EVENTS.fetch_or(BUS_EVT_POWER, Ordering::Release);
-        BUS_WAKER.wake();
     }
 
     async fn disable(&mut self) {
