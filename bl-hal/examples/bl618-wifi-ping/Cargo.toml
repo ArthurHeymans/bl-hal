@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 udp-bench = ["embassy-net/udp"]
+tcp-echo = ["embassy-net/tcp"]
 
 [dependencies]
 bl-hal = { path = "../..", features = ["bl618", "memory-x", "wifi-net"] }

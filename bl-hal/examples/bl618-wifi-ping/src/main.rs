@@ -29,6 +29,38 @@ async fn net_task(mut runner: Runner<'static, WifiNetDriver<'static>>) -> ! {
     runner.run().await
 }
 
+/// One connection at a time. Dropping the socket on error releases its slot
+/// before the next accept, including when a peer resets mid-transfer.
+#[cfg(feature = "tcp-echo")]
+#[embassy_executor::task]
+async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
+    use embassy_net::tcp::TcpSocket;
+    use embassy_time::Duration;
+
+    let mut rx = [0; 16 * 1024];
+    let mut tx = [0; 16 * 1024];
+    let mut buf = [0; 4096];
+    loop {
+        stack.wait_config_up().await;
+        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+        socket.set_timeout(Some(Duration::from_secs(15)));
+        if socket.accept(5002).await.is_err() {
+            Timer::after_millis(100).await;
+            continue;
+        }
+        while let Ok(n) = socket.read(&mut buf).await {
+            if n == 0 {
+                socket.close();
+                let _ = socket.flush().await;
+                break;
+            }
+            if socket.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
 // Run peer.py on UDP_PEER before boot. Keep the destination fixed at build time.
 #[cfg(feature = "udp-bench")]
 async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
@@ -280,6 +312,8 @@ async fn wifi_main(spawner: Spawner) {
     let config = NetConfig::dhcpv4(DhcpConfig::default());
     let (stack, runner) = embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
     spawner.spawn(net_task(runner).unwrap());
+    #[cfg(feature = "tcp-echo")]
+    spawner.spawn(echo_task(stack).unwrap());
 
     for _ in 0..10 {
         if let Some(cfg) = stack.config_v4() {
