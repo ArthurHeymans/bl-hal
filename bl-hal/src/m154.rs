@@ -91,6 +91,10 @@ pub enum Error {
     Timeout,
     /// On-chip VCO frequency calibration failed to converge or timed out.
     CalibrationFailed,
+    /// Frame requested an IEEE 802.15.4 ACK but none arrived in time.
+    NoAck,
+    /// Requested channel is outside `11..=26`.
+    InvalidChannel,
 }
 
 /// Hardware Clear Channel Assessment (CCA) / Energy Detection measurement.
@@ -298,7 +302,10 @@ impl Handler<crate::interrupt::typelevel::M154_INT> for InterruptHandler {
 /// Requires a 40 MHz main crystal (`XCLK = 40 MHz`) for the built-in RF PLL and VCO LUT tables.
 pub struct Radio<'d, M: Mode> {
     _peri: Peri<'d, M154>,
+    channel: Channel,
     csma: bool,
+    #[cfg(feature = "openthread")]
+    in_rx: bool,
     cal: CalSummary,
     _mode: PhantomData<M>,
 }
@@ -352,7 +359,10 @@ impl<'d> Radio<'d, Blocking> {
         m154_init_hw(config);
         Ok(Self {
             _peri: peri,
+            channel: config.channel,
             csma: config.csma,
+            #[cfg(feature = "openthread")]
+            in_rx: false,
             cal,
             _mode: PhantomData,
         })
@@ -430,7 +440,10 @@ impl<'d> Radio<'d, Async> {
 
         Ok(Self {
             _peri: peri,
+            channel: config.channel,
             csma: config.csma,
+            #[cfg(feature = "openthread")]
+            in_rx: false,
             cal,
             _mode: PhantomData,
         })
@@ -504,8 +517,14 @@ impl<'d, M: Mode> Radio<'d, M> {
         self.cal
     }
 
+    /// Currently configured IEEE 802.15.4 channel.
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
     /// Tune the radio to an IEEE 802.15.4 channel (`11..=26`).
     pub fn set_channel(&mut self, channel: Channel) {
+        self.channel = channel;
         let freq = channel.freq_mhz();
         rf::config_channel(freq);
         pac::M154.ctrl().modify(|w| w.set_freq_mhz(freq));
@@ -1195,5 +1214,263 @@ mod rf {
             vco_idac_lo: idac_cw[0],
             vco_idac_hi: idac_cw[20],
         })
+    }
+}
+
+#[cfg(feature = "openthread")]
+mod openthread_impl {
+    use core::future::poll_fn;
+    use core::sync::atomic::Ordering;
+    use core::task::Poll;
+
+    use openthread_driver::radio::{
+        Capabilities, Config as OtConfig, PsduRxInfo, PsduTxInfo, RSSI_INVALID,
+        Radio as OtRadio, RadioCaps, RadioClock, RadioError, RadioErrorKind, RadioEvent,
+        SrcMatchConfig,
+    };
+
+    use super::{
+        Channel, Error, INT_RX_DONE, INT_RX_GROUP, INT_RX_RAW, RX_ACTIVE, RX_RING, RX_WAKER,
+        Radio, rx_off,
+    };
+    use crate::mode::Async;
+    use crate::pac;
+
+    fn mtime_now_us() -> u64 {
+        let lo = core::ptr::without_provenance::<u32>(0xE000_BFF8);
+        let hi = core::ptr::without_provenance::<u32>(0xE000_BFFC);
+        loop {
+            let h = unsafe { hi.read_volatile() };
+            let l = unsafe { lo.read_volatile() };
+            if h == unsafe { hi.read_volatile() } {
+                return (u64::from(h) << 32) | u64::from(l);
+            }
+        }
+    }
+
+    impl RadioError for Error {
+        fn kind(&self) -> RadioErrorKind {
+            match self {
+                Error::CsmaFailed => RadioErrorKind::ChannelAccessFailure,
+                Error::NoAck => RadioErrorKind::NoAck,
+                _ => RadioErrorKind::Other,
+            }
+        }
+    }
+
+    impl OtRadio for Radio<'_, Async> {
+        type Error = Error;
+
+        async fn init(&mut self) -> Result<RadioCaps, Self::Error> {
+            let mut caps = RadioCaps::new();
+            caps.phy = Capabilities::CSMA_BACKOFF | Capabilities::ENERGY_SCAN;
+            caps.receive_sensitivity = -98;
+            caps.default_tx_power = 15;
+            caps.default_cca_threshold = -75;
+            caps.clock = Some(RadioClock(mtime_now_us));
+            Ok(caps)
+        }
+
+        async fn set_config(&mut self, config: &OtConfig) -> Result<(), Self::Error> {
+            if let Some(pan) = config.pan_id {
+                self.set_pan_id(pan);
+            }
+            if let Some(short) = config.short_addr {
+                self.set_short_addr(short);
+            }
+            if let Some(alt) = config.alt_short_addr {
+                pac::M154.pan_short_2().modify(|w| {
+                    w.set_pan_id(config.pan_id.unwrap_or(0xFFFF));
+                    w.set_short_addr(alt);
+                });
+            }
+            self.set_promiscuous(config.promiscuous);
+            Ok(())
+        }
+
+        async fn set_src_match_config(
+            &mut self,
+            _config: &SrcMatchConfig,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn set_receive(&mut self, channel: u8) -> Result<(), Self::Error> {
+            let ch = Channel::new(channel).ok_or(Error::InvalidChannel)?;
+            if self.channel != ch {
+                self.set_channel(ch);
+            }
+            critical_section::with(|_| {
+                pac::M154
+                    .int_clr()
+                    .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+                RX_ACTIVE.store(true, Ordering::Release);
+                pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
+                pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
+            });
+            self.in_rx = true;
+            Ok(())
+        }
+
+        async fn set_sleep(&mut self) -> Result<(), Self::Error> {
+            critical_section::with(|_| {
+                RX_ACTIVE.store(false, Ordering::Release);
+                pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                rx_off();
+                unsafe { (*RX_RING.0.get()).clear() };
+                pac::M154
+                    .int_clr()
+                    .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+            });
+            self.in_rx = false;
+            Ok(())
+        }
+
+        async fn energy_scan(
+            &mut self,
+            channel: u8,
+            duration_millis: u16,
+        ) -> Result<i8, Self::Error> {
+            let ch = Channel::new(channel).ok_or(Error::InvalidChannel)?;
+            let prev_ch = self.channel;
+            let was_rx = self.in_rx;
+            if was_rx {
+                RX_ACTIVE.store(false, Ordering::Release);
+                pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                rx_off();
+            }
+            if ch != prev_ch {
+                self.set_channel(ch);
+            }
+
+            let start_us = mtime_now_us();
+            let dur_us = u64::from(duration_millis).saturating_mul(1000).max(128);
+            let mut max_rssi = i8::MIN;
+            let mut sampled = false;
+            loop {
+                if let Ok(cca) = self.cca() {
+                    max_rssi = max_rssi.max(cca.rssi_dbm);
+                    sampled = true;
+                }
+                if mtime_now_us().wrapping_sub(start_us) >= dur_us {
+                    break;
+                }
+            }
+
+            if ch != prev_ch {
+                self.set_channel(prev_ch);
+            }
+            if was_rx {
+                self.set_receive(prev_ch.number()).await?;
+            }
+            Ok(if sampled { max_rssi } else { RSSI_INVALID })
+        }
+
+        async fn transmit(
+            &mut self,
+            psdu: &mut [u8],
+            _psdu_tx: &mut PsduTxInfo,
+            channel: u8,
+            _power: i8,
+            cca_threshold: Option<i8>,
+            ack_psdu_buf: &mut [u8],
+        ) -> Result<Option<PsduRxInfo>, Self::Error> {
+            if psdu.len() < 5 || psdu.len() > 127 {
+                return Err(Error::InvalidFrameLength);
+            }
+            let ch = Channel::new(channel).ok_or(Error::InvalidChannel)?;
+            let prev_ch = self.channel;
+            let was_rx = self.in_rx;
+
+            if ch != prev_ch {
+                self.set_channel(ch);
+            }
+            let prev_csma = self.csma;
+            self.csma = cca_threshold.is_some();
+
+            // Pause background RX during TX so MAC is idle.
+            if was_rx {
+                critical_section::with(|_| {
+                    pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                    rx_off();
+                });
+            }
+
+            let ack_req = (psdu[0] & 0x20) != 0;
+            let tx_seq = psdu[2];
+            let mpdu_len = psdu.len() - 2; // M154 appends 2-byte hardware FCS
+            let tx_res = self.send(&psdu[..mpdu_len]).await;
+            self.csma = prev_csma;
+
+            let result = match tx_res {
+                Err(e) => Err(e),
+                Ok(()) if !ack_req => Ok(None),
+                Ok(()) => {
+                    // Wait up to 1.5 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ACK.
+                    critical_section::with(|_| {
+                        RX_ACTIVE.store(true, Ordering::Release);
+                        pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
+                        pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
+                    });
+                    let deadline_us = mtime_now_us().wrapping_add(1500);
+                    let mut ack_info = None;
+                    while mtime_now_us() < deadline_us {
+                        let maybe = critical_section::with(|_| unsafe { (*RX_RING.0.get()).pop() });
+                        if let Some(pkt) = maybe {
+                            let bytes = pkt.psdu();
+                            // Frame type 2 = Ack, matching sequence number
+                            if pkt.crc_ok
+                                && bytes.len() >= 5
+                                && (bytes[0] & 0x07) == 2
+                                && bytes[2] == tx_seq
+                            {
+                                let n = bytes.len().min(ack_psdu_buf.len());
+                                ack_psdu_buf[..n].copy_from_slice(&bytes[..n]);
+                                let mut info = PsduRxInfo::new(n, channel);
+                                info.rssi = Some(pkt.rssi_dbm);
+                                info.lqi = Some(pkt.lqi);
+                                info.timestamp_us = Some(mtime_now_us());
+                                ack_info = Some(info);
+                                break;
+                            }
+                        }
+                        core::hint::spin_loop();
+                    }
+                    ack_info.ok_or(Error::NoAck).map(Some)
+                }
+            };
+
+            // Restore channel and background RX state.
+            if ch != prev_ch {
+                self.set_channel(prev_ch);
+            }
+            if was_rx {
+                let _ = self.set_receive(prev_ch.number()).await;
+            } else {
+                let _ = self.set_sleep().await;
+            }
+            result
+        }
+
+        async fn next_event(&mut self, psdu_buf: &mut [u8]) -> Result<RadioEvent, Self::Error> {
+            let pkt = poll_fn(|cx| {
+                RX_WAKER.register(cx.waker());
+                let frame = critical_section::with(|_| unsafe { (*RX_RING.0.get()).pop() });
+                match frame {
+                    Some(f) => Poll::Ready(f),
+                    None => Poll::Pending,
+                }
+            })
+            .await;
+
+            let bytes = pkt.psdu();
+            let n = bytes.len().min(psdu_buf.len());
+            psdu_buf[..n].copy_from_slice(&bytes[..n]);
+            let mut info = PsduRxInfo::new(n, self.channel.number());
+            info.rssi = Some(pkt.rssi_dbm);
+            info.lqi = Some(pkt.lqi);
+            info.timestamp_us = Some(mtime_now_us());
+            Ok(RadioEvent::Rx(info))
+        }
     }
 }

@@ -18,6 +18,7 @@ embedded-hal-async = "1.0"
 embedded-io = "0.7"
 embedded-io-async = "0.7"
 embedded-storage = "0.3"
+openthread-driver = { version = "0.1", optional = true }
 rand_core = { version = "0.6", default-features = false }
 riscv = "0.16"
 xuantie-riscv = { git = "https://github.com/rustsbi/xuantie", rev = "b0837ce0dd373481f70deab30fb139da7f8cae06" }
@@ -33,6 +34,7 @@ rt = ["critical-section/restore-state-bool"]
 embassy = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
 time-driver-mtime = ["embassy"]
 memory-x = ["bl-metapac/memory-x"]
+openthread = ["dep:openthread-driver"]
 
 # Chip selection (enable exactly one)
 bl616 = ["bl-metapac/bl616", "bl-metadata/bl616"]
