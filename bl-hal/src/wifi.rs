@@ -798,8 +798,14 @@ impl<'d> Wifi<'d> {
 
         // Copy frame into uncached WRAM TX buffer.
         let dst = core::ptr::with_exposed_provenance_mut::<u8>(self.tx_buf_addr as usize);
-        for (i, &b) in frame.iter().enumerate() {
-            unsafe { dst.add(i).write_volatile(b) };
+        // wram_uncached_addr checks word alignment. The source and frame
+        // length need not be aligned, so copy the final bytes separately.
+        let (words, tail) = frame.as_chunks::<4>();
+        for (i, word) in words.iter().enumerate() {
+            unsafe { dst.cast::<u32>().add(i).write_volatile(u32::from_ne_bytes(*word)) };
+        }
+        for (i, &b) in tail.iter().enumerate() {
+            unsafe { dst.add(words.len() * 4 + i).write_volatile(b) };
         }
 
         // Populate TX policy table (matching txl_frame_init 2.4 GHz defaults).
