@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "bl-usb-load"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+libc = "0.2"
+sha2 = "0.10"

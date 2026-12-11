@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imac-unknown-none-elf
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify bl-data regeneration is up to date
+        run: |
+          cargo run -p bl-data -- --data-dir bl-data/data --out-metadata bl-metadata --out-metapac bl-metapac
+          git diff --exit-code bl-metadata bl-metapac
+
+      - name: Clippy bl-data and bl-metadata
+        run: cargo clippy -p bl-data -p bl-metadata -- -D warnings
+
+      - name: Clippy bl-hal (BL618 / BL616 / no-default-features)
+        run: |
+          cargo clippy -p bl-hal --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
+          cargo clippy -p bl-hal --features bl616 --target riscv32imac-unknown-none-elf -- -D warnings
+          cargo clippy -p bl-hal --no-default-features --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
+
+      - name: Build and clippy examples
+        run: |
+          for ex in bl618-embassy bl618-selftest bl618-usb-cdc bl618-usb-boot; do
+            (cd "bl-hal/examples/$ex" && cargo clippy --release -- -D warnings && cargo build --release)
+          done
+
+      - name: Build and clippy host tool (bl-usb-load)
+        run: |
+          (cd tools/bl-usb-load && cargo clippy --release -- -D warnings && cargo build --release)
