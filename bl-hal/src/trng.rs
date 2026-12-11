@@ -17,19 +17,25 @@ pub enum Error {
 
 /// BL616/BL618 hardware True Random Number Generator (`SEC_ENG` TRNG0).
 pub struct Trng<'d> {
-    _peri: Peri<'d, SEC_ENG>,
+    _marker: core::marker::PhantomData<&'d mut SEC_ENG>,
 }
 
 impl<'d> Trng<'d> {
     /// Enable the security engine clock gate and initialize TRNG0.
-    pub fn new(peri: Peri<'d, SEC_ENG>) -> Self {
+    pub fn new(_peri: Peri<'d, SEC_ENG>) -> Self {
+        Self::new_unchecked()
+    }
+
+    pub(crate) fn new_unchecked() -> Self {
         critical_section::with(|_| {
             pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
         });
         pac::SEC_ENG
             .se_trng_0_ctrl_0()
             .modify(|w| w.set_en(true));
-        Self { _peri: peri }
+        Self {
+            _marker: core::marker::PhantomData,
+        }
     }
 
     fn wait_idle() -> Result<(), Error> {
@@ -70,8 +76,14 @@ impl<'d> Trng<'d> {
             let word = regs.se_trng_0_dout(i).read();
             out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
         }
-        regs.se_trng_0_ctrl_0()
-            .modify(|w| w.set_dout_clr_1t(true));
+        // Match bouffalo_sdk bflb_sec_trng.c tail: explicitly clear trig_1t, pulse dout_clr_1t,
+        // disable TRNG, and pulse int_clr_1t so latched bits never leak into the next read.
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_trig_1t(false));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_dout_clr_1t(true));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_dout_clr_1t(false));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_en(false));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_int_clr_1t(true));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_int_clr_1t(false));
         Ok(())
     }
 

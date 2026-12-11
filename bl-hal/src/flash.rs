@@ -11,9 +11,7 @@ use crate::peripherals::FLASH;
 const ROM_APITABLE: *const usize = 0x9001_5800 as *const usize;
 const ROM_API_AON_POWER_ON_SFREG: usize = 12;
 const ROM_API_GLB_SET_SF_CLK: usize = 152;
-const ROM_API_SF_CFG_INIT_FLASH_GPIO: usize = 323;
 const ROM_API_SF_CFG_FLASH_IDENTIFY: usize = 325;
-const ROM_API_SFLASH_GET_JEDEC_ID: usize = 395;
 const ROM_API_SFLASH_INIT: usize = 398;
 const ROM_API_XIP_SFLASH_ERASE_NEED_LOCK: usize = 440;
 const ROM_API_XIP_SFLASH_READ_NEED_LOCK: usize = 444;
@@ -80,7 +78,7 @@ impl<'d> Flash<'d> {
     /// Initialize and identify the onboard SPI NOR flash (for RAM-resident firmware).
     pub fn new(peri: Peri<'d, FLASH>) -> Result<Self, Error> {
         let pc = Self::new as *const () as usize as u32;
-        if pc >= 0xA000_0000 {
+        if (0xA000_0000..0xA800_0000).contains(&pc) {
             return Err(Error::RunningFromXip);
         }
 
@@ -88,17 +86,14 @@ impl<'d> Flash<'d> {
         type FnSetSfClk = unsafe extern "C" fn(u8, u8, u8) -> i32;
         type FnSFlashInit = unsafe extern "C" fn(*const u8, *const u8);
         type FnIdentify = unsafe extern "C" fn(u8, u8, u8, *mut u8, u8, u8) -> u32;
-        type FnInitGpio = unsafe extern "C" fn(u8, u8) -> i32;
-        type FnGetJedec = unsafe extern "C" fn(*mut u8, *mut u8);
 
         let mut cfg = [0u8; 84];
         let jedec_id = critical_section::with(|_| unsafe {
             let f_aon: FnAonSfReg = rom_fn(ROM_API_AON_POWER_ON_SFREG);
             let _ = f_aon();
 
-            // Power on LDO18IO for embedded SiP 1.8V flash (GLB_LDO18IO at 0x2000_0884).
-            let ldo18 = 0x2000_0884usize as *mut u32;
-            ldo18.write_volatile(ldo18.read_volatile() | 1);
+            // Power on LDO18IO for embedded SiP 1.8V flash.
+            pac::GLB.ldo18io().modify(|w| w.set_pu(true));
             for _ in 0..40_000 {
                 core::hint::spin_loop();
             }
@@ -113,21 +108,7 @@ impl<'d> Flash<'d> {
 
             let f_id: FnIdentify = rom_fn(ROM_API_SF_CFG_FLASH_IDENTIFY);
             let id = f_id(0, 0x80, 1, cfg.as_mut_ptr(), 0, 0) & 0x00FF_FFFF;
-            if id != 0 && id != 0x00FF_FFFF {
-                return id;
-            }
-            let f_gpio: FnInitGpio = rom_fn(ROM_API_SF_CFG_INIT_FLASH_GPIO);
-            let f_jedec: FnGetJedec = rom_fn(ROM_API_SFLASH_GET_JEDEC_ID);
-            for pin in [0u8, 1, 2, 3, 4, 8] {
-                let _ = f_gpio(pin, 1);
-                let mut jid = [0u8; 4];
-                f_jedec(cfg.as_mut_ptr(), jid.as_mut_ptr());
-                let v = u32::from_le_bytes(jid) & 0x00FF_FFFF;
-                if v != 0 && v != 0x00FF_FFFF {
-                    return v;
-                }
-            }
-            0
+            if id != 0 && id != 0x00FF_FFFF { id } else { 0 }
         });
 
         let capacity = capacity_from_jedec(jedec_id);
@@ -204,12 +185,18 @@ impl NorFlash for Flash<'_> {
             return Ok(());
         }
         type FnErase = unsafe extern "C" fn(*mut u8, u32, i32, u8, u8) -> i32;
-        let len = (to - from) as i32;
-        let rc = critical_section::with(|_| unsafe {
-            let f: FnErase = rom_fn(ROM_API_XIP_SFLASH_ERASE_NEED_LOCK);
-            f(self.cfg.as_mut_ptr(), from, len, 0, 0)
-        });
-        if rc == 0 { Ok(()) } else { Err(Error::RomError) }
+        let mut addr = from;
+        while addr < to {
+            let rc = critical_section::with(|_| unsafe {
+                let f: FnErase = rom_fn(ROM_API_XIP_SFLASH_ERASE_NEED_LOCK);
+                f(self.cfg.as_mut_ptr(), addr, Self::ERASE_SIZE as i32, 0, 0)
+            });
+            if rc != 0 {
+                return Err(Error::RomError);
+            }
+            addr += Self::ERASE_SIZE as u32;
+        }
+        Ok(())
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {

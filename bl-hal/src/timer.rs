@@ -1,14 +1,53 @@
-//! Hardware Timer (`TIMER0` CH0/CH1) and Watchdog (`WDT`) driver for BL616/BL618.
+//! Hardware Timer (`TIMER0` CH0/CH1, blocking + async match IRQ) and Watchdog (`WDT`) driver for BL616/BL618.
 
+use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::Poll;
+
+use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
+use crate::interrupt::typelevel::{
+    Binding, Handler, Interrupt as _, TIMER0_CH0, TIMER0_CH1,
+};
 use crate::pac;
 use crate::pac::timer::vals::ClkSrc;
 use crate::peripherals::TIMER0;
 
 const WDT_KEY1: u16 = 0xBABA;
 const WDT_KEY2: u16 = 0xEB10;
+
+static CH0_WAKER: AtomicWaker = AtomicWaker::new();
+static CH1_WAKER: AtomicWaker = AtomicWaker::new();
+static CH0_FIRED: AtomicBool = AtomicBool::new(false);
+static CH1_FIRED: AtomicBool = AtomicBool::new(false);
+
+/// Interrupt handler for `TIMER0` channel 0 (`TIMER0_CH0`, IRQ 52).
+pub struct Ch0InterruptHandler;
+
+impl Handler<TIMER0_CH0> for Ch0InterruptHandler {
+    unsafe fn on_interrupt() {
+        let regs = pac::TIMER0;
+        regs.tier0().modify(|w| w.set_m0(false));
+        regs.ticr0().write(|w| w.set_m0(true));
+        CH0_FIRED.store(true, Ordering::Release);
+        CH0_WAKER.wake();
+    }
+}
+
+/// Interrupt handler for `TIMER0` channel 1 (`TIMER0_CH1`, IRQ 53).
+pub struct Ch1InterruptHandler;
+
+impl Handler<TIMER0_CH1> for Ch1InterruptHandler {
+    unsafe fn on_interrupt() {
+        let regs = pac::TIMER0;
+        regs.tier1().modify(|w| w.set_m0(false));
+        regs.ticr1().write(|w| w.set_m0(true));
+        CH1_FIRED.store(true, Ordering::Release);
+        CH1_WAKER.wake();
+    }
+}
 
 /// Watchdog expiration action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +61,7 @@ pub enum WdtMode {
 /// Timer/Watchdog clock source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockSource {
-    /// 40 MHz crystal clock (`XCLK`).
+    /// Crystal clock (`XCLK`, 40 MHz on BL618).
     Xtal,
     /// 32 kHz RTC clock.
     Clk32k,
@@ -107,9 +146,35 @@ impl<const CH: u8> HardwareTimer<'_, CH> {
                 }
             });
             if CH == 0 {
+                regs.tier0().write(|w| {
+                    w.set_m0(false);
+                    w.set_m1(false);
+                    w.set_m2(false);
+                });
+                regs.ticr0().write(|w| {
+                    w.set_m0(true);
+                    w.set_m1(true);
+                    w.set_m2(true);
+                });
+                for i in 0..3 {
+                    regs.tmr0(i).write_value(0xFFFF_FFFF);
+                }
                 regs.tplvr0().write_value(0);
                 regs.tplcr0().write(|w| w.set_mode(0));
             } else {
+                regs.tier1().write(|w| {
+                    w.set_m0(false);
+                    w.set_m1(false);
+                    w.set_m2(false);
+                });
+                regs.ticr1().write(|w| {
+                    w.set_m0(true);
+                    w.set_m1(true);
+                    w.set_m2(true);
+                });
+                for i in 0..3 {
+                    regs.tmr1(i).write_value(0xFFFF_FFFF);
+                }
                 regs.tplvr1().write_value(0);
                 regs.tplcr1().write(|w| w.set_mode(0));
             }
@@ -157,6 +222,86 @@ impl<const CH: u8> HardwareTimer<'_, CH> {
     }
 }
 
+impl HardwareTimer<'_, 0> {
+    /// Asynchronously wait for `ticks` of channel 0 using comparator 0 (`TIMER0_CH0` IRQ 52).
+    pub async fn wait_ticks(
+        &mut self,
+        ticks: u32,
+        _irq: impl Binding<TIMER0_CH0, Ch0InterruptHandler>,
+    ) {
+        if ticks == 0 {
+            return;
+        }
+        let regs = pac::TIMER0;
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                critical_section::with(|_| {
+                    pac::TIMER0.tier0().modify(|w| w.set_m0(false));
+                });
+            }
+        }
+        let _guard = Guard;
+        CH0_FIRED.store(false, Ordering::Release);
+        crate::rt::enable_irq(TIMER0_CH0::IRQ);
+        critical_section::with(|_| {
+            let target = regs.tcr0().read().wrapping_add(ticks);
+            regs.ticr0().write(|w| w.set_m0(true));
+            regs.tmr0(0).write_value(target);
+            regs.tier0().modify(|w| w.set_m0(true));
+        });
+        poll_fn(|cx| {
+            CH0_WAKER.register(cx.waker());
+            if CH0_FIRED.load(Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+impl HardwareTimer<'_, 1> {
+    /// Asynchronously wait for `ticks` of channel 1 using comparator 0 (`TIMER0_CH1` IRQ 53).
+    pub async fn wait_ticks(
+        &mut self,
+        ticks: u32,
+        _irq: impl Binding<TIMER0_CH1, Ch1InterruptHandler>,
+    ) {
+        if ticks == 0 {
+            return;
+        }
+        let regs = pac::TIMER0;
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                critical_section::with(|_| {
+                    pac::TIMER0.tier1().modify(|w| w.set_m0(false));
+                });
+            }
+        }
+        let _guard = Guard;
+        CH1_FIRED.store(false, Ordering::Release);
+        crate::rt::enable_irq(TIMER0_CH1::IRQ);
+        critical_section::with(|_| {
+            let target = regs.tcr1().read().wrapping_add(ticks);
+            regs.ticr1().write(|w| w.set_m0(true));
+            regs.tmr1(0).write_value(target);
+            regs.tier1().modify(|w| w.set_m0(true));
+        });
+        poll_fn(|cx| {
+            CH1_WAKER.register(cx.waker());
+            if CH1_FIRED.load(Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
 impl<const CH: u8> Drop for HardwareTimer<'_, CH> {
     fn drop(&mut self) {
         self.stop();
@@ -164,6 +309,9 @@ impl<const CH: u8> Drop for HardwareTimer<'_, CH> {
 }
 
 /// 16-bit hardware Watchdog (`TIMER0` WDT).
+///
+/// Dropping `Watchdog` intentionally does **not** disable a running watchdog; call
+/// [`Watchdog::stop`] explicitly to disarm it.
 pub struct Watchdog<'d> {
     _marker: PhantomData<&'d mut TIMER0>,
 }
@@ -209,6 +357,14 @@ impl Watchdog<'_> {
         });
     }
 
+    /// Clear a pending watchdog interrupt (`WICR`).
+    pub fn clear_interrupt(&mut self) {
+        critical_section::with(|_| {
+            Self::unlock();
+            pac::TIMER0.wicr().write(|w| w.set_wiclr(true));
+        });
+    }
+
     /// Stop and disable the watchdog.
     pub fn stop(&mut self) {
         critical_section::with(|_| {
@@ -227,11 +383,5 @@ impl Watchdog<'_> {
     #[inline]
     pub fn was_reset(&self) -> bool {
         pac::TIMER0.wsr().read().wts()
-    }
-}
-
-impl Drop for Watchdog<'_> {
-    fn drop(&mut self) {
-        self.stop();
     }
 }

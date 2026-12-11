@@ -55,6 +55,10 @@ block/Glb:
       description: Wi-Fi PLL USB clock divider control.
       byte_offset: 0x838
       fieldset: WifiPllCfg10
+    - name: ldo18io
+      description: LDO18IO power regulator control (embedded SiP flash supply).
+      byte_offset: 0x884
+      fieldset: Ldo18Io
     - name: gpio_cfg
       description: Per-pad GPIO configuration registers (GPIO0..34).
       byte_offset: 0x8c4
@@ -236,6 +240,13 @@ fieldset/WifiPllCfg10:
       bit_size: 1
     - name: pu_usbpll_mmdiv
       bit_offset: 29
+      bit_size: 1
+
+fieldset/Ldo18Io:
+  fields:
+    - name: pu
+      description: Power up LDO18IO regulator.
+      bit_offset: 0
       bit_size: 1
 
 fieldset/UartMux:

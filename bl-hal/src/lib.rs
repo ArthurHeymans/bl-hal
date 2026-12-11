@@ -10,6 +10,7 @@ mod macros;
 
 pub mod adc;
 pub mod clocks;
+pub mod crypto;
 pub mod dma;
 pub mod exti;
 pub mod flash;
@@ -17,6 +18,7 @@ pub mod gpio;
 pub mod i2c;
 pub mod pwm;
 pub mod rt;
+pub mod rtc;
 pub mod spi;
 #[cfg(feature = "time-driver-mtime")]
 pub mod time_driver;

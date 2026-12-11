@@ -29,6 +29,7 @@ bind_interrupts!(struct Irqs {
     GPIO_INT0 => exti::InterruptHandler;
     DMA0_ALL => dma::InterruptHandler;
     GPADC_DMA => adc::InterruptHandler;
+    TIMER0_CH0 => bl_hal::timer::Ch0InterruptHandler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -210,39 +211,69 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let _ = console.flush().await;
     }
 
-    // 1g. TRNG hardware entropy (two 32B blocks, non-zero & distinct)
+    // 1g. SEC_ENG crypto::split -> TRNG + SHA-256 (NIST "abc") + AES-128-ECB (FIPS-197)
     {
-        let mut trng = bl_hal::trng::Trng::new(p.SEC_ENG);
+        let mut c = bl_hal::crypto::split(p.SEC_ENG);
         let mut b0 = [0u8; 32];
         let mut b1 = [0u8; 32];
-        let r0 = trng.fill_bytes(&mut b0);
-        let r1 = trng.fill_bytes(&mut b1);
-        let trng_pass = r0.is_ok()
-            && r1.is_ok()
+        let trng_pass = c.trng.fill_bytes(&mut b0).is_ok()
+            && c.trng.fill_bytes(&mut b1).is_ok()
             && b0 != [0u8; 32]
             && b1 != [0u8; 32]
             && b0 != b1;
+
+        const NIST_SHA256_ABC: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        let sha_pass = c.sha.digest(b"abc") == Ok(NIST_SHA256_ABC);
+
+        const AES128_KEY: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        const AES128_PT: [u8; 16] = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a,
+        ];
+        const AES128_CT: [u8; 16] = [
+            0x3a, 0xd7, 0x7b, 0xb4, 0x0d, 0x7a, 0x36, 0x60, 0xa8, 0x9e, 0xca, 0xf3, 0x24, 0x66,
+            0xef, 0x97,
+        ];
+        let mut ct = [0u8; 16];
+        let mut pt = [0u8; 16];
+        let key = bl_hal::crypto::AesKey::Aes128(&AES128_KEY);
+        let aes_pass = c.aes.encrypt_ecb(key, &AES128_PT, &mut ct).is_ok()
+            && ct == AES128_CT
+            && c.aes.decrypt_ecb(key, &ct, &mut pt).is_ok()
+            && pt == AES128_PT;
+
         line.clear();
         let _ = writeln!(
             line,
-            "[1g] TRNG (b0={:02x?} b1={:02x?}): {}\r",
-            &b0[..4],
-            &b1[..4],
-            if trng_pass { "PASS" } else { "FAIL" }
+            "[1g] SEC_ENG (trng={} sha256={} aes128={}): {}\r",
+            trng_pass,
+            sha_pass,
+            aes_pass,
+            if trng_pass && sha_pass && aes_pass {
+                "PASS"
+            } else {
+                "FAIL"
+            }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
     }
 
-    // 1h. TIMER0 CH0 (1 MHz freerun for 10 ms) + Watchdog (count + feed + stop)
+    // 1h. TIMER0 CH0 (1 MHz freerun + async match IRQ 52) + Watchdog (count + feed + stop)
     {
         let mut t = bl_hal::timer::split(p.TIMER0);
         // 40 MHz XTAL / (39 + 1) = 1 MHz
         t.ch0.start_freerun(bl_hal::timer::ClockSource::Xtal, 39);
-        let c0 = t.ch0.count();
-        Timer::after_millis(10).await;
-        let c1 = t.ch0.count();
-        let dt_us = c1.wrapping_sub(c0);
+        let t0 = Instant::now();
+        t.ch0.wait_ticks(10_000, Irqs).await;
+        let dt_us = t0.elapsed().as_micros();
         t.ch0.stop();
 
         // Watchdog on 1 kHz clock, div=0, compare=5000 (5s, Interrupt mode so safe)
@@ -255,11 +286,11 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let w_after = t.wdt.counter();
         t.wdt.stop();
 
-        let timer_pass = (9_000..=11_500).contains(&dt_us) && w_before >= 10 && w_after < w_before;
+        let timer_pass = (9_500..=11_500).contains(&dt_us) && w_before >= 10 && w_after < w_before;
         line.clear();
         let _ = writeln!(
             line,
-            "[1h] TIMER0+WDT (ch0 dt={}us, wdt {}->{}): {}\r",
+            "[1h] TIMER0+WDT (ch0 async irq dt={}us, wdt {}->{}): {}\r",
             dt_us,
             w_before,
             w_after,
@@ -295,6 +326,25 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
             jedec,
             cap / 1024,
             if flash_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 1j. HBN 40-bit 32 kHz RTC counter
+    {
+        let rtc = bl_hal::rtc::Rtc::new(p.RTC, bl_hal::rtc::RtcClock::Rc32k);
+        let r0 = rtc.now_ticks();
+        Timer::after_millis(20).await;
+        let r1 = rtc.now_ticks();
+        let dt_ticks = r1.saturating_sub(r0);
+        let rtc_pass = (350..=1000).contains(&dt_ticks);
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1j] HBN RTC (20ms delta={} ticks @32kHz): {}\r",
+            dt_ticks,
+            if rtc_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

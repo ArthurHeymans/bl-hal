@@ -2,26 +2,52 @@ block/Hbn:
   description: Hibernation control peripheral (HBN v2, BL616/BL618/BL808).
   items:
     - name: ctl
-      description: Miscellaneous hibernation control.
+      description: Miscellaneous hibernation and RTC control.
       byte_offset: 0x00
+      fieldset: HbnCtl
     - name: time_l
-      description: Low 32 bits of hibernate time.
+      description: Low 32 bits of hibernate/RTC alarm compare time.
       byte_offset: 0x04
     - name: time_h
-      description: High 32 bits of hibernate time.
+      description: High 8 bits of hibernate/RTC alarm compare time.
       byte_offset: 0x08
     - name: rtc_time_l
-      description: Low 32 bits of RTC counter.
+      description: Low 32 bits of latched RTC counter.
       byte_offset: 0x0c
       access: Read
     - name: rtc_time_h
-      description: High 32 bits of RTC counter.
+      description: High 8 bits of latched RTC counter and latch trigger.
       byte_offset: 0x10
-      access: Read
+      fieldset: RtcTimeH
     - name: glb
       description: Global clock source selection in HBN domain.
       byte_offset: 0x30
       fieldset: HbnGlb
+
+fieldset/HbnCtl:
+  fields:
+    - name: rtc_en
+      description: Enable 40-bit 32 kHz RTC counter.
+      bit_offset: 0
+      bit_size: 1
+    - name: rtc_ctl
+      description: RTC compare mode (1 = 40-bit compare).
+      bit_offset: 1
+      bit_size: 3
+    - name: rtc_dly_option
+      bit_offset: 4
+      bit_size: 1
+
+fieldset/RtcTimeH:
+  fields:
+    - name: val
+      description: High 8 bits of 40-bit RTC counter.
+      bit_offset: 0
+      bit_size: 8
+    - name: latch
+      description: Pulse 1 then 0 to latch current RTC counter.
+      bit_offset: 31
+      bit_size: 1
 
 fieldset/HbnGlb:
   description: HBN global clock configuration.

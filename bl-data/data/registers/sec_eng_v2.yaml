@@ -1,8 +1,61 @@
-# BL616/BL618 Security Engine v2 (TRNG subset).
+# BL616/BL618 Security Engine v2 (SHA, AES, TRNG).
 # Ref: bouffalo_sdk drivers/lhal/include/hardware/sec_eng_reg.h
 block/SecEng:
-  description: Security engine (TRNG).
+  description: Security engine (SHA, AES, TRNG).
   items:
+    # SHA0 (0x000..0x054)
+    - name: se_sha_0_ctrl
+      description: SHA control register.
+      byte_offset: 0x000
+      fieldset: SeShaCtrl
+    - name: se_sha_0_msa
+      description: SHA message source address.
+      byte_offset: 0x004
+    - name: se_sha_0_status
+      description: SHA status.
+      byte_offset: 0x008
+    - name: se_sha_0_endian
+      description: SHA output endianness.
+      byte_offset: 0x00c
+    - name: se_sha_0_hash_l
+      description: SHA hash output words 0..7.
+      byte_offset: 0x010
+      array:
+        len: 8
+        stride: 4
+      access: Read
+
+    # AES0 (0x100..0x14C)
+    - name: se_aes_0_ctrl
+      description: AES control register.
+      byte_offset: 0x100
+      fieldset: SeAesCtrl
+    - name: se_aes_0_msa
+      description: AES message source address.
+      byte_offset: 0x104
+    - name: se_aes_0_mda
+      description: AES message destination address.
+      byte_offset: 0x108
+    - name: se_aes_0_status
+      description: AES status.
+      byte_offset: 0x10c
+    - name: se_aes_0_iv
+      description: AES IV words 0..3.
+      byte_offset: 0x110
+      array:
+        len: 4
+        stride: 4
+    - name: se_aes_0_key
+      description: AES key words 0..7.
+      byte_offset: 0x120
+      array:
+        len: 8
+        stride: 4
+    - name: se_aes_0_endian
+      description: AES input/output/key/IV endianness.
+      byte_offset: 0x148
+
+    # TRNG0 (0x200..0x228)
     - name: se_trng_0_ctrl_0
       description: TRNG control 0.
       byte_offset: 0x200
@@ -17,6 +70,96 @@ block/SecEng:
         len: 8
         stride: 4
       access: Read
+
+fieldset/SeShaCtrl:
+  fields:
+    - name: busy
+      bit_offset: 0
+      bit_size: 1
+    - name: trig_1t
+      bit_offset: 1
+      bit_size: 1
+    - name: mode
+      bit_offset: 2
+      bit_size: 3
+    - name: en
+      bit_offset: 5
+      bit_size: 1
+    - name: hash_sel
+      bit_offset: 6
+      bit_size: 1
+    - name: int
+      bit_offset: 8
+      bit_size: 1
+    - name: int_clr_1t
+      bit_offset: 9
+      bit_size: 1
+    - name: int_set_1t
+      bit_offset: 10
+      bit_size: 1
+    - name: int_mask
+      bit_offset: 11
+      bit_size: 1
+    - name: mode_ext
+      bit_offset: 12
+      bit_size: 2
+    - name: link_mode
+      bit_offset: 15
+      bit_size: 1
+    - name: msg_len
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/SeAesCtrl:
+  fields:
+    - name: busy
+      bit_offset: 0
+      bit_size: 1
+    - name: trig_1t
+      bit_offset: 1
+      bit_size: 1
+    - name: en
+      bit_offset: 2
+      bit_size: 1
+    - name: mode
+      description: Key size (0=128b, 1=256b, 2=192b).
+      bit_offset: 3
+      bit_size: 2
+    - name: dec_en
+      bit_offset: 5
+      bit_size: 1
+    - name: dec_key_sel
+      bit_offset: 6
+      bit_size: 1
+    - name: hw_key_en
+      bit_offset: 7
+      bit_size: 1
+    - name: int
+      bit_offset: 8
+      bit_size: 1
+    - name: int_clr_1t
+      bit_offset: 9
+      bit_size: 1
+    - name: int_set_1t
+      bit_offset: 10
+      bit_size: 1
+    - name: int_mask
+      bit_offset: 11
+      bit_size: 1
+    - name: block_mode
+      description: Block mode (0=ECB, 1=CTR, 2=CBC, 3=XTS).
+      bit_offset: 12
+      bit_size: 2
+    - name: iv_sel
+      bit_offset: 14
+      bit_size: 1
+    - name: link_mode
+      bit_offset: 15
+      bit_size: 1
+    - name: msg_len
+      description: Number of 16-byte AES blocks.
+      bit_offset: 16
+      bit_size: 16
 
 fieldset/SeTrngCtrl0:
   fields:

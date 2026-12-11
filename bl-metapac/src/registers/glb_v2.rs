@@ -107,6 +107,11 @@ impl Glb {
     ) -> crate::common::Reg<regs::WifiPllCfg10, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0838usize) as _) }
     }
+    ///LDO18IO power regulator control (embedded SiP flash supply).
+    #[inline(always)]
+    pub const fn ldo18io(self) -> crate::common::Reg<regs::Ldo18io, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0884usize) as _) }
+    }
     ///Per-pad GPIO configuration registers (GPIO0..34).
     #[inline(always)]
     pub const fn gpio_cfg(
@@ -557,6 +562,28 @@ pub mod regs {
         #[inline(always)]
         fn default() -> I2cCfg0 {
             I2cCfg0(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct Ldo18io(pub u32);
+    impl Ldo18io {
+        ///Power up LDO18IO regulator.
+        #[inline(always)]
+        pub const fn pu(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        ///Power up LDO18IO regulator.
+        #[inline(always)]
+        pub fn set_pu(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+    }
+    impl Default for Ldo18io {
+        #[inline(always)]
+        fn default() -> Ldo18io {
+            Ldo18io(0)
         }
     }
     ///Peripheral parameter configuration.

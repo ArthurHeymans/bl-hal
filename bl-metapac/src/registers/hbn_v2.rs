@@ -23,29 +23,31 @@ impl Hbn {
     pub const fn as_ptr(&self) -> *mut () {
         self.ptr as _
     }
-    ///Miscellaneous hibernation control.
+    ///Miscellaneous hibernation and RTC control.
     #[inline(always)]
-    pub const fn ctl(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn ctl(self) -> crate::common::Reg<regs::HbnCtl, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0usize) as _) }
     }
-    ///Low 32 bits of hibernate time.
+    ///Low 32 bits of hibernate/RTC alarm compare time.
     #[inline(always)]
     pub const fn time_l(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x04usize) as _) }
     }
-    ///High 32 bits of hibernate time.
+    ///High 8 bits of hibernate/RTC alarm compare time.
     #[inline(always)]
     pub const fn time_h(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x08usize) as _) }
     }
-    ///Low 32 bits of RTC counter.
+    ///Low 32 bits of latched RTC counter.
     #[inline(always)]
     pub const fn rtc_time_l(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0cusize) as _) }
     }
-    ///High 32 bits of RTC counter.
+    ///High 8 bits of latched RTC counter and latch trigger.
     #[inline(always)]
-    pub const fn rtc_time_h(self) -> crate::common::Reg<u32, crate::common::R> {
+    pub const fn rtc_time_h(
+        self,
+    ) -> crate::common::Reg<regs::RtcTimeH, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x10usize) as _) }
     }
     ///Global clock source selection in HBN domain.
@@ -55,6 +57,48 @@ impl Hbn {
     }
 }
 pub mod regs {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct HbnCtl(pub u32);
+    impl HbnCtl {
+        ///Enable 40-bit 32 kHz RTC counter.
+        #[inline(always)]
+        pub const fn rtc_en(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        ///Enable 40-bit 32 kHz RTC counter.
+        #[inline(always)]
+        pub fn set_rtc_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        ///RTC compare mode (1 = 40-bit compare).
+        #[inline(always)]
+        pub const fn rtc_ctl(&self) -> u8 {
+            let val = (self.0 >> 1usize) & 0x07;
+            val as u8
+        }
+        ///RTC compare mode (1 = 40-bit compare).
+        #[inline(always)]
+        pub fn set_rtc_ctl(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 1usize)) | (((val as u32) & 0x07) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn rtc_dly_option(&self) -> bool {
+            let val = (self.0 >> 4usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_rtc_dly_option(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+    }
+    impl Default for HbnCtl {
+        #[inline(always)]
+        fn default() -> HbnCtl {
+            HbnCtl(0)
+        }
+    }
     ///HBN global clock configuration.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
@@ -120,6 +164,39 @@ pub mod regs {
         #[inline(always)]
         fn default() -> HbnGlb {
             HbnGlb(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct RtcTimeH(pub u32);
+    impl RtcTimeH {
+        ///High 8 bits of 40-bit RTC counter.
+        #[inline(always)]
+        pub const fn val(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0xff;
+            val as u8
+        }
+        ///High 8 bits of 40-bit RTC counter.
+        #[inline(always)]
+        pub fn set_val(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 0usize)) | (((val as u32) & 0xff) << 0usize);
+        }
+        ///Pulse 1 then 0 to latch current RTC counter.
+        #[inline(always)]
+        pub const fn latch(&self) -> bool {
+            let val = (self.0 >> 31usize) & 0x01;
+            val != 0
+        }
+        ///Pulse 1 then 0 to latch current RTC counter.
+        #[inline(always)]
+        pub fn set_latch(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 31usize)) | (((val as u32) & 0x01) << 31usize);
+        }
+    }
+    impl Default for RtcTimeH {
+        #[inline(always)]
+        fn default() -> RtcTimeH {
+            RtcTimeH(0)
         }
     }
 }
