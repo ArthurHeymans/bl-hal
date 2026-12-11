@@ -240,6 +240,15 @@ struct TxPolicyTbl {
 }
 
 const TX_BUF_LEN: usize = 1600;
+
+// The sole AC1 descriptor owns the encrypted bytes in uncached WRAM until
+// completion. Management and Embassy submissions share this interlock.
+struct InFlight {
+    started: u64,
+    rate: u32,
+    unicast: bool,
+    len: usize,
+}
 const TX_HD_PATTERN: u32 = 0xCAFE_BABE;
 const TX_POL_PATTERN: u32 = 0xBADC_AB1E;
 const TX_STAT_DONE: u32 = 0x8000_0000;
@@ -523,6 +532,7 @@ pub struct Wifi<'d> {
     _rf_lease: RadioLease,
     rx1: RxRing,
     rx2: RxRing,
+    pending: Option<InFlight>,
     tx_hd_addr: u32,
     tx_pol_addr: u32,
     tx_buf_addr: u32,
@@ -633,6 +643,7 @@ impl<'d> Wifi<'d> {
                 rd: rx2_start,
                 is_buf2: true,
             },
+            pending: None,
             tx_hd_addr,
             tx_pol_addr,
             tx_buf_addr,
@@ -741,6 +752,10 @@ impl<'d> Wifi<'d> {
     }
 
     fn reset_link(&mut self) {
+        // Finish hardware ownership but never retry after a disconnect.
+        if let Some(tx) = self.pending.take() {
+            let _ = self.wait_tx(tx.started);
+        }
         #[cfg(feature = "wifi-ht")]
         self.reset_peer();
         #[cfg(feature = "wifi-net")]
@@ -869,15 +884,12 @@ impl<'d> Wifi<'d> {
     /// Returns `Ok(true)` if the hardware reported `frmSuccessfulTx` (for unicast frames, this
     /// proves the peer AP replied with an 802.11 ACK), or `Ok(false)` if retries were exhausted.
     pub fn send_raw_80211(&mut self, frame: &[u8], rate_code: u32) -> Result<bool, Error> {
-        let started = self.start_tx(frame, rate_code)?;
-        self.wait_tx(started)
+        self.submit(frame, rate_code)?;
+        let tx = self.pending.take().expect("submitted AC1 descriptor");
+        self.wait_tx(tx.started)
     }
 
-    fn start_tx(&mut self, frame: &[u8], rate_code: u32) -> Result<u64, Error> {
-        if frame.len() < 10 || frame.len() > TX_BUF_LEN {
-            return Err(Error::InvalidFrame);
-        }
-
+    fn wait_idle(&self) -> Result<(), Error> {
         // Wait briefly for AC1/BE channel to be idle (bits 9:8 != 2 active).
         let wait_start = mtime_now_us();
         while ((pac::WIFI.dma_status_2().read() >> 8) & 0x3) == 2 {
@@ -887,6 +899,15 @@ impl<'d> Wifi<'d> {
             core::hint::spin_loop();
         }
 
+        Ok(())
+    }
+
+    fn submit(&mut self, frame: &[u8], rate_code: u32) -> Result<(), Error> {
+        if !(10..=TX_BUF_LEN).contains(&frame.len()) {
+            return Err(Error::InvalidFrame);
+        }
+        self.finish_data()?;
+        self.wait_idle()?;
         // Copy frame into uncached WRAM TX buffer.
         let dst = core::ptr::with_exposed_provenance_mut::<u8>(self.tx_buf_addr as usize);
         // wram_uncached_addr checks word alignment. The source and frame
@@ -903,6 +924,11 @@ impl<'d> Wifi<'d> {
             unsafe { dst.add(words.len() * 4 + i).write_volatile(b) };
         }
 
+        self.pending = Some(self.kick(frame.len(), frame[4] & 1 == 0, rate_code));
+        Ok(())
+    }
+
+    fn kick(&mut self, len: usize, is_unicast: bool, rate_code: u32) -> InFlight {
         // Populate TX policy table (matching txl_frame_init 2.4 GHz defaults).
         let pol = core::ptr::with_exposed_provenance_mut::<TxPolicyTbl>(self.tx_pol_addr as usize);
         // me_update_buffer_control_slow: antenna 0, HE-SIG-A color in 25:20.
@@ -926,7 +952,6 @@ impl<'d> Wifi<'d> {
         }
 
         // Normal ACK (bit 9 = 0x200) for unicast addr1, No ACK for broadcast/multicast.
-        let is_unicast = (frame[4] & 1) == 0;
         let macctrl1 = if is_unicast { 0x0000_0200 } else { 0 };
 
         let hd = core::ptr::with_exposed_provenance_mut::<TxHd>(self.tx_hd_addr as usize);
@@ -937,8 +962,8 @@ impl<'d> Wifi<'d> {
             core::ptr::addr_of_mut!((*hd).first_pbd_ptr).write_volatile(0);
             core::ptr::addr_of_mut!((*hd).datastartptr).write_volatile(self.tx_buf_addr);
             core::ptr::addr_of_mut!((*hd).dataendptr)
-                .write_volatile(self.tx_buf_addr + (frame.len() as u32) - 1);
-            core::ptr::addr_of_mut!((*hd).frmlen).write_volatile((frame.len() + 4) as u32);
+                .write_volatile(self.tx_buf_addr + (len as u32) - 1);
+            core::ptr::addr_of_mut!((*hd).frmlen).write_volatile((len + 4) as u32);
             core::ptr::addr_of_mut!((*hd).frmlifetime).write_volatile(0);
             core::ptr::addr_of_mut!((*hd).phyctrlinfo).write_volatile(0);
             core::ptr::addr_of_mut!((*hd).policyentryaddr).write_volatile(self.tx_pol_addr);
@@ -955,7 +980,12 @@ impl<'d> Wifi<'d> {
         pac::WIFI.tx_ac1_head_ptr().write_value(self.tx_hd_addr);
         pac::WIFI.dma_cntrl_set().write_value(0x0000_0400);
 
-        Ok(mtime_now_us())
+        InFlight {
+            started: mtime_now_us(),
+            rate: rate_code,
+            unicast: is_unicast,
+            len,
+        }
     }
 
     fn wait_tx(&mut self, tx_start: u64) -> Result<bool, Error> {
@@ -1409,8 +1439,8 @@ impl<'d> Wifi<'d> {
     pub fn send_ethernet(&mut self, eth_frame: &[u8]) -> Result<bool, Error> {
         let mut mpdu = [0u8; TX_BUF_LEN];
         let len = self.prepare_data(eth_frame, &mut mpdu)?;
-        let started = self.start_tx(&mpdu[..len], self.tx_rate())?;
-        self.finish_data(started, &mut mpdu[..len])
+        self.submit(&mpdu[..len], self.tx_rate())?;
+        self.finish_data()
     }
 
     fn prepare_data(
@@ -1464,16 +1494,23 @@ impl<'d> Wifi<'d> {
         Ok(hdr_len + plain_len)
     }
 
-    fn finish_data(&mut self, started: u64, mpdu: &mut [u8]) -> Result<bool, Error> {
-        let acked = self.wait_tx(started)?;
+    fn finish_data(&mut self) -> Result<bool, Error> {
+        let Some(tx) = self.pending.take() else {
+            return Ok(true);
+        };
+        let acked = self.wait_tx(tx.started)?;
         #[cfg(feature = "wifi-he")]
         if acked && matches!(self.mode, Mode::He20 { .. }) && self.ccmp.is_some() {
             ba::HE_TX.fetch_add(1, Ordering::Relaxed);
         }
-        if !acked && self.tx_rate() != RATE_6M_OFDM && (mpdu[4] & 1) == 0 {
-            // Automatic 1-shot rate fallback to 6 Mbps OFDM on unacked unicast Data frame.
-            mpdu[1] |= 0x08; // Retry bit
-            return self.send_raw_80211(mpdu, RATE_6M_OFDM);
+        if !acked && tx.rate != RATE_6M_OFDM && tx.unicast {
+            self.wait_idle()?;
+            // DMA has returned ownership. Reuse the same ciphertext, sequence
+            // and PN. Retry is masked out of the CCMP authenticated header.
+            let flags = core::ptr::with_exposed_provenance_mut::<u8>(self.tx_buf_addr as usize + 1);
+            unsafe { flags.write_volatile(flags.read_volatile() | 0x08) };
+            let retry = self.kick(tx.len, true, RATE_6M_OFDM);
+            return self.wait_tx(retry.started);
         }
         Ok(acked)
     }
@@ -1482,14 +1519,6 @@ impl<'d> Wifi<'d> {
     /// associated BSSID addressed to `self.mac` or broadcast/multicast, transparently decrypting
     /// CCMP when a WPA2 session is active, and decapsulate it into an Ethernet II frame in `out`.
     pub fn poll_rx_ethernet(&mut self, out: &mut [u8]) -> Option<usize> {
-        self.receive_data(out, |_| {})
-    }
-
-    fn receive_data(
-        &mut self,
-        out: &mut [u8],
-        _before_action: impl FnOnce(&mut Self),
-    ) -> Option<usize> {
         #[cfg(feature = "wifi-ht")]
         if let Some(session) = self.ccmp.as_mut()
             && let Some(n) = self.ba.pop(session, out)
@@ -1500,11 +1529,6 @@ impl<'d> Wifi<'d> {
         let (copied, frmlen, _, _format) = self.poll_mpdu(&mut mpdu)?;
         #[cfg(feature = "wifi-ht")]
         if copied == frmlen && copied >= 24 && matches!(mpdu[0], 0x84 | 0xd0) {
-            // An action response shares AC1 with Embassy egress. Ordinary
-            // receive polls can overlap the outstanding transmission.
-            if mpdu[0] == 0xd0 {
-                _before_action(self);
-            }
             self.block_ack(&mpdu[..copied - 4]);
             return self.ba.pop(self.ccmp.as_mut()?, out);
         }
@@ -1524,7 +1548,6 @@ impl<'d> Wifi<'d> {
 
         // Track AP Deauth (0xC0) or Disassoc (0xA0) addressed to us.
         if (fc0 == 0xC0 || fc0 == 0xA0) && mpdu[4..10] == self.mac && mpdu[10..16] == self.bssid {
-            _before_action(self);
             self.reset_link();
             return None;
         }
@@ -1679,7 +1702,6 @@ impl<'d> Wifi<'d> {
 
 impl Drop for Wifi<'_> {
     fn drop(&mut self) {
-        #[cfg(feature = "wifi-ht")]
         self.reset_link();
         if self.irq_enabled {
             crate::rt::disable_irq(crate::interrupt::typelevel::WIFI::IRQ);
@@ -1705,7 +1727,6 @@ mod embassy_net_impl {
         wifi: Wifi<'d>,
         rx_buf: [u8; 1536],
         rx_delivered: u8,
-        tx: TxBuffer,
     }
 
     impl<'d> WifiNetDriver<'d> {
@@ -1720,22 +1741,18 @@ mod embassy_net_impl {
                 wifi,
                 rx_buf: [0u8; 1536],
                 rx_delivered: 0,
-                tx: TxBuffer {
-                    frame: [0; TX_BUF_LEN],
-                    pending: None,
-                },
             }
         }
 
         /// Access the underlying [`Wifi`] driver (for scanning, associating, etc.).
         pub fn wifi_mut(&mut self) -> &mut Wifi<'d> {
-            self.tx.drain(&mut self.wifi);
+            let _ = self.wifi.finish_data();
             &mut self.wifi
         }
 
         /// Unwrap and return the underlying [`Wifi`] driver.
         pub fn into_inner(mut self) -> Wifi<'d> {
-            self.tx.drain(&mut self.wifi);
+            let _ = self.wifi.finish_data();
             self.wifi
         }
     }
@@ -1754,25 +1771,9 @@ mod embassy_net_impl {
         }
     }
 
-    // Keep the encrypted bytes for a possible retry. Never advance the CCMP
-    // packet number a second time for the same frame.
-    struct TxBuffer {
-        frame: [u8; TX_BUF_LEN],
-        pending: Option<(u64, usize)>,
-    }
-
-    impl TxBuffer {
-        fn drain(&mut self, wifi: &mut Wifi<'_>) {
-            if let Some((started, len)) = self.pending.take() {
-                let _ = wifi.finish_data(started, &mut self.frame[..len]);
-            }
-        }
-    }
-
     /// Transmit token encapsulating and sending one Ethernet II frame via NXMAC AC1.
     pub struct WifiTxToken<'a, 'd> {
         wifi: &'a mut Wifi<'d>,
-        tx: &'a mut TxBuffer,
     }
 
     impl TxToken for WifiTxToken<'_, '_> {
@@ -1786,12 +1787,8 @@ mod embassy_net_impl {
             // Prepare in cached RAM while the previous frame is on air.
             let mut frame = [0; TX_BUF_LEN];
             let prepared = self.wifi.prepare_data(&tx_buf[..clamped], &mut frame);
-            self.tx.drain(self.wifi);
-            if let Ok(len) = prepared
-                && let Ok(started) = self.wifi.start_tx(&frame[..len], self.wifi.tx_rate())
-            {
-                self.tx.frame[..len].copy_from_slice(&frame[..len]);
-                self.tx.pending = Some((started, len));
+            if let Ok(len) = prepared {
+                let _ = self.wifi.submit(&frame[..len], self.wifi.tx_rate());
             }
             res
         }
@@ -1822,17 +1819,13 @@ mod embassy_net_impl {
             // Drain non-data frames in the RX rings until either an Ethernet frame arrives or
             // both rings are empty.
             for _ in 0..16 {
-                if let Some(len) = self
-                    .wifi
-                    .receive_data(&mut self.rx_buf, |wifi| self.tx.drain(wifi))
-                {
+                if let Some(len) = self.wifi.poll_rx_ethernet(&mut self.rx_buf) {
                     self.rx_delivered += 1;
                     return Some((
                         WifiRxToken {
                             buf: &mut self.rx_buf[..len],
                         },
                         WifiTxToken {
-                            tx: &mut self.tx,
                             wifi: &mut self.wifi,
                         },
                     ));
@@ -1863,7 +1856,6 @@ mod embassy_net_impl {
                 return None;
             }
             Some(WifiTxToken {
-                tx: &mut self.tx,
                 wifi: &mut self.wifi,
             })
         }
@@ -1871,7 +1863,7 @@ mod embassy_net_impl {
         fn link_state(&mut self, cx: &mut Context<'_>) -> LinkState {
             // Embassy checks the link after each smoltcp egress batch. Finish
             // the tail even when no further packet arrives to trigger a retry.
-            self.tx.drain(&mut self.wifi);
+            let _ = self.wifi.finish_data();
             RX_WAKER.register(cx.waker());
             if self.wifi.associated {
                 LinkState::Up
