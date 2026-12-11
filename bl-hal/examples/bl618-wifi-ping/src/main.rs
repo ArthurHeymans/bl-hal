@@ -73,7 +73,8 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
     let peer = embassy_net::IpEndpoint::new(host.into(), 5001);
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
     // Keep multiple datagrams ready for a single smoltcp egress batch.
-    const BURST: usize = 6;
+    // Keep six MPDUs queued, including when two datagrams share each MPDU.
+    const BURST: usize = if cfg!(feature = "amsdu") { 12 } else { 6 };
     let mut tx_meta = [PacketMetadata::EMPTY; BURST];
     let mut rx = [0; SIZE * 4];
     let mut tx = [0; SIZE * BURST];
@@ -197,7 +198,9 @@ async fn wifi_main(spawner: Spawner) {
         let ok = ok && buf == [0xa5; 1472] && tag == 0xf61ed03a25464888u64.to_be_bytes();
         let mut short_nonce = nonce;
         short_nonce[0] = 0x12;
-        let short = parts.aes.ccm_encrypt_128(&key, &short_nonce, &aad[..8], &mut buf[..513]);
+        let short = parts
+            .aes
+            .ccm_encrypt_128(&key, &short_nonce, &aad[..8], &mut buf[..513]);
         let ok = ok && short == Ok(0xf1d7ae3208e1c4b9u64.to_be_bytes());
         line.clear();
         let _ = writeln!(
@@ -216,6 +219,13 @@ async fn wifi_main(spawner: Spawner) {
         static WINDOW: static_cell::ConstStaticCell<RxStorage> =
             static_cell::ConstStaticCell::new(RxStorage::new());
         wifi = wifi.with_rx_window(WINDOW.take());
+    }
+    #[cfg(feature = "amsdu")]
+    {
+        use bl_hal::wifi::TxStorage;
+        static TX: static_cell::ConstStaticCell<TxStorage> =
+            static_cell::ConstStaticCell::new(TxStorage::new());
+        wifi = wifi.with_tx_storage(TX.take());
     }
     wifi.set_mac_address(mac);
     wifi.set_data_rate(RATE_54M_OFDM);
