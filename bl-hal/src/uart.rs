@@ -1,4 +1,4 @@
-//! UART driver (blocking and async) for BL616/BL618 UART v2.
+//! UART driver (blocking, async, and split TX/RX) for BL616/BL618 UART v2.
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
@@ -7,10 +7,11 @@ use core::task::Poll;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::gpio::{self, Pin, Pull};
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
 use crate::pac::glb::vals::{GpioFunc, UartSignal};
-use crate::{Peri, PeripheralType, peripherals};
+use crate::{Peri, PeripheralType};
 
 const TX_FIFO_CAPACITY: u8 = 32;
 
@@ -96,7 +97,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             tx_waker: AtomicWaker::new(),
             rx_waker: AtomicWaker::new(),
@@ -107,99 +108,53 @@ impl State {
 pub(crate) trait SealedInstance {
     fn regs() -> pac::uart::Uart;
     fn state() -> &'static State;
-    fn irq() -> pac::Interrupt;
     fn tx_signal() -> UartSignal;
     fn rx_signal() -> UartSignal;
-    fn on_irq() -> extern "C" fn();
 }
 
 /// Sealed trait implemented by UART peripheral singletons (`UART0`, `UART1`).
 #[allow(private_bounds)]
-pub trait Instance: PeripheralType + SealedInstance + 'static {}
+pub trait Instance: PeripheralType + SealedInstance + 'static {
+    type Interrupt: crate::interrupt::typelevel::Interrupt;
+}
 
-static UART0_STATE: State = State::new();
-static UART1_STATE: State = State::new();
+/// Interrupt handler for `Uart<T, Async>`, bound via [`crate::bind_interrupts!`].
+pub struct InterruptHandler<T: Instance> {
+    _phantom: PhantomData<T>,
+}
 
-fn handle_uart_irq(regs: pac::uart::Uart, state: &State) {
-    // Only service unmasked interrupt causes.
-    let active = pac::uart::regs::IntFlags(regs.int_sts().read().0 & !regs.int_mask().read().0);
-    if active.tx_frdy() {
-        regs.int_mask().modify(|w| w.set_tx_frdy(true));
-        state.tx_waker.wake();
-    }
-    if active.rx_frdy() || active.rto() || active.pce() || active.rx_fer() {
-        regs.int_mask().modify(|w| {
-            if active.rx_frdy() {
-                w.set_rx_frdy(true);
-            }
-            if active.rto() {
-                w.set_rto(true);
-            }
-            if active.pce() {
-                w.set_pce(true);
-            }
-            if active.rx_fer() {
-                w.set_rx_fer(true);
-            }
-        });
-        if active.rto() {
-            regs.int_clear().write(|w| w.set_rto(true));
+impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
+    unsafe fn on_interrupt() {
+        let regs = T::regs();
+        let state = T::state();
+        // Only service unmasked interrupt causes.
+        let active = pac::uart::regs::IntFlags(regs.int_sts().read().0 & !regs.int_mask().read().0);
+        if active.tx_frdy() {
+            regs.int_mask().modify(|w| w.set_tx_frdy(true));
+            state.tx_waker.wake();
         }
-        state.rx_waker.wake();
+        if active.rx_frdy() || active.rto() || active.pce() || active.rx_fer() {
+            regs.int_mask().modify(|w| {
+                if active.rx_frdy() {
+                    w.set_rx_frdy(true);
+                }
+                if active.rto() {
+                    w.set_rto(true);
+                }
+                if active.pce() {
+                    w.set_pce(true);
+                }
+                if active.rx_fer() {
+                    w.set_rx_fer(true);
+                }
+            });
+            if active.rto() {
+                regs.int_clear().write(|w| w.set_rto(true));
+            }
+            state.rx_waker.wake();
+        }
     }
 }
-
-extern "C" fn uart0_irq_handler() {
-    handle_uart_irq(pac::UART0, &UART0_STATE);
-}
-
-extern "C" fn uart1_irq_handler() {
-    handle_uart_irq(pac::UART1, &UART1_STATE);
-}
-
-impl SealedInstance for peripherals::UART0 {
-    fn regs() -> pac::uart::Uart {
-        pac::UART0
-    }
-    fn state() -> &'static State {
-        &UART0_STATE
-    }
-    fn irq() -> pac::Interrupt {
-        pac::Interrupt::UART0
-    }
-    fn tx_signal() -> UartSignal {
-        UartSignal::TXD0
-    }
-    fn rx_signal() -> UartSignal {
-        UartSignal::RXD0
-    }
-    fn on_irq() -> extern "C" fn() {
-        uart0_irq_handler
-    }
-}
-impl Instance for peripherals::UART0 {}
-
-impl SealedInstance for peripherals::UART1 {
-    fn regs() -> pac::uart::Uart {
-        pac::UART1
-    }
-    fn state() -> &'static State {
-        &UART1_STATE
-    }
-    fn irq() -> pac::Interrupt {
-        pac::Interrupt::UART1
-    }
-    fn tx_signal() -> UartSignal {
-        UartSignal::TXD1
-    }
-    fn rx_signal() -> UartSignal {
-        UartSignal::RXD1
-    }
-    fn on_irq() -> extern "C" fn() {
-        uart1_irq_handler
-    }
-}
-impl Instance for peripherals::UART1 {}
 
 fn route_uart_mux(slot: usize, signal: UartSignal) {
     // Route `signal` to `slot` and clear any stale duplicate selector left by ROM/reset
@@ -315,19 +270,29 @@ fn configure_hardware<T: Instance>(
     Ok(())
 }
 
-/// UART driver parameterized by peripheral instance and operating mode (`Blocking` or `Async`).
+/// Split UART transmitter handle.
+pub struct UartTx<'d, T: Instance, M: Mode> {
+    _phantom: PhantomData<(&'d mut T, M)>,
+}
+
+/// Split UART receiver handle.
+pub struct UartRx<'d, T: Instance, M: Mode> {
+    _phantom: PhantomData<(&'d mut T, M)>,
+}
+
+/// Bidirectional UART driver parameterized by peripheral instance and operating mode.
 ///
 /// Ownership of the TX/RX pins and their corresponding `UART_MUXn` slots is held
 /// for the lifetime `'d`, making intra-UART and cross-UART mux collisions unrepresentable.
 pub struct Uart<'d, T: Instance, M: Mode> {
-    _peri: Peri<'d, T>,
-    _mode: PhantomData<M>,
+    tx: UartTx<'d, T, M>,
+    rx: UartRx<'d, T, M>,
 }
 
 impl<'d, T: Instance> Uart<'d, T, Blocking> {
     /// Create a blocking UART driver.
     pub fn new_blocking<TX: Pin, RX: Pin>(
-        peri: Peri<'d, T>,
+        _peri: Peri<'d, T>,
         tx: Peri<'d, TX>,
         _tx_mux: Peri<'d, TX::UartMux>,
         rx: Peri<'d, RX>,
@@ -336,32 +301,74 @@ impl<'d, T: Instance> Uart<'d, T, Blocking> {
     ) -> Result<Self, ConfigError> {
         configure_hardware::<T>(tx.pin_number(), rx.pin_number(), config)?;
         Ok(Self {
-            _peri: peri,
-            _mode: PhantomData,
+            tx: UartTx {
+                _phantom: PhantomData,
+            },
+            rx: UartRx {
+                _phantom: PhantomData,
+            },
         })
     }
 }
 
 impl<'d, T: Instance> Uart<'d, T, Async> {
-    /// Create an interrupt-driven async UART driver and register its CLIC handler.
+    /// Create an interrupt-driven async UART driver using a compile-time bound interrupt.
     pub fn new<TX: Pin, RX: Pin>(
-        peri: Peri<'d, T>,
+        _peri: Peri<'d, T>,
         tx: Peri<'d, TX>,
         _tx_mux: Peri<'d, TX::UartMux>,
         rx: Peri<'d, RX>,
         _rx_mux: Peri<'d, RX::UartMux>,
+        _irq: impl Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         config: Config,
     ) -> Result<Self, ConfigError> {
         configure_hardware::<T>(tx.pin_number(), rx.pin_number(), config)?;
-        crate::rt::register_and_enable_irq(T::irq(), T::on_irq());
+        crate::rt::enable_irq(T::Interrupt::IRQ);
         Ok(Self {
-            _peri: peri,
-            _mode: PhantomData,
+            tx: UartTx {
+                _phantom: PhantomData,
+            },
+            rx: UartRx {
+                _phantom: PhantomData,
+            },
         })
     }
 }
 
-impl<T: Instance, M: Mode> Uart<'_, T, M> {
+impl<'d, T: Instance, M: Mode> Uart<'d, T, M> {
+    /// Split into independent TX and RX halves for concurrent tasks.
+    pub fn split(self) -> (UartTx<'d, T, M>, UartRx<'d, T, M>) {
+        (self.tx, self.rx)
+    }
+
+    pub fn blocking_write(&mut self, buf: &[u8]) -> Result<(), Error> {
+        self.tx.blocking_write(buf)
+    }
+
+    pub fn blocking_flush(&mut self) -> Result<(), Error> {
+        self.tx.blocking_flush()
+    }
+
+    pub fn blocking_read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.rx.blocking_read(buf)
+    }
+}
+
+impl<T: Instance> Uart<'_, T, Async> {
+    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        self.tx.write(buf).await
+    }
+
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.tx.flush().await
+    }
+
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.rx.read(buf).await
+    }
+}
+
+impl<T: Instance, M: Mode> UartTx<'_, T, M> {
     /// Blocking write of all bytes in `buf`.
     pub fn blocking_write(&mut self, buf: &[u8]) -> Result<(), Error> {
         let regs = T::regs();
@@ -384,7 +391,9 @@ impl<T: Instance, M: Mode> Uart<'_, T, M> {
         }
         Ok(())
     }
+}
 
+impl<T: Instance, M: Mode> UartRx<'_, T, M> {
     /// Blocking read of at least one byte into `buf`.
     pub fn blocking_read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         if buf.is_empty() {
@@ -406,7 +415,7 @@ impl<T: Instance, M: Mode> Uart<'_, T, M> {
     }
 }
 
-impl<T: Instance> Uart<'_, T, Async> {
+impl<T: Instance> UartTx<'_, T, Async> {
     /// Asynchronously write bytes into the UART TX FIFO.
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
         if buf.is_empty() {
@@ -419,7 +428,9 @@ impl<T: Instance> Uart<'_, T, Async> {
         struct TxMaskGuard(pac::uart::Uart);
         impl Drop for TxMaskGuard {
             fn drop(&mut self) {
-                self.0.int_mask().modify(|w| w.set_tx_frdy(true));
+                critical_section::with(|_| {
+                    self.0.int_mask().modify(|w| w.set_tx_frdy(true));
+                });
             }
         }
         let _guard = TxMaskGuard(regs);
@@ -430,7 +441,9 @@ impl<T: Instance> Uart<'_, T, Async> {
                 return Poll::Ready(space);
             }
             state.tx_waker.register(cx.waker());
-            regs.int_mask().modify(|w| w.set_tx_frdy(false));
+            critical_section::with(|_| {
+                regs.int_mask().modify(|w| w.set_tx_frdy(false));
+            });
             let space = usize::from(regs.fifo_config_1().read().tx_fifo_cnt());
             if space > 0 {
                 Poll::Ready(space)
@@ -448,10 +461,6 @@ impl<T: Instance> Uart<'_, T, Async> {
     }
 
     /// Asynchronously flush pending TX bytes.
-    ///
-    /// Free-run TX mode does not assert `TX_END`, so this drains the TX FIFO via
-    /// `tx_frdy` with a full-empty threshold and then yields cooperatively until
-    /// the shift register reports idle (`!tx_bus_busy`).
     pub async fn flush(&mut self) -> Result<(), Error> {
         let regs = T::regs();
         let state = T::state();
@@ -459,21 +468,26 @@ impl<T: Instance> Uart<'_, T, Async> {
         struct FlushGuard(pac::uart::Uart);
         impl Drop for FlushGuard {
             fn drop(&mut self) {
-                self.0.int_mask().modify(|w| w.set_tx_frdy(true));
-                self.0.fifo_config_1().modify(|w| w.set_tx_fifo_th(0));
+                critical_section::with(|_| {
+                    self.0.int_mask().modify(|w| w.set_tx_frdy(true));
+                    self.0.fifo_config_1().modify(|w| w.set_tx_fifo_th(0));
+                });
             }
         }
         let _guard = FlushGuard(regs);
 
-        // Wait for the TX FIFO to become completely empty (32 free slots).
-        regs.fifo_config_1()
-            .modify(|w| w.set_tx_fifo_th(TX_FIFO_CAPACITY - 1));
+        critical_section::with(|_| {
+            regs.fifo_config_1()
+                .modify(|w| w.set_tx_fifo_th(TX_FIFO_CAPACITY - 1));
+        });
         poll_fn(|cx| {
             if regs.fifo_config_1().read().tx_fifo_cnt() >= TX_FIFO_CAPACITY {
                 return Poll::Ready(());
             }
             state.tx_waker.register(cx.waker());
-            regs.int_mask().modify(|w| w.set_tx_frdy(false));
+            critical_section::with(|_| {
+                regs.int_mask().modify(|w| w.set_tx_frdy(false));
+            });
             if regs.fifo_config_1().read().tx_fifo_cnt() >= TX_FIFO_CAPACITY {
                 Poll::Ready(())
             } else {
@@ -482,13 +496,14 @@ impl<T: Instance> Uart<'_, T, Async> {
         })
         .await;
 
-        // Wait for the final byte to finish shifting out on the wire.
         while regs.status().read().tx_bus_busy() {
             embassy_futures::yield_now().await;
         }
         Ok(())
     }
+}
 
+impl<T: Instance> UartRx<'_, T, Async> {
     /// Asynchronously read at least one byte from the UART RX FIFO.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         if buf.is_empty() {
@@ -501,11 +516,13 @@ impl<T: Instance> Uart<'_, T, Async> {
         struct RxMaskGuard(pac::uart::Uart);
         impl Drop for RxMaskGuard {
             fn drop(&mut self) {
-                self.0.int_mask().modify(|w| {
-                    w.set_rx_frdy(true);
-                    w.set_rto(true);
-                    w.set_pce(true);
-                    w.set_rx_fer(true);
+                critical_section::with(|_| {
+                    self.0.int_mask().modify(|w| {
+                        w.set_rx_frdy(true);
+                        w.set_rto(true);
+                        w.set_pce(true);
+                        w.set_rx_fer(true);
+                    });
                 });
             }
         }
@@ -520,12 +537,14 @@ impl<T: Instance> Uart<'_, T, Async> {
                 return Poll::Ready(Ok(count));
             }
             state.rx_waker.register(cx.waker());
-            regs.int_clear().write(|w| w.set_rto(true));
-            regs.int_mask().modify(|w| {
-                w.set_rx_frdy(false);
-                w.set_rto(false);
-                w.set_pce(false);
-                w.set_rx_fer(false);
+            critical_section::with(|_| {
+                regs.int_clear().write(|w| w.set_rto(true));
+                regs.int_mask().modify(|w| {
+                    w.set_rx_frdy(false);
+                    w.set_rto(false);
+                    w.set_pce(false);
+                    w.set_rx_fer(false);
+                });
             });
             if let Err(e) = check_rx_errors(regs) {
                 return Poll::Ready(Err(e));
@@ -550,13 +569,28 @@ impl<T: Instance> Uart<'_, T, Async> {
 impl<T: Instance, M: Mode> embedded_io::ErrorType for Uart<'_, T, M> {
     type Error = Error;
 }
+impl<T: Instance, M: Mode> embedded_io::ErrorType for UartTx<'_, T, M> {
+    type Error = Error;
+}
+impl<T: Instance, M: Mode> embedded_io::ErrorType for UartRx<'_, T, M> {
+    type Error = Error;
+}
 
 impl<T: Instance, M: Mode> embedded_io::Write for Uart<'_, T, M> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.tx.blocking_write(buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.tx.blocking_flush()
+    }
+}
+
+impl<T: Instance, M: Mode> embedded_io::Write for UartTx<'_, T, M> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
         self.blocking_write(buf)?;
         Ok(buf.len())
     }
-
     fn flush(&mut self) -> Result<(), Self::Error> {
         self.blocking_flush()
     }
@@ -564,22 +598,42 @@ impl<T: Instance, M: Mode> embedded_io::Write for Uart<'_, T, M> {
 
 impl<T: Instance, M: Mode> embedded_io::Read for Uart<'_, T, M> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        self.rx.blocking_read(buf)
+    }
+}
+
+impl<T: Instance, M: Mode> embedded_io::Read for UartRx<'_, T, M> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         self.blocking_read(buf)
     }
 }
 
 impl<T: Instance> embedded_io_async::Write for Uart<'_, T, Async> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        Uart::write(self, buf).await
+        self.tx.write(buf).await
     }
-
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        Uart::flush(self).await
+        self.tx.flush().await
+    }
+}
+
+impl<T: Instance> embedded_io_async::Write for UartTx<'_, T, Async> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        UartTx::write(self, buf).await
+    }
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        UartTx::flush(self).await
     }
 }
 
 impl<T: Instance> embedded_io_async::Read for Uart<'_, T, Async> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        Uart::read(self, buf).await
+        self.rx.read(buf).await
+    }
+}
+
+impl<T: Instance> embedded_io_async::Read for UartRx<'_, T, Async> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        UartRx::read(self, buf).await
     }
 }

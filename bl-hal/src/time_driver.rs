@@ -62,6 +62,7 @@ fn set_compare(at: u64) {
     }
 }
 
+#[unsafe(export_name = "__bl_irq_MTIME")]
 extern "C" fn on_mtime_irq() {
     critical_section::with(|cs| TIMER.rearm(&mut TIMER.queue.borrow(cs).borrow_mut()));
 }
@@ -88,5 +89,5 @@ pub(crate) fn init(xclk_hz: u32) {
     });
     set_compare(u64::MAX);
 
-    crate::rt::register_and_enable_irq(pac::Interrupt::MTIME, on_mtime_irq);
+    crate::rt::enable_irq(pac::Interrupt::MTIME);
 }

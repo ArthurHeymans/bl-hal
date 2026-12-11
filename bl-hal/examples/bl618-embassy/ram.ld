@@ -2,6 +2,7 @@ OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
 INCLUDE memory.x
+INCLUDE device.x
 
 SECTIONS {
     .text : ALIGN(64) {

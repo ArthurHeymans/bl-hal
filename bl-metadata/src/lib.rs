@@ -13,7 +13,7 @@ pub struct Core {
     pub name: &'static str,
     pub arch: &'static str,
     pub xtal_hz: u32,
-    pub gpio_count: u8,
+    pub pins: &'static [u8],
     pub uart_mux_count: u8,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +49,22 @@ pub struct Peripheral {
 }
 pub const ALL_CHIPS: &[&str] = &["bl616", "bl618"];
 pub const ALL_FAMILIES: &[&str] = &["bl616"];
-pub const ALL_PERIPHERAL_NAMES: &[&str] = &["GLB", "HBN", "MCU_MISC", "UART0", "UART1"];
+pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
+    "GLB",
+    "HBN",
+    "I2C0",
+    "I2C1",
+    "MCU_MISC",
+    "SPI0",
+    "UART0",
+    "UART1",
+];
 pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
     ("glb", &["v2"]),
     ("hbn", &["v2"]),
+    ("i2c", &["v2"]),
     ("mcu_misc", &["v2"]),
+    ("spi", &["v2"]),
     ("uart", &["v2"]),
 ];
 pub mod chips {

@@ -6,7 +6,10 @@ pub const METADATA: Metadata = Metadata {
         name: "e907",
         arch: "riscv32",
         xtal_hz: 40000000,
-        gpio_count: 35,
+        pins: &[
+            0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27,
+            28, 29, 30,
+        ],
         uart_mux_count: 12,
     },
     memory: &[
@@ -336,6 +339,45 @@ pub const METADATA: Metadata = Metadata {
                 PeripheralInterrupt {
                     signal: "GLOBAL",
                     interrupt: "UART1",
+                },
+            ],
+        },
+        Peripheral {
+            name: "SPI0",
+            address: 0x2000a200,
+            kind: "spi",
+            version: "v2",
+            block: "Spi",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "SPI0",
+                },
+            ],
+        },
+        Peripheral {
+            name: "I2C0",
+            address: 0x2000a300,
+            kind: "i2c",
+            version: "v2",
+            block: "I2c",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "I2C0",
+                },
+            ],
+        },
+        Peripheral {
+            name: "I2C1",
+            address: 0x2000a900,
+            kind: "i2c",
+            version: "v2",
+            block: "I2c",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "I2C1",
                 },
             ],
         },

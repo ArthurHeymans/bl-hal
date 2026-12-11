@@ -8,20 +8,42 @@ use crate::pac::hbn::vals::RootClkSel1;
 static XCLK_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
 static UART_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
 
+/// Hardware-bounded UART clock divider (1..=8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum UartDiv {
+    #[default]
+    Div1 = 0,
+    Div2 = 1,
+    Div3 = 2,
+    Div4 = 3,
+    Div5 = 4,
+    Div6 = 5,
+    Div7 = 6,
+    Div8 = 7,
+}
+
+impl UartDiv {
+    #[inline]
+    pub const fn divisor(self) -> u32 {
+        (self as u32) + 1
+    }
+}
+
 /// Clock configuration passed to [`crate::init`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     /// External crystal frequency in Hz (40 MHz on standard BL616/BL618 boards).
     pub xtal_hz: u32,
-    /// UART clock divider minus one (0..=7, actual divide is `uart_div + 1`).
-    pub uart_div: u8,
+    /// UART clock divider (`Div1..Div8`).
+    pub uart_div: UartDiv,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             xtal_hz: crate::XTAL_HZ,
-            uart_div: 0,
+            uart_div: UartDiv::Div1,
         }
     }
 }
@@ -35,8 +57,6 @@ pub struct Clocks {
 
 /// Read the live XCLK selection from HBN and route UART clocks from XCLK.
 pub(crate) fn init(config: Config) -> Clocks {
-    assert!(config.uart_div <= 7, "UART divider must be in 0..=7");
-
     let xclk_hz = match pac::HBN.glb().read().root_clk_sel1() {
         RootClkSel1::RC32M => 32_000_000,
         RootClkSel1::XTAL => config.xtal_hz,
@@ -51,12 +71,12 @@ pub(crate) fn init(config: Config) -> Clocks {
             w.set_uart_clk_sel(false);
         });
         pac::GLB.uart_cfg0().modify(|w| {
-            w.set_clk_div(config.uart_div);
+            w.set_clk_div(config.uart_div as u8);
             w.set_clk_en(true);
         });
     });
 
-    let uart_hz = xclk_hz / (u32::from(config.uart_div) + 1);
+    let uart_hz = xclk_hz / config.uart_div.divisor();
     XCLK_HZ.store(xclk_hz, Ordering::Relaxed);
     UART_HZ.store(uart_hz, Ordering::Relaxed);
 

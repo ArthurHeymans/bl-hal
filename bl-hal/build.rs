@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -56,7 +56,7 @@ fn main() {
         println!("cargo:rustc-cfg=peri_{}", p.name.to_ascii_lowercase());
     }
 
-    // Build singleton list: user-facing peripherals + GPIO pins + UART mux slots.
+    // Build singleton list: user-facing peripherals + bonded GPIO pins + UART mux slots.
     // System control blocks (GLB, HBN, MCU_MISC) are owned internally by the HAL.
     let mut singletons: Vec<String> = Vec::new();
     for p in METADATA.peripherals {
@@ -64,7 +64,7 @@ fn main() {
             singletons.push(p.name.to_string());
         }
     }
-    for pin in 0..METADATA.core.gpio_count {
+    for &pin in METADATA.core.pins {
         singletons.push(format!("P{pin}"));
     }
     for slot in 0..METADATA.core.uart_mux_count {
@@ -73,15 +73,17 @@ fn main() {
 
     let singleton_idents: Vec<_> = singletons.iter().map(|s| format_ident!("{s}")).collect();
     let mux_count = METADATA.core.uart_mux_count;
-    let pin_impls: TokenStream = (0..METADATA.core.gpio_count)
-        .map(|pin| {
+    let pin_impls: TokenStream = METADATA
+        .core
+        .pins
+        .iter()
+        .map(|&pin| {
             let ident = format_ident!("P{pin}");
             let mux_ident = format_ident!("UART_MUX{}", pin % mux_count);
-            let pin_u8 = pin;
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {
-                        #pin_u8
+                        #pin
                     }
                 }
                 impl crate::gpio::Pin for peripherals::#ident {
@@ -94,11 +96,10 @@ fn main() {
     let mux_impls: TokenStream = (0..mux_count)
         .map(|slot| {
             let ident = format_ident!("UART_MUX{slot}");
-            let slot_u8 = slot;
             quote! {
                 impl crate::gpio::SealedUartMuxSlot for peripherals::#ident {
                     fn slot(&self) -> u8 {
-                        #slot_u8
+                        #slot
                     }
                 }
                 impl crate::gpio::UartMuxSlot for peripherals::#ident {}
@@ -106,26 +107,105 @@ fn main() {
         })
         .collect();
 
+    // Generate UART Instance impls directly from metadata.
+    let mut uart_impls = TokenStream::new();
+    for p in METADATA.peripherals {
+        if p.kind == "uart" {
+            let peri_ident = format_ident!("{}", p.name);
+            let idx = p.name.strip_prefix("UART").expect("UART peripheral name");
+            let tx_sig = format_ident!("TXD{idx}");
+            let rx_sig = format_ident!("RXD{idx}");
+            let state_ident = format_ident!("{}_STATE", p.name);
+            let irq_name = p
+                .interrupts
+                .first()
+                .expect("UART peripheral must have an interrupt")
+                .interrupt;
+            let irq_ident = format_ident!("{irq_name}");
+            uart_impls.extend(quote! {
+                static #state_ident: crate::uart::State = crate::uart::State::new();
+                impl crate::uart::SealedInstance for peripherals::#peri_ident {
+                    fn regs() -> crate::pac::uart::Uart {
+                        crate::pac::#peri_ident
+                    }
+                    fn state() -> &'static crate::uart::State {
+                        &#state_ident
+                    }
+                    fn tx_signal() -> crate::pac::glb::vals::UartSignal {
+                        crate::pac::glb::vals::UartSignal::#tx_sig
+                    }
+                    fn rx_signal() -> crate::pac::glb::vals::UartSignal {
+                        crate::pac::glb::vals::UartSignal::#rx_sig
+                    }
+                }
+                impl crate::uart::Instance for peripherals::#peri_ident {
+                    type Interrupt = crate::interrupt::typelevel::#irq_ident;
+                }
+            });
+        }
+    }
+
+    // Generate static CLIC IRQ dispatch table + weak defaults in .rodata.
     let irqs: Vec<_> = METADATA
         .interrupts
         .iter()
         .map(|irq| format_ident!("{}", irq.name))
         .collect();
 
+    let max_irq_num = METADATA
+        .interrupts
+        .iter()
+        .map(|i| usize::from(i.number))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let irq_by_num: BTreeMap<usize, &str> = METADATA
+        .interrupts
+        .iter()
+        .map(|i| (usize::from(i.number), i.name))
+        .collect();
+
+    let mut extern_fns = Vec::new();
+    let mut table_entries = Vec::with_capacity(max_irq_num);
+    for num in 0..max_irq_num {
+        if let Some(name) = irq_by_num.get(&num) {
+            let sym = format!("__bl_irq_{name}");
+            let ident = format_ident!("{sym}");
+            extern_fns.push(quote! { fn #ident(); });
+            table_entries.push(quote! { #ident });
+        } else {
+            table_entries.push(quote! { bl_unexpected_trap });
+        }
+    }
+
     let xtal_hz = METADATA.core.xtal_hz;
-    let gpio_count = usize::from(METADATA.core.gpio_count);
 
     let generated = quote! {
         pub const XTAL_HZ: u32 = #xtal_hz;
-        pub const GPIO_COUNT: usize = #gpio_count;
+        pub(crate) const MAX_IRQ: usize = #max_irq_num;
 
         crate::peripherals_definition!(#(#singleton_idents),*);
         crate::peripherals_struct!(#(#singleton_idents),*);
 
         #pin_impls
         #mux_impls
+        #uart_impls
 
         crate::interrupt_mod!(#(#irqs),*);
+
+        #[cfg(all(feature = "rt", target_arch = "riscv32"))]
+        mod irq_table {
+            unsafe extern "C" {
+                fn bl_unexpected_trap();
+                #(#extern_fns)*
+            }
+            pub(crate) static IRQ_TABLE: [unsafe extern "C" fn(); #max_irq_num] = [
+                #(#table_entries),*
+            ];
+        }
+
+        #[cfg(all(feature = "rt", target_arch = "riscv32"))]
+        pub(crate) use irq_table::IRQ_TABLE;
     };
 
     fs::write(out_dir.join("_generated.rs"), generated.to_string()).unwrap();

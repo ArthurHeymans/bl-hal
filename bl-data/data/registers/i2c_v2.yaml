@@ -1,0 +1,118 @@
+block/I2c:
+  description: Inter-Integrated Circuit controller (I2C v2, BL616/BL618).
+  items:
+    - name: config
+      byte_offset: 0x00
+      fieldset: Config
+    - name: int_sts
+      byte_offset: 0x04
+      bit_size: 8
+      access: Read
+    - name: int_mask
+      byte_offset: 0x05
+      bit_size: 8
+    - name: int_clear
+      byte_offset: 0x06
+      bit_size: 8
+      access: Write
+    - name: int_en
+      byte_offset: 0x07
+      bit_size: 8
+    - name: sub_addr
+      byte_offset: 0x08
+    - name: bus_busy
+      byte_offset: 0x0c
+      access: Read
+    - name: prd_start
+      byte_offset: 0x10
+    - name: prd_stop
+      byte_offset: 0x14
+    - name: prd_data
+      byte_offset: 0x18
+    - name: fifo_config_0
+      byte_offset: 0x80
+      fieldset: FifoConfig0
+    - name: fifo_config_1
+      byte_offset: 0x84
+      fieldset: FifoConfig1
+    - name: fifo_wdata
+      byte_offset: 0x88
+      access: Write
+    - name: fifo_rdata
+      byte_offset: 0x8c
+      access: Read
+
+fieldset/Config:
+  fields:
+    - name: m_en
+      bit_offset: 0
+      bit_size: 1
+    - name: pkt_dir
+      bit_offset: 1
+      bit_size: 1
+    - name: deg_en
+      bit_offset: 2
+      bit_size: 1
+    - name: scl_sync_en
+      bit_offset: 3
+      bit_size: 1
+    - name: sub_addr_en
+      bit_offset: 4
+      bit_size: 1
+    - name: sub_addr_bc
+      bit_offset: 5
+      bit_size: 2
+    - name: ten_bit_addr
+      bit_offset: 7
+      bit_size: 1
+    - name: slv_addr
+      bit_offset: 8
+      bit_size: 10
+    - name: pkt_len
+      bit_offset: 20
+      bit_size: 8
+    - name: deg_cnt
+      bit_offset: 28
+      bit_size: 4
+
+fieldset/FifoConfig0:
+  fields:
+    - name: dma_tx_en
+      bit_offset: 0
+      bit_size: 1
+    - name: dma_rx_en
+      bit_offset: 1
+      bit_size: 1
+    - name: tx_fifo_clr
+      bit_offset: 2
+      bit_size: 1
+    - name: rx_fifo_clr
+      bit_offset: 3
+      bit_size: 1
+    - name: tx_fifo_overflow
+      bit_offset: 4
+      bit_size: 1
+    - name: tx_fifo_underflow
+      bit_offset: 5
+      bit_size: 1
+    - name: rx_fifo_overflow
+      bit_offset: 6
+      bit_size: 1
+    - name: rx_fifo_underflow
+      bit_offset: 7
+      bit_size: 1
+
+fieldset/FifoConfig1:
+  fields:
+    - name: tx_fifo_cnt
+      bit_offset: 0
+      bit_size: 3
+    - name: rx_fifo_cnt
+      bit_offset: 8
+      bit_size: 3
+    - name: tx_fifo_th
+      bit_offset: 16
+      bit_size: 2
+    - name: rx_fifo_th
+      bit_offset: 24
+      bit_size: 2

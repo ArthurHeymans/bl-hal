@@ -9,7 +9,7 @@ use std::str::FromStr;
 use chiptool::generate::CommonModule;
 use chiptool::{generate, ir, transform};
 use proc_macro2::TokenStream;
-use schema::{ChipYaml, InterruptYaml, MemoryKind, MemoryRegionYaml, ResolvedChip};
+use schema::{ChipYaml, FamilyYaml, InterruptYaml, MemoryKind, MemoryRegionYaml, ResolvedChip};
 
 fn main() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -51,16 +51,24 @@ fn load_chips(data_dir: &Path) -> Vec<ResolvedChip> {
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
             let yaml: ChipYaml = serde_yml::from_str(&text)
                 .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-            let base_dir = path.parent().unwrap();
+            let chip_dir = path.parent().unwrap();
 
-            let mem_path = base_dir.join(&yaml.memory_file);
+            let family_path = chip_dir.join(&yaml.include_family);
+            let family: FamilyYaml = serde_yml::from_str(
+                &fs::read_to_string(&family_path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", family_path.display())),
+            )
+            .unwrap_or_else(|e| panic!("parse {}: {e}", family_path.display()));
+            let family_dir = family_path.parent().unwrap();
+
+            let mem_path = family_dir.join(&family.memory_file);
             let memory: Vec<MemoryRegionYaml> = serde_yml::from_str(
                 &fs::read_to_string(&mem_path)
                     .unwrap_or_else(|e| panic!("read {}: {e}", mem_path.display())),
             )
             .unwrap_or_else(|e| panic!("parse {}: {e}", mem_path.display()));
 
-            let irq_path = base_dir.join(&yaml.interrupts_file);
+            let irq_path = family_dir.join(&family.interrupts_file);
             let interrupts: Vec<InterruptYaml> = serde_yml::from_str(
                 &fs::read_to_string(&irq_path)
                     .unwrap_or_else(|e| panic!("read {}: {e}", irq_path.display())),
@@ -68,7 +76,7 @@ fn load_chips(data_dir: &Path) -> Vec<ResolvedChip> {
             .unwrap_or_else(|e| panic!("parse {}: {e}", irq_path.display()));
 
             let irq_names: BTreeSet<&str> = interrupts.iter().map(|i| i.name.as_str()).collect();
-            for p in &yaml.peripherals {
+            for p in &family.peripherals {
                 for pi in &p.interrupts {
                     assert!(
                         irq_names.contains(pi.interrupt.as_str()),
@@ -80,14 +88,19 @@ fn load_chips(data_dir: &Path) -> Vec<ResolvedChip> {
                 }
             }
 
+            let mut pins = yaml.pins;
+            pins.sort_unstable();
+            pins.dedup();
+
             ResolvedChip {
                 feature: yaml.name.to_ascii_lowercase(),
                 name: yaml.name,
-                family: yaml.family,
-                core: yaml.core,
+                family: family.family,
+                core: family.core,
+                pins,
                 memory,
                 interrupts,
-                peripherals: yaml.peripherals,
+                peripherals: family.peripherals,
             }
         })
         .collect()
@@ -152,7 +165,7 @@ fn generate_metadata(chips: &[ResolvedChip], out_dir: &Path) {
         writeln!(chip_rs, "        name: {:?},", chip.core.name).unwrap();
         writeln!(chip_rs, "        arch: {:?},", chip.core.arch).unwrap();
         writeln!(chip_rs, "        xtal_hz: {},", chip.core.xtal_hz).unwrap();
-        writeln!(chip_rs, "        gpio_count: {},", chip.core.gpio_count).unwrap();
+        writeln!(chip_rs, "        pins: &{:?},", chip.pins).unwrap();
         writeln!(chip_rs, "        uart_mux_count: {},", chip.core.uart_mux_count).unwrap();
         writeln!(chip_rs, "    }},").unwrap();
 
@@ -229,7 +242,7 @@ fn generate_metadata(chips: &[ResolvedChip], out_dir: &Path) {
              pub name: &'static str,\n\
              pub arch: &'static str,\n\
              pub xtal_hz: u32,\n\
-             pub gpio_count: u8,\n\
+             pub pins: &'static [u8],\n\
              pub uart_mux_count: u8,\n\
          }\n\n\
          #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
@@ -351,11 +364,14 @@ fn main() {
         .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let memory_x = manifest_dir.join("src/chips").join(&chip).join("memory.x");
+    let chip_dir = manifest_dir.join("src/chips").join(&chip);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    fs::copy(&memory_x, out_dir.join("memory.x")).expect("copy memory.x");
+    for file in ["memory.x", "device.x"] {
+        let src = chip_dir.join(file);
+        fs::copy(&src, out_dir.join(file)).unwrap_or_else(|e| panic!("copy {file}: {e}"));
+        println!("cargo:rerun-if-changed={}", src.display());
+    }
     println!("cargo:rustc-link-search={}", out_dir.display());
-    println!("cargo:rerun-if-changed={}", memory_x.display());
 }
 "#;
     fs::write(out_dir.join("build.rs"), build_rs).unwrap();
@@ -490,6 +506,13 @@ fn main() {
         }
         mem_x.push_str("}\n");
         fs::write(chip_dir.join("memory.x"), mem_x).unwrap();
+
+        // device.x: weak default bindings for every IRQ in the chip's interrupt table.
+        let mut dev_x = String::from("/* Generated by bl-data-gen. Do not edit by hand. */\n");
+        for irq in &chip.interrupts {
+            writeln!(dev_x, "PROVIDE(__bl_irq_{} = bl_unexpected_trap);", irq.name).unwrap();
+        }
+        fs::write(chip_dir.join("device.x"), dev_x).unwrap();
     }
 
     // src/lib.rs

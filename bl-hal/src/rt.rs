@@ -1,14 +1,12 @@
-//! E907 startup, CLIC interrupt dispatch, and critical-section implementation.
+//! E907 startup, static CLIC interrupt dispatch, and critical-section implementation.
 
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
 mod e907 {
     use core::arch::{asm, global_asm, naked_asm};
-    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use xuantie_riscv::peripheral::clic::Clic;
 
     const CLIC: *const Clic = core::ptr::without_provenance(0xe080_0000);
-    const MAX_IRQS: usize = 80;
 
     /// Default 16 KiB stack in `.bss.uninit` (16-byte aligned for RV32 ABI).
     #[repr(C, align(16))]
@@ -17,8 +15,6 @@ mod e907 {
     const STACK_SIZE: usize = 16 * 1024;
     #[unsafe(link_section = ".bss.uninit")]
     static mut STACK: Stack<STACK_SIZE> = Stack([0; STACK_SIZE]);
-
-    static IRQ_HANDLERS: [AtomicUsize; MAX_IRQS] = [const { AtomicUsize::new(0) }; MAX_IRQS];
 
     #[unsafe(naked)]
     #[unsafe(link_section = ".text.entry")]
@@ -110,20 +106,16 @@ mod e907 {
 
     unsafe extern "C" {
         fn bl_e907_trap();
-        fn bl_unexpected_trap() -> !;
+        fn bl_unexpected_trap();
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn bl_e907_dispatch_irq(irq_num: usize) {
-        if let Some(slot) = IRQ_HANDLERS.get(irq_num) {
-            let fn_addr = slot.load(Ordering::Acquire);
-            if fn_addr != 0 {
-                let handler: extern "C" fn() = unsafe { core::mem::transmute(fn_addr) };
-                handler();
-                return;
-            }
+        if let Some(&handler) = crate::IRQ_TABLE.get(irq_num) {
+            unsafe { handler() };
+        } else {
+            unsafe { bl_unexpected_trap() };
         }
-        unsafe { bl_unexpected_trap() }
     }
 
     /// Initialize E907 CLIC in non-vectored mode and install the shared trap handler.
@@ -150,11 +142,10 @@ mod e907 {
         }
     }
 
-    /// Register a handler and enable a CLIC interrupt line.
-    pub fn register_and_enable_irq(irq: crate::pac::Interrupt, handler: extern "C" fn()) {
+    /// Enable a CLIC interrupt line in non-vectored mode.
+    pub fn enable_irq(irq: crate::pac::Interrupt) {
         let num = irq as usize;
-        assert!(num < MAX_IRQS, "IRQ number out of range");
-        IRQ_HANDLERS[num].store(handler as *const () as usize, Ordering::Release);
+        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
         let clic = unsafe { &*CLIC };
         let entry = &clic.interrupts[num];
         unsafe {
@@ -186,10 +177,10 @@ mod e907 {
 }
 
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
-pub(crate) use e907::{init_clic, register_and_enable_irq};
+pub(crate) use e907::{enable_irq, init_clic};
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub(crate) unsafe fn init_clic() {}
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
-pub(crate) fn register_and_enable_irq(_irq: crate::pac::Interrupt, _handler: extern "C" fn()) {}
+pub(crate) fn enable_irq(_irq: crate::pac::Interrupt) {}

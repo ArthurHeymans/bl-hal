@@ -3,6 +3,12 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChipYaml {
     pub name: String,
+    pub include_family: String,
+    pub pins: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FamilyYaml {
     pub family: String,
     pub core: CoreYaml,
     pub memory_file: String,
@@ -15,7 +21,6 @@ pub struct CoreYaml {
     pub name: String,
     pub arch: String,
     pub xtal_hz: u32,
-    pub gpio_count: u8,
     pub uart_mux_count: u8,
 }
 
@@ -63,6 +68,7 @@ pub struct ResolvedChip {
     pub feature: String,
     pub family: String,
     pub core: CoreYaml,
+    pub pins: Vec<u8>,
     pub memory: Vec<MemoryRegionYaml>,
     pub interrupts: Vec<InterruptYaml>,
     pub peripherals: Vec<PeripheralYaml>,

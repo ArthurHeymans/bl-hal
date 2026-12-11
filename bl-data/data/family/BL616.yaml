@@ -1,0 +1,69 @@
+family: bl616
+core:
+  name: e907
+  arch: riscv32
+  xtal_hz: 40000000
+  uart_mux_count: 12
+memory_file: ../memory/BL616.yaml
+interrupts_file: ../interrupts/BL616.yaml
+peripherals:
+  - name: GLB
+    address: 0x20000000
+    kind: glb
+    version: v2
+    block: Glb
+  - name: HBN
+    address: 0x2000f000
+    kind: hbn
+    version: v2
+    block: Hbn
+    interrupts:
+      - signal: OUT0
+        interrupt: HBN_OUT0
+      - signal: OUT1
+        interrupt: HBN_OUT1
+  - name: MCU_MISC
+    address: 0x20009000
+    kind: mcu_misc
+    version: v2
+    block: McuMisc
+  - name: UART0
+    address: 0x2000a000
+    kind: uart
+    version: v2
+    block: Uart
+    interrupts:
+      - signal: GLOBAL
+        interrupt: UART0
+  - name: UART1
+    address: 0x2000a100
+    kind: uart
+    version: v2
+    block: Uart
+    interrupts:
+      - signal: GLOBAL
+        interrupt: UART1
+  - name: SPI0
+    address: 0x2000a200
+    kind: spi
+    version: v2
+    block: Spi
+    interrupts:
+      - signal: GLOBAL
+        interrupt: SPI0
+  - name: I2C0
+    address: 0x2000a300
+    kind: i2c
+    version: v2
+    block: I2c
+    interrupts:
+      - signal: GLOBAL
+        interrupt: I2C0
+  - name: I2C1
+    address: 0x2000a900
+    kind: i2c
+    version: v2
+    block: I2c
+    interrupts:
+      - signal: GLOBAL
+        interrupt: I2C1

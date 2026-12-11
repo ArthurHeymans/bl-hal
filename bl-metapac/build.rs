@@ -14,9 +14,12 @@ fn main() {
         .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let memory_x = manifest_dir.join("src/chips").join(&chip).join("memory.x");
+    let chip_dir = manifest_dir.join("src/chips").join(&chip);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    fs::copy(&memory_x, out_dir.join("memory.x")).expect("copy memory.x");
+    for file in ["memory.x", "device.x"] {
+        let src = chip_dir.join(file);
+        fs::copy(&src, out_dir.join(file)).unwrap_or_else(|e| panic!("copy {file}: {e}"));
+        println!("cargo:rerun-if-changed={}", src.display());
+    }
     println!("cargo:rustc-link-search={}", out_dir.display());
-    println!("cargo:rerun-if-changed={}", memory_x.display());
 }
