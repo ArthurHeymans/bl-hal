@@ -1448,6 +1448,7 @@ mod embassy_net_impl {
     pub struct WifiNetDriver<'d> {
         wifi: Wifi<'d>,
         rx_buf: [u8; 1536],
+        rx_delivered: u8,
     }
 
     impl<'d> WifiNetDriver<'d> {
@@ -1461,6 +1462,7 @@ mod embassy_net_impl {
             Self {
                 wifi,
                 rx_buf: [0u8; 1536],
+                rx_delivered: 0,
             }
         }
 
@@ -1518,11 +1520,19 @@ mod embassy_net_impl {
             Self: 'a;
 
         fn receive(&mut self, cx: &mut Context<'_>) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            // smoltcp polls until receive returns None. Under sustained traffic
+            // let the executor drain sockets before processing another batch.
+            if self.rx_delivered == 2 {
+                self.rx_delivered = 0;
+                cx.waker().wake_by_ref();
+                return None;
+            }
             RX_WAKER.register(cx.waker());
             // Drain non-data frames in the RX rings until either an Ethernet frame arrives or
             // both rings are empty.
             for _ in 0..16 {
                 if let Some(len) = self.wifi.poll_rx_ethernet(&mut self.rx_buf) {
+                    self.rx_delivered += 1;
                     return Some((
                         WifiRxToken {
                             buf: &mut self.rx_buf[..len],
@@ -1538,6 +1548,7 @@ mod embassy_net_impl {
                     break;
                 }
             }
+            self.rx_delivered = 0;
             // If the 16-frame budget was exhausted with frames still queued, schedule an immediate
             // re-poll so queued packets never stall waiting for another IRQ edge.
             if self.wifi.rx1.read_wr() != self.wifi.rx1.rd
