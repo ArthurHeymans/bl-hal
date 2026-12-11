@@ -42,14 +42,27 @@ Build with just `tcp-echo` to skip UDP, or omit both features for ping only.
 Add `ht` for 802.11n or `he` for 802.11ax. Both are opt-in. For example:
 
 ```sh
-cargo build --release --features he,udp-bench,tcp-echo
+cargo build --release --features he,amsdu,udp-bench,tcp-echo
+python3 peer.py "$BOARD_IP" 32
 ```
 
 On WPA2, `he` requests a single spatial stream on a 20 MHz channel. Check
 `PHY He20` on UART. The driver falls back to HT20 or legacy if the association
 response lacks compatible capabilities. Without either feature the example
-uses 54 Mbps OFDM. Unacknowledged unicast data gets one software retry at
-6 Mbps. The example does not implement adaptive rate control.
+uses 54 Mbps OFDM. HT and HE start at MCS7. The driver uses hardware retry
+counts to lower the rate under sustained loss and probe upward after a clean
+32-frame interval. The ceiling is MCS7 for HT and MCS7 or MCS9 for HE,
+depending on the AP receive map. `max_mcs` is that ceiling, not a measurement
+of the instantaneous PHY rate.
+
+`amsdu` enables the optional two-packet TX path. Call `with_tx_storage` with
+a `TxStorage` in `ConstStaticCell` to use it from another Embassy application.
+It uses about 7.5 KiB of cached RAM. Two bulk unicast IP packets to the same
+MAC can share one encrypted QoS frame and one ACK. An odd tail is sent at
+the end of the Embassy egress poll. The software retry uses HT MCS0 for a
+pair and 6 Mbps OFDM for a singleton. This is A-MSDU, not TX A-MPDU: no
+transmit Block Ack agreement or per-subframe retransmission is involved.
+The station cannot join a network that requires SPP A-MSDU.
 
 The HAL features are `wifi-ht` and `wifi-he`. Call `with_rx_window` before
 association with an `RxStorage` in `ConstStaticCell`. This reserves 24 KiB
@@ -73,4 +86,4 @@ The UDP run logs cumulative counters since boot:
 The TCP example keeps a second listener ready while the previous connection
 closes. Reopening a TCP socket does not reconnect a lost Wi-Fi association.
 This is a WPA2 station, not an access point or WPA3 supplicant. HE support
-covers single-user traffic, not trigger-based uplink or TX aggregation.
+covers single-user traffic, not trigger-based uplink or TX A-MPDU.
