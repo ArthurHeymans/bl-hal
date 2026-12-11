@@ -37,9 +37,40 @@ successive connections, including a 4 MiB full-duplex transfer. The rate is
 bytes echoed once divided by wall time, not the sum of both directions.
 Build with just `tcp-echo` to skip UDP, or omit both features for ping only.
 
-## Scope
+## HT20 and Wi-Fi 6
 
-The example selects legacy 54 Mbps OFDM for data with a 6 Mbps retry. It does
-not negotiate HT, HE or Block Ack. `WifiNetDriver` owns the station while the
-Embassy runner is active. Reopening a TCP socket does not reconnect a lost
-Wi-Fi association. The example is not an access point or a WPA3 supplicant.
+Add `ht` for 802.11n or `he` for 802.11ax. Both are opt-in. For example:
+
+```sh
+cargo build --release --features he,udp-bench,tcp-echo
+```
+
+On WPA2, `he` requests a single spatial stream on a 20 MHz channel. Check
+`PHY He20` on UART. The driver falls back to HT20 or legacy if the association
+response lacks compatible capabilities. Without either feature the example
+uses 54 Mbps OFDM. Unacknowledged unicast data gets one software retry at
+6 Mbps. The example does not implement adaptive rate control.
+
+The HAL features are `wifi-ht` and `wifi-he`. Call `with_rx_window` before
+association with an `RxStorage` in `ConstStaticCell`. This reserves 24 KiB
+of cached RAM for two eight-frame receive windows, one for TID 0 and one
+for another TID. The driver declines additional agreements. It releases
+frames in sequence order and skips unresolved gaps after 50 ms. `embassy-net`
+schedules the wakeup. Direct polling users must keep polling during gaps.
+
+The UDP run logs cumulative counters since boot:
+
+- `accepted` counts installed receive Block Ack agreements, not active TIDs.
+- `released` counts delivered MSDUs from those windows. `buffered` counts
+  arrivals ahead of the expected sequence, `recovered` arrivals that filled
+  a gap with later packets waiting.
+- `he_rx` counts authenticated unicast traffic with an HE receive vector.
+  `he_tx` counts successful transmissions under the HE policy, not an
+  independent over-the-air TX rate measurement.
+- `ccmp_fail` includes replay rejects and is not a UDP loss count. Use the
+  peer sequence counts for delivered throughput.
+
+The TCP example keeps a second listener ready while the previous connection
+closes. Reopening a TCP socket does not reconnect a lost Wi-Fi association.
+This is a WPA2 station, not an access point or WPA3 supplicant. HE support
+covers single-user traffic, not trigger-based uplink or TX aggregation.
