@@ -7,7 +7,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-bl-hal = { path = "../..", features = ["bl618", "memory-x"] }
+bl-hal = { path = "../..", features = ["bl618", "memory-x", "openthread"] }
 byte = { version = "0.2", default-features = false }
 embassy-executor = { version = "0.10", features = ["platform-riscv32", "executor-thread"] }
 embassy-futures = "0.1"
@@ -17,6 +17,7 @@ embedded-io-async = "0.7"
 embedded-storage = "0.3"
 heapless = "0.9"
 ieee802154 = { version = "0.6", default-features = false }
+openthread-driver = "0.1"
 panic-halt = "1.0"
 static_cell = "2.1"
 

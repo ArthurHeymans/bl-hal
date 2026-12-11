@@ -415,91 +415,85 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     }
 
     // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
-    // 1l. IEEE 802.15.4 2.4 GHz radio (M154 MAC + pure-Rust RF/BZ bring-up + ieee802154 crate)
+    // 1l. IEEE 802.15.4 + openthread-driver::Radio end-to-end test on channel 25
     {
-        use byte::{TryRead as _, TryWrite as _};
-        use ieee802154::mac::{
-            Address, FooterMode, Frame, FrameContent, FrameSerDesContext, FrameType, FrameVersion,
-            Header, PanId, ShortAddress,
+        use openthread_driver::radio::{
+            Config as OtConfig, PsduTxInfo, Radio as OtRadio, RadioEvent,
         };
 
         let cfg = bl_hal::m154::Config {
             channel: bl_hal::m154::Channel::new(25).unwrap(),
             pan_id: 0xCAFE,
             short_addr: 0x6160,
-            promiscuous: true,
+            promiscuous: false,
             csma: true,
         };
         let mut radio = bl_hal::m154::Radio::new(p.M154, Irqs, cfg).unwrap();
         let cal = radio.cal_summary();
-        let mut tx_ok = 0u8;
-        let mut tx_buf = [0u8; 125];
-        for seq in 1u8..=5 {
-            let frame = Frame {
-                header: Header {
-                    ie_present: false,
-                    seq_no_suppress: false,
-                    frame_type: FrameType::Data,
-                    frame_pending: false,
-                    ack_request: false,
-                    pan_id_compress: true,
-                    version: FrameVersion::Ieee802154_2006,
-                    destination: Some(Address::Short(PanId(0xCAFE), ShortAddress(0x1234))),
-                    source: Some(Address::Short(PanId(0xCAFE), ShortAddress(0x6160))),
-                    seq,
-                    auxiliary_security_header: None,
-                },
-                content: FrameContent::Data,
-                payload: b"BL616-154",
-                footer: [0, 0],
-            };
-            let mut ctx = FrameSerDesContext::no_security(FooterMode::None);
-            let len = frame.try_write(&mut tx_buf, &mut ctx).unwrap_or(0);
-            if len > 0 && radio.send(&tx_buf[..len]).await.is_ok() {
-                tx_ok += 1;
+
+        let caps = OtRadio::init(&mut radio).await.unwrap();
+        let mut ot_cfg = OtConfig::new();
+        ot_cfg.pan_id = Some(0xCAFE);
+        ot_cfg.short_addr = Some(0x6160);
+        ot_cfg.promiscuous = false;
+        let _ = OtRadio::set_config(&mut radio, &ot_cfg).await;
+        let _ = OtRadio::set_receive(&mut radio, 25).await;
+        let ed_rssi = OtRadio::energy_scan(&mut radio, 25, 5).await.unwrap_or(127);
+
+        // Transmit with ack_req=true (FCF=0x8861) -> expect 192us hardware ACK from OpenThread RCP!
+        let mut tx_psdu = [
+            0x61, 0x88, 0x42, 0xFE, 0xCA, 0x34, 0x12, 0x60, 0x61, b'B', b'L', b'6', b'1', b'6',
+            b'-', b'O', b'T', b'!', 0x00, 0x00,
+        ];
+        let mut tx_info = PsduTxInfo::new();
+        let mut ack_buf = [0u8; 16];
+        let mut ack_ok = false;
+        let mut ack_rssi = 0i8;
+        for _ in 0..3 {
+            match OtRadio::transmit(&mut radio, &mut tx_psdu, &mut tx_info, 25, 15, Some(-75), &mut ack_buf).await {
+                Ok(Some(ack)) => {
+                    ack_ok = ack.len >= 5 && ack_buf[2] == 0x42;
+                    ack_rssi = ack.rssi.unwrap_or(0);
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => Timer::after_millis(30).await,
             }
-            Timer::after_millis(40).await;
         }
 
-        // Continuous RX session (4-frame ISR ring buffer) for back-to-back frames on ch25.
-        let deadline = Instant::now() + Duration::from_millis(1200);
-        let mut rx_cnt = 0u32;
-        let mut decoded_cnt = 0u32;
-        let mut last_rssi = 0i8;
-        let mut last_crc = false;
-        {
-            let mut rx = radio.rx_session();
-            while Instant::now() < deadline {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                match embassy_time::with_timeout(rem, rx.next()).await {
-                    Ok(pkt) => {
-                        rx_cnt += 1;
-                        last_rssi = pkt.rssi_dbm;
-                        last_crc = pkt.crc_ok;
-                        if Frame::try_read(pkt.mpdu(), FooterMode::None).is_ok() {
-                            decoded_cnt += 1;
-                        }
-                        if rx_cnt >= 5 {
-                            break;
-                        }
+        // Wait up to 1.2s for OpenThread RCP reply via OtRadio::next_event
+        let mut rx_buf = [0u8; 127];
+        let mut rx_ok = false;
+        let mut rx_rssi = 0i8;
+        let dl = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < dl {
+            let rem = dl.saturating_duration_since(Instant::now());
+            match embassy_time::with_timeout(rem, OtRadio::next_event(&mut radio, &mut rx_buf)).await {
+                Ok(Ok(RadioEvent::Rx(info))) => {
+                    if info.len >= 18 && &rx_buf[9..18] == b"OT-RCP-OK" {
+                        rx_ok = true;
+                        rx_rssi = info.rssi.unwrap_or(0);
+                        break;
                     }
-                    Err(_) => break,
                 }
+                _ => break,
             }
         }
-        let m154_pass = tx_ok == 5;
+        let _ = OtRadio::set_sleep(&mut radio).await;
+
+        let ot_pass = caps.clock.is_some() && ack_ok && rx_ok;
         line.clear();
         let _ = writeln!(
             line,
-            "[1l] M154 802.15.4 ch25 (vco={:02x}..{:02x} tx={}/5 rx={}(dec={}) rssi={}dBm crc={}): {}\r",
+            "[1l] M154 OpenThread Radio ch25 (vco={:02x}..{:02x} ed={}dBm ack={}({}dBm) rx={}({}dBm)): {}\r",
             cal.vco_freq_lo,
             cal.vco_freq_hi,
-            tx_ok,
-            rx_cnt,
-            decoded_cnt,
-            last_rssi,
-            last_crc,
-            if m154_pass { "PASS" } else { "FAIL" }
+            ed_rssi,
+            ack_ok,
+            ack_rssi,
+            rx_ok,
+            rx_rssi,
+            if ot_pass { "PASS" } else { "NO_PEER" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

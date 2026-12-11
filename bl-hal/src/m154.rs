@@ -1379,17 +1379,23 @@ mod openthread_impl {
             let prev_csma = self.csma;
             self.csma = cca_threshold.is_some();
 
-            // Pause background RX during TX so MAC is idle.
-            if was_rx {
-                critical_section::with(|_| {
-                    pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
-                    rx_off();
-                });
-            }
-
             let ack_req = (psdu[0] & 0x20) != 0;
             let tx_seq = psdu[2];
             let mpdu_len = psdu.len() - 2; // M154 appends 2-byte hardware FCS
+
+            // Pause background RX before TX; if ack_req is set, keep rx_on_when_idle enabled
+            // and clear stale RX frames so hardware switches TX -> RX in <192 us for the ACK.
+            critical_section::with(|_| {
+                if ack_req {
+                    unsafe { (*RX_RING.0.get()).clear() };
+                    RX_ACTIVE.store(true, Ordering::Release);
+                    pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
+                } else if was_rx {
+                    pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                }
+                rx_off();
+            });
+
             let tx_res = self.send(&psdu[..mpdu_len]).await;
             self.csma = prev_csma;
 
@@ -1397,13 +1403,8 @@ mod openthread_impl {
                 Err(e) => Err(e),
                 Ok(()) if !ack_req => Ok(None),
                 Ok(()) => {
-                    // Wait up to 1.5 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ACK.
-                    critical_section::with(|_| {
-                        RX_ACTIVE.store(true, Ordering::Release);
-                        pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
-                        pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
-                    });
-                    let deadline_us = mtime_now_us().wrapping_add(1500);
+                    // Wait up to 2 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ACK.
+                    let deadline_us = mtime_now_us().wrapping_add(2000);
                     let mut ack_info = None;
                     while mtime_now_us() < deadline_us {
                         let maybe = critical_section::with(|_| unsafe { (*RX_RING.0.get()).pop() });
