@@ -16,7 +16,7 @@ block/Glb:
     - name: uart_cfg2
       description: UART signal multiplexer group 1 (signals 8..11).
       byte_offset: 0x158
-      fieldset: UartMux
+      fieldset: UartMuxHi
     - name: cgen_cfg0
       description: Clock generation gate 0.
       byte_offset: 0x580
@@ -30,10 +30,10 @@ block/Glb:
       description: Clock generation gate 3.
       byte_offset: 0x58c
     - name: gpio_cfg
-      description: Per-pad GPIO configuration registers.
+      description: Per-pad GPIO configuration registers (GPIO0..34).
       byte_offset: 0x8c4
       array:
-        len: 46
+        len: 35
         stride: 4
       fieldset: GpioCfg
     - name: gpio_input
@@ -100,13 +100,24 @@ fieldset/UartCfg0:
       bit_size: 1
 
 fieldset/UartMux:
-  description: UART signal multiplexer (8 x 4-bit signal slots).
+  description: UART signal multiplexer group 0 (8 x 4-bit signal slots).
   fields:
     - name: sig
       bit_offset: 0
       bit_size: 4
       array:
         len: 8
+        stride: 4
+      enum: UartSignal
+
+fieldset/UartMuxHi:
+  description: UART signal multiplexer group 1 (4 x 4-bit signal slots, 8..11).
+  fields:
+    - name: sig
+      bit_offset: 0
+      bit_size: 4
+      array:
+        len: 4
         stride: 4
       enum: UartSignal
 
@@ -195,6 +206,8 @@ enum/UartSignal:
       value: 6
     - name: RXD1
       value: 7
+    - name: NONE
+      value: 15
 
 enum/GpioFunc:
   bit_size: 5

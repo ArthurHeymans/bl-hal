@@ -42,13 +42,13 @@ pub(crate) fn init(config: Config) -> Clocks {
         RootClkSel1::XTAL => config.xtal_hz,
     };
 
-    // Select XCLK as the UART clock source (uart_clk_sel = 1, uart_clk_sel2 = 0)
+    // Select XCLK as the UART clock source (HBN_Set_UART_CLK_Sel: SEL2 = 1, SEL = 0)
     // and enable the UART clock gate inside a critical section.
     critical_section::with(|_| {
         pac::GLB.uart_cfg0().modify(|w| w.set_clk_en(false));
         pac::HBN.glb().modify(|w| {
-            w.set_uart_clk_sel(true);
-            w.set_uart_clk_sel2(false);
+            w.set_uart_clk_sel2(true);
+            w.set_uart_clk_sel(false);
         });
         pac::GLB.uart_cfg0().modify(|w| {
             w.set_clk_div(config.uart_div);

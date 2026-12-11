@@ -46,7 +46,7 @@ impl Glb {
     #[inline(always)]
     pub const fn uart_cfg2(
         self,
-    ) -> crate::common::Reg<regs::UartMux, crate::common::RW> {
+    ) -> crate::common::Reg<regs::UartMuxHi, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0158usize) as _) }
     }
     ///Clock generation gate 0.
@@ -69,13 +69,13 @@ impl Glb {
     pub const fn cgen_cfg3(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x058cusize) as _) }
     }
-    ///Per-pad GPIO configuration registers.
+    ///Per-pad GPIO configuration registers (GPIO0..34).
     #[inline(always)]
     pub const fn gpio_cfg(
         self,
         n: usize,
     ) -> crate::common::Reg<regs::GpioCfg, crate::common::RW> {
-        assert!(n < 46usize);
+        assert!(n < 35usize);
         unsafe {
             crate::common::Reg::from_ptr(self.ptr.add(0x08c4usize + n * 4usize) as _)
         }
@@ -410,7 +410,7 @@ pub mod regs {
             UartCfg0(0)
         }
     }
-    ///UART signal multiplexer (8 x 4-bit signal slots).
+    ///UART signal multiplexer group 0 (8 x 4-bit signal slots).
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct UartMux(pub u32);
@@ -434,6 +434,32 @@ pub mod regs {
         #[inline(always)]
         fn default() -> UartMux {
             UartMux(0)
+        }
+    }
+    ///UART signal multiplexer group 1 (4 x 4-bit signal slots, 8..11).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct UartMuxHi(pub u32);
+    impl UartMuxHi {
+        #[inline(always)]
+        pub const fn sig(&self, n: usize) -> super::vals::UartSignal {
+            assert!(n < 4usize);
+            let offs = 0usize + n * 4usize;
+            let val = (self.0 >> offs) & 0x0f;
+            super::vals::UartSignal::from_bits(val as u8)
+        }
+        #[inline(always)]
+        pub fn set_sig(&mut self, n: usize, val: super::vals::UartSignal) {
+            assert!(n < 4usize);
+            let offs = 0usize + n * 4usize;
+            self.0 = (self.0 & !(0x0f << offs))
+                | (((val.to_bits() as u32) & 0x0f) << offs);
+        }
+    }
+    impl Default for UartMuxHi {
+        #[inline(always)]
+        fn default() -> UartMuxHi {
+            UartMuxHi(0)
         }
     }
 }
@@ -544,7 +570,7 @@ pub mod vals {
         _RESERVED_c = 0x0c,
         _RESERVED_d = 0x0d,
         _RESERVED_e = 0x0e,
-        _RESERVED_f = 0x0f,
+        NONE = 0x0f,
     }
     impl UartSignal {
         #[inline(always)]

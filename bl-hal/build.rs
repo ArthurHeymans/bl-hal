@@ -56,10 +56,13 @@ fn main() {
         println!("cargo:rustc-cfg=peri_{}", p.name.to_ascii_lowercase());
     }
 
-    // Build singleton list: hardware peripherals + GPIO pins + UART mux slots.
+    // Build singleton list: user-facing peripherals + GPIO pins + UART mux slots.
+    // System control blocks (GLB, HBN, MCU_MISC) are owned internally by the HAL.
     let mut singletons: Vec<String> = Vec::new();
     for p in METADATA.peripherals {
-        singletons.push(p.name.to_string());
+        if !matches!(p.kind, "glb" | "hbn" | "mcu_misc") {
+            singletons.push(p.name.to_string());
+        }
     }
     for pin in 0..METADATA.core.gpio_count {
         singletons.push(format!("P{pin}"));
@@ -69,9 +72,11 @@ fn main() {
     }
 
     let singleton_idents: Vec<_> = singletons.iter().map(|s| format_ident!("{s}")).collect();
+    let mux_count = METADATA.core.uart_mux_count;
     let pin_impls: TokenStream = (0..METADATA.core.gpio_count)
         .map(|pin| {
             let ident = format_ident!("P{pin}");
+            let mux_ident = format_ident!("UART_MUX{}", pin % mux_count);
             let pin_u8 = pin;
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
@@ -79,7 +84,24 @@ fn main() {
                         #pin_u8
                     }
                 }
-                impl crate::gpio::Pin for peripherals::#ident {}
+                impl crate::gpio::Pin for peripherals::#ident {
+                    type UartMux = peripherals::#mux_ident;
+                }
+            }
+        })
+        .collect();
+
+    let mux_impls: TokenStream = (0..mux_count)
+        .map(|slot| {
+            let ident = format_ident!("UART_MUX{slot}");
+            let slot_u8 = slot;
+            quote! {
+                impl crate::gpio::SealedUartMuxSlot for peripherals::#ident {
+                    fn slot(&self) -> u8 {
+                        #slot_u8
+                    }
+                }
+                impl crate::gpio::UartMuxSlot for peripherals::#ident {}
             }
         })
         .collect();
@@ -101,6 +123,7 @@ fn main() {
         crate::peripherals_struct!(#(#singleton_idents),*);
 
         #pin_impls
+        #mux_impls
 
         crate::interrupt_mod!(#(#irqs),*);
     };

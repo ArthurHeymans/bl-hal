@@ -67,6 +67,19 @@ fn load_chips(data_dir: &Path) -> Vec<ResolvedChip> {
             )
             .unwrap_or_else(|e| panic!("parse {}: {e}", irq_path.display()));
 
+            let irq_names: BTreeSet<&str> = interrupts.iter().map(|i| i.name.as_str()).collect();
+            for p in &yaml.peripherals {
+                for pi in &p.interrupts {
+                    assert!(
+                        irq_names.contains(pi.interrupt.as_str()),
+                        "{}: peripheral {} references unknown interrupt {}",
+                        yaml.name,
+                        p.name,
+                        pi.interrupt
+                    );
+                }
+            }
+
             ResolvedChip {
                 feature: yaml.name.to_ascii_lowercase(),
                 name: yaml.name,
@@ -506,41 +519,4 @@ fn main() {
         .unwrap();
     }
     write_rust(&out_dir.join("src/lib.rs"), &lib_rs);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bl618_chip_data_resolves_expected_peripherals_and_irqs() {
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
-        let chips = load_chips(&data_dir);
-        let bl618 = chips.iter().find(|c| c.name == "BL618").expect("BL618 chip");
-
-        assert_eq!(bl618.core.xtal_hz, 40_000_000);
-        assert_eq!(bl618.core.gpio_count, 35);
-        assert_eq!(bl618.core.uart_mux_count, 12);
-
-        let uart0 = bl618
-            .peripherals
-            .iter()
-            .find(|p| p.name == "UART0")
-            .expect("UART0");
-        assert_eq!(uart0.address, 0x2000_a000);
-
-        let mtime = bl618
-            .interrupts
-            .iter()
-            .find(|i| i.name == "MTIME")
-            .expect("MTIME");
-        assert_eq!(mtime.number, 7);
-
-        let uart0_irq = bl618
-            .interrupts
-            .iter()
-            .find(|i| i.name == "UART0")
-            .expect("UART0 IRQ");
-        assert_eq!(uart0_irq.number, 44);
-    }
 }

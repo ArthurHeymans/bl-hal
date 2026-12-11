@@ -31,9 +31,25 @@ pub(crate) trait SealedPin {
     fn pin(&self) -> u8;
 }
 
+pub(crate) trait SealedUartMuxSlot {
+    fn slot(&self) -> u8;
+}
+
+/// Trait implemented by every UART signal multiplexer slot singleton (`UART_MUX0..11`).
+#[allow(private_bounds)]
+pub trait UartMuxSlot: PeripheralType + SealedUartMuxSlot + Sized + 'static {
+    #[inline]
+    fn slot_number(&self) -> u8 {
+        self.slot()
+    }
+}
+
 /// Trait implemented by every GPIO pad singleton (`P0..P34`).
 #[allow(private_bounds)]
 pub trait Pin: PeripheralType + SealedPin + Sized + 'static {
+    /// The UART signal mux slot fixed to this pad (`pin % 12`).
+    type UartMux: UartMuxSlot;
+
     /// Numeric pad index (`0..GPIO_COUNT`).
     #[inline]
     fn pin_number(&self) -> u8 {

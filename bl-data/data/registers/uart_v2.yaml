@@ -27,10 +27,10 @@ block/Uart:
       byte_offset: 0x24
       fieldset: IntFlags
     - name: int_clear
-      description: Interrupt clear (write 1 to clear).
+      description: Interrupt clear (write 1 to clear; FIFO ready flags are level-driven).
       byte_offset: 0x28
       access: Write
-      fieldset: IntFlags
+      fieldset: IntClear
     - name: int_en
       description: Interrupt enable.
       byte_offset: 0x2c
@@ -161,12 +161,12 @@ fieldset/IntFlags:
     - name: rx_end
       bit_offset: 1
       bit_size: 1
-    - name: tx_fer
-      description: TX FIFO ready.
+    - name: tx_frdy
+      description: TX FIFO ready (level-triggered).
       bit_offset: 2
       bit_size: 1
-    - name: rx_fer
-      description: RX FIFO ready.
+    - name: rx_frdy
+      description: RX FIFO ready (level-triggered).
       bit_offset: 3
       bit_size: 1
     - name: rto
@@ -177,11 +177,30 @@ fieldset/IntFlags:
       description: RX parity error.
       bit_offset: 5
       bit_size: 1
-    - name: tx_ovf
+    - name: tx_fer
+      description: TX FIFO error (overflow/underflow).
       bit_offset: 6
       bit_size: 1
-    - name: rx_ovf
+    - name: rx_fer
+      description: RX FIFO error (overflow/underflow).
       bit_offset: 7
+      bit_size: 1
+
+fieldset/IntClear:
+  fields:
+    - name: tx_end
+      bit_offset: 0
+      bit_size: 1
+    - name: rx_end
+      bit_offset: 1
+      bit_size: 1
+    - name: rto
+      description: RX timeout clear.
+      bit_offset: 4
+      bit_size: 1
+    - name: pce
+      description: RX parity error clear.
+      bit_offset: 5
       bit_size: 1
 
 fieldset/Status:

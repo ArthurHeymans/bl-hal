@@ -60,7 +60,15 @@ async fn report_task(mut uart: Uart<'static, UART0, Async>) {
 #[unsafe(no_mangle)]
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
-    let uart = Uart::new(p.UART0, p.P21, p.P22, UartConfig::default()).unwrap();
+    let uart = Uart::new(
+        p.UART0,
+        p.P21,
+        p.UART_MUX9,
+        p.P22,
+        p.UART_MUX10,
+        UartConfig::default(),
+    )
+    .unwrap();
 
     EXECUTOR.init(Executor::new()).run(|spawner| {
         spawner.spawn(report_task(uart).unwrap());

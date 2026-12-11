@@ -12,6 +12,8 @@ use crate::pac;
 use crate::pac::glb::vals::{GpioFunc, UartSignal};
 use crate::{Peri, PeripheralType, peripherals};
 
+const TX_FIFO_CAPACITY: u8 = 32;
+
 /// UART parity mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parity {
@@ -62,7 +64,6 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     BaudrateOutOfRange,
-    SameMuxSlot,
 }
 
 /// Runtime I/O error for UART transfers.
@@ -120,35 +121,30 @@ static UART0_STATE: State = State::new();
 static UART1_STATE: State = State::new();
 
 fn handle_uart_irq(regs: pac::uart::Uart, state: &State) {
-    let sts = regs.int_sts().read();
-    if sts.tx_fer() || sts.tx_end() {
-        regs.int_mask().modify(|w| {
-            if sts.tx_fer() {
-                w.set_tx_fer(true);
-            }
-            if sts.tx_end() {
-                w.set_tx_end(true);
-            }
-        });
-        regs.int_clear().write(|w| {
-            w.set_tx_fer(sts.tx_fer());
-            w.set_tx_end(sts.tx_end());
-        });
+    // Only service unmasked interrupt causes.
+    let active = pac::uart::regs::IntFlags(regs.int_sts().read().0 & !regs.int_mask().read().0);
+    if active.tx_frdy() {
+        regs.int_mask().modify(|w| w.set_tx_frdy(true));
         state.tx_waker.wake();
     }
-    if sts.rx_fer() || sts.rto() {
+    if active.rx_frdy() || active.rto() || active.pce() || active.rx_fer() {
         regs.int_mask().modify(|w| {
-            if sts.rx_fer() {
-                w.set_rx_fer(true);
+            if active.rx_frdy() {
+                w.set_rx_frdy(true);
             }
-            if sts.rto() {
+            if active.rto() {
                 w.set_rto(true);
             }
+            if active.pce() {
+                w.set_pce(true);
+            }
+            if active.rx_fer() {
+                w.set_rx_fer(true);
+            }
         });
-        regs.int_clear().write(|w| {
-            w.set_rx_fer(sts.rx_fer());
-            w.set_rto(sts.rto());
-        });
+        if active.rto() {
+            regs.int_clear().write(|w| w.set_rto(true));
+        }
         state.rx_waker.wake();
     }
 }
@@ -205,15 +201,43 @@ impl SealedInstance for peripherals::UART1 {
 }
 impl Instance for peripherals::UART1 {}
 
-fn route_uart_mux(pin: u8, signal: UartSignal) {
-    let slot = usize::from(pin % 12);
+fn route_uart_mux(slot: usize, signal: UartSignal) {
+    // Route `signal` to `slot` and clear any stale duplicate selector left by ROM/reset
+    // in other slots (matches bouffalo_sdk `bflb_gpio_uart_init`).
     critical_section::with(|_| {
-        if slot < 8 {
-            pac::GLB.uart_cfg1().modify(|w| w.set_sig(slot, signal));
-        } else {
-            pac::GLB.uart_cfg2().modify(|w| w.set_sig(slot - 8, signal));
-        }
+        pac::GLB.uart_cfg1().modify(|w| {
+            for i in 0..8 {
+                if i == slot {
+                    w.set_sig(i, signal);
+                } else if w.sig(i) == signal {
+                    w.set_sig(i, UartSignal::NONE);
+                }
+            }
+        });
+        pac::GLB.uart_cfg2().modify(|w| {
+            for i in 0..4 {
+                if i + 8 == slot {
+                    w.set_sig(i, signal);
+                } else if w.sig(i) == signal {
+                    w.set_sig(i, UartSignal::NONE);
+                }
+            }
+        });
     });
+}
+
+fn check_rx_errors(regs: pac::uart::Uart) -> Result<(), Error> {
+    let sts = regs.int_sts().read();
+    if sts.pce() {
+        regs.int_clear().write(|w| w.set_pce(true));
+        return Err(Error::Parity);
+    }
+    let fifo0 = regs.fifo_config_0().read();
+    if fifo0.rx_fifo_overflow() {
+        regs.fifo_config_0().modify(|w| w.set_rx_fifo_clr(true));
+        return Err(Error::Overrun);
+    }
+    Ok(())
 }
 
 fn configure_hardware<T: Instance>(
@@ -221,10 +245,6 @@ fn configure_hardware<T: Instance>(
     rx_pin: u8,
     config: Config,
 ) -> Result<(), ConfigError> {
-    if tx_pin % 12 == rx_pin % 12 {
-        return Err(ConfigError::SameMuxSlot);
-    }
-
     let uart_hz = crate::clocks::clocks().uart_hz;
     if config.baudrate == 0 {
         return Err(ConfigError::BaudrateOutOfRange);
@@ -235,11 +255,12 @@ fn configure_hardware<T: Instance>(
     }
     let bit_prd = (divisor - 1) as u16;
 
-    // Route TX/RX pins through GLB pad mux and UART signal matrix.
-    gpio::configure_alternate(tx_pin, GpioFunc::UART, Pull::Up, false, true);
+    // Route TX/RX pins through GLB pad mux (peripheral drives OE in alternate mode)
+    // and the UART signal matrix.
+    gpio::configure_alternate(tx_pin, GpioFunc::UART, Pull::Up, true, false);
     gpio::configure_alternate(rx_pin, GpioFunc::UART, Pull::Up, true, false);
-    route_uart_mux(tx_pin, T::tx_signal());
-    route_uart_mux(rx_pin, T::rx_signal());
+    route_uart_mux(usize::from(tx_pin % 12), T::tx_signal());
+    route_uart_mux(usize::from(rx_pin % 12), T::rx_signal());
 
     let regs = T::regs();
     regs.tx_config().write(|w| w.set_en(false));
@@ -247,12 +268,13 @@ fn configure_hardware<T: Instance>(
 
     // Mask all interrupts and clear FIFOs before enabling.
     regs.int_mask().write_value(pac::uart::regs::IntFlags(u32::MAX));
-    regs.int_clear().write_value(pac::uart::regs::IntFlags(u32::MAX));
+    regs.int_clear().write_value(pac::uart::regs::IntClear(u32::MAX));
     regs.int_en().write(|w| {
-        w.set_tx_end(true);
-        w.set_tx_fer(true);
-        w.set_rx_fer(true);
+        w.set_tx_frdy(true);
+        w.set_rx_frdy(true);
         w.set_rto(true);
+        w.set_pce(true);
+        w.set_rx_fer(true);
     });
     regs.fifo_config_0().write(|w| {
         w.set_tx_fifo_clr(true);
@@ -294,6 +316,9 @@ fn configure_hardware<T: Instance>(
 }
 
 /// UART driver parameterized by peripheral instance and operating mode (`Blocking` or `Async`).
+///
+/// Ownership of the TX/RX pins and their corresponding `UART_MUXn` slots is held
+/// for the lifetime `'d`, making intra-UART and cross-UART mux collisions unrepresentable.
 pub struct Uart<'d, T: Instance, M: Mode> {
     _peri: Peri<'d, T>,
     _mode: PhantomData<M>,
@@ -304,7 +329,9 @@ impl<'d, T: Instance> Uart<'d, T, Blocking> {
     pub fn new_blocking<TX: Pin, RX: Pin>(
         peri: Peri<'d, T>,
         tx: Peri<'d, TX>,
+        _tx_mux: Peri<'d, TX::UartMux>,
         rx: Peri<'d, RX>,
+        _rx_mux: Peri<'d, RX::UartMux>,
         config: Config,
     ) -> Result<Self, ConfigError> {
         configure_hardware::<T>(tx.pin_number(), rx.pin_number(), config)?;
@@ -320,7 +347,9 @@ impl<'d, T: Instance> Uart<'d, T, Async> {
     pub fn new<TX: Pin, RX: Pin>(
         peri: Peri<'d, T>,
         tx: Peri<'d, TX>,
+        _tx_mux: Peri<'d, TX::UartMux>,
         rx: Peri<'d, RX>,
+        _rx_mux: Peri<'d, RX::UartMux>,
         config: Config,
     ) -> Result<Self, ConfigError> {
         configure_hardware::<T>(tx.pin_number(), rx.pin_number(), config)?;
@@ -348,7 +377,9 @@ impl<T: Instance, M: Mode> Uart<'_, T, M> {
     /// Block until the TX FIFO and shift register are empty.
     pub fn blocking_flush(&mut self) -> Result<(), Error> {
         let regs = T::regs();
-        while regs.fifo_config_1().read().tx_fifo_cnt() < 32 || regs.status().read().tx_bus_busy() {
+        while regs.fifo_config_1().read().tx_fifo_cnt() < TX_FIFO_CAPACITY
+            || regs.status().read().tx_bus_busy()
+        {
             core::hint::spin_loop();
         }
         Ok(())
@@ -360,14 +391,18 @@ impl<T: Instance, M: Mode> Uart<'_, T, M> {
             return Ok(0);
         }
         let regs = T::regs();
-        while regs.fifo_config_1().read().rx_fifo_cnt() == 0 {
+        loop {
+            check_rx_errors(regs)?;
+            let count = usize::from(regs.fifo_config_1().read().rx_fifo_cnt());
+            if count > 0 {
+                let n = count.min(buf.len());
+                for slot in &mut buf[..n] {
+                    *slot = regs.fifo_rdata().read();
+                }
+                return Ok(n);
+            }
             core::hint::spin_loop();
         }
-        let avail = usize::from(regs.fifo_config_1().read().rx_fifo_cnt()).min(buf.len());
-        for slot in &mut buf[..avail] {
-            *slot = regs.fifo_rdata().read();
-        }
-        Ok(avail)
     }
 }
 
@@ -384,7 +419,7 @@ impl<T: Instance> Uart<'_, T, Async> {
         struct TxMaskGuard(pac::uart::Uart);
         impl Drop for TxMaskGuard {
             fn drop(&mut self) {
-                self.0.int_mask().modify(|w| w.set_tx_fer(true));
+                self.0.int_mask().modify(|w| w.set_tx_frdy(true));
             }
         }
         let _guard = TxMaskGuard(regs);
@@ -395,8 +430,7 @@ impl<T: Instance> Uart<'_, T, Async> {
                 return Poll::Ready(space);
             }
             state.tx_waker.register(cx.waker());
-            regs.int_clear().write(|w| w.set_tx_fer(true));
-            regs.int_mask().modify(|w| w.set_tx_fer(false));
+            regs.int_mask().modify(|w| w.set_tx_frdy(false));
             let space = usize::from(regs.fifo_config_1().read().tx_fifo_cnt());
             if space > 0 {
                 Poll::Ready(space)
@@ -414,28 +448,33 @@ impl<T: Instance> Uart<'_, T, Async> {
     }
 
     /// Asynchronously flush pending TX bytes.
+    ///
+    /// Free-run TX mode does not assert `TX_END`, so this drains the TX FIFO via
+    /// `tx_frdy` with a full-empty threshold and then yields cooperatively until
+    /// the shift register reports idle (`!tx_bus_busy`).
     pub async fn flush(&mut self) -> Result<(), Error> {
         let regs = T::regs();
         let state = T::state();
 
-        struct FlushMaskGuard(pac::uart::Uart);
-        impl Drop for FlushMaskGuard {
+        struct FlushGuard(pac::uart::Uart);
+        impl Drop for FlushGuard {
             fn drop(&mut self) {
-                self.0.int_mask().modify(|w| w.set_tx_end(true));
+                self.0.int_mask().modify(|w| w.set_tx_frdy(true));
+                self.0.fifo_config_1().modify(|w| w.set_tx_fifo_th(0));
             }
         }
-        let _guard = FlushMaskGuard(regs);
+        let _guard = FlushGuard(regs);
 
+        // Wait for the TX FIFO to become completely empty (32 free slots).
+        regs.fifo_config_1()
+            .modify(|w| w.set_tx_fifo_th(TX_FIFO_CAPACITY - 1));
         poll_fn(|cx| {
-            if !regs.status().read().tx_bus_busy() && regs.fifo_config_1().read().tx_fifo_cnt() == 32
-            {
+            if regs.fifo_config_1().read().tx_fifo_cnt() >= TX_FIFO_CAPACITY {
                 return Poll::Ready(());
             }
             state.tx_waker.register(cx.waker());
-            regs.int_clear().write(|w| w.set_tx_end(true));
-            regs.int_mask().modify(|w| w.set_tx_end(false));
-            if !regs.status().read().tx_bus_busy() && regs.fifo_config_1().read().tx_fifo_cnt() == 32
-            {
+            regs.int_mask().modify(|w| w.set_tx_frdy(false));
+            if regs.fifo_config_1().read().tx_fifo_cnt() >= TX_FIFO_CAPACITY {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -443,6 +482,10 @@ impl<T: Instance> Uart<'_, T, Async> {
         })
         .await;
 
+        // Wait for the final byte to finish shifting out on the wire.
+        while regs.status().read().tx_bus_busy() {
+            embassy_futures::yield_now().await;
+        }
         Ok(())
     }
 
@@ -459,35 +502,42 @@ impl<T: Instance> Uart<'_, T, Async> {
         impl Drop for RxMaskGuard {
             fn drop(&mut self) {
                 self.0.int_mask().modify(|w| {
-                    w.set_rx_fer(true);
+                    w.set_rx_frdy(true);
                     w.set_rto(true);
+                    w.set_pce(true);
+                    w.set_rx_fer(true);
                 });
             }
         }
         let _guard = RxMaskGuard(regs);
 
         let avail = poll_fn(|cx| {
+            if let Err(e) = check_rx_errors(regs) {
+                return Poll::Ready(Err(e));
+            }
             let count = usize::from(regs.fifo_config_1().read().rx_fifo_cnt());
             if count > 0 {
-                return Poll::Ready(count);
+                return Poll::Ready(Ok(count));
             }
             state.rx_waker.register(cx.waker());
-            regs.int_clear().write(|w| {
-                w.set_rx_fer(true);
-                w.set_rto(true);
-            });
+            regs.int_clear().write(|w| w.set_rto(true));
             regs.int_mask().modify(|w| {
-                w.set_rx_fer(false);
+                w.set_rx_frdy(false);
                 w.set_rto(false);
+                w.set_pce(false);
+                w.set_rx_fer(false);
             });
+            if let Err(e) = check_rx_errors(regs) {
+                return Poll::Ready(Err(e));
+            }
             let count = usize::from(regs.fifo_config_1().read().rx_fifo_cnt());
             if count > 0 {
-                Poll::Ready(count)
+                Poll::Ready(Ok(count))
             } else {
                 Poll::Pending
             }
         })
-        .await;
+        .await?;
 
         let n = avail.min(buf.len());
         for slot in &mut buf[..n] {

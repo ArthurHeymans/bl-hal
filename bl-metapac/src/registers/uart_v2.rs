@@ -61,11 +61,11 @@ impl Uart {
     ) -> crate::common::Reg<regs::IntFlags, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x24usize) as _) }
     }
-    ///Interrupt clear (write 1 to clear).
+    ///Interrupt clear (write 1 to clear; FIFO ready flags are level-driven).
     #[inline(always)]
     pub const fn int_clear(
         self,
-    ) -> crate::common::Reg<regs::IntFlags, crate::common::W> {
+    ) -> crate::common::Reg<regs::IntClear, crate::common::W> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x28usize) as _) }
     }
     ///Interrupt enable.
@@ -289,6 +289,57 @@ pub mod regs {
     }
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct IntClear(pub u32);
+    impl IntClear {
+        #[inline(always)]
+        pub const fn tx_end(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_tx_end(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn rx_end(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_rx_end(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        ///RX timeout clear.
+        #[inline(always)]
+        pub const fn rto(&self) -> bool {
+            let val = (self.0 >> 4usize) & 0x01;
+            val != 0
+        }
+        ///RX timeout clear.
+        #[inline(always)]
+        pub fn set_rto(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+        ///RX parity error clear.
+        #[inline(always)]
+        pub const fn pce(&self) -> bool {
+            let val = (self.0 >> 5usize) & 0x01;
+            val != 0
+        }
+        ///RX parity error clear.
+        #[inline(always)]
+        pub fn set_pce(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u32) & 0x01) << 5usize);
+        }
+    }
+    impl Default for IntClear {
+        #[inline(always)]
+        fn default() -> IntClear {
+            IntClear(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct IntFlags(pub u32);
     impl IntFlags {
         #[inline(always)]
@@ -309,26 +360,26 @@ pub mod regs {
         pub fn set_rx_end(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
         }
-        ///TX FIFO ready.
+        ///TX FIFO ready (level-triggered).
         #[inline(always)]
-        pub const fn tx_fer(&self) -> bool {
+        pub const fn tx_frdy(&self) -> bool {
             let val = (self.0 >> 2usize) & 0x01;
             val != 0
         }
-        ///TX FIFO ready.
+        ///TX FIFO ready (level-triggered).
         #[inline(always)]
-        pub fn set_tx_fer(&mut self, val: bool) {
+        pub fn set_tx_frdy(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
         }
-        ///RX FIFO ready.
+        ///RX FIFO ready (level-triggered).
         #[inline(always)]
-        pub const fn rx_fer(&self) -> bool {
+        pub const fn rx_frdy(&self) -> bool {
             let val = (self.0 >> 3usize) & 0x01;
             val != 0
         }
-        ///RX FIFO ready.
+        ///RX FIFO ready (level-triggered).
         #[inline(always)]
-        pub fn set_rx_fer(&mut self, val: bool) {
+        pub fn set_rx_frdy(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 3usize)) | (((val as u32) & 0x01) << 3usize);
         }
         ///RX timeout.
@@ -353,22 +404,26 @@ pub mod regs {
         pub fn set_pce(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u32) & 0x01) << 5usize);
         }
+        ///TX FIFO error (overflow/underflow).
         #[inline(always)]
-        pub const fn tx_ovf(&self) -> bool {
+        pub const fn tx_fer(&self) -> bool {
             let val = (self.0 >> 6usize) & 0x01;
             val != 0
         }
+        ///TX FIFO error (overflow/underflow).
         #[inline(always)]
-        pub fn set_tx_ovf(&mut self, val: bool) {
+        pub fn set_tx_fer(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 6usize)) | (((val as u32) & 0x01) << 6usize);
         }
+        ///RX FIFO error (overflow/underflow).
         #[inline(always)]
-        pub const fn rx_ovf(&self) -> bool {
+        pub const fn rx_fer(&self) -> bool {
             let val = (self.0 >> 7usize) & 0x01;
             val != 0
         }
+        ///RX FIFO error (overflow/underflow).
         #[inline(always)]
-        pub fn set_rx_ovf(&mut self, val: bool) {
+        pub fn set_rx_fer(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 7usize)) | (((val as u32) & 0x01) << 7usize);
         }
     }
