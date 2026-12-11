@@ -176,16 +176,28 @@ async fn wifi_main(spawner: Spawner) {
     let (stack, runner) = embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
     spawner.spawn(net_task(runner).unwrap());
 
-    stack.wait_config_up().await;
-    if let Some(cfg) = stack.config_v4() {
+    for _ in 0..10 {
+        if let Some(cfg) = stack.config_v4() {
+            line.clear();
+            let _ = writeln!(
+                line,
+                "DHCP UP! IP={} gw={:?} -> ready to answer ICMP pings!\r",
+                cfg.address, cfg.gateway
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+            let _ = console.flush().await;
+            break;
+        }
+        let d = bl_hal::wifi::diagnostics();
         line.clear();
         let _ = writeln!(
             line,
-            "DHCP UP! IP={} gw={:?} -> ready to answer ICMP pings!\r",
-            cfg.address, cfg.gateway
+            "  waiting DHCP... irq={} ccmp_ok={} ccmp_fail={} rx1={} rx2={} int={:#x}\r",
+            d.irq_count, d.ccmp_ok, d.ccmp_fail, d.rx1_pending, d.rx2_pending, d.txrx_int_status
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
+        Timer::after_secs(1).await;
     }
 
     loop {

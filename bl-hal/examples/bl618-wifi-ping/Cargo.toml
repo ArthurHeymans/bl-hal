@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 bl-hal = { path = "../..", features = ["bl618", "memory-x", "wifi-net"] }
 embassy-executor = { version = "0.10", features = ["platform-riscv32", "executor-thread"] }
-embassy-net = { version = "0.9", features = ["proto-ipv4", "dhcpv4", "medium-ethernet"] }
+embassy-net = { version = "0.9", features = ["proto-ipv4", "dhcpv4", "medium-ethernet", "auto-icmp-echo-reply"] }
 embassy-time = "0.5"
 embedded-io-async = "0.7"
 heapless = "0.9"

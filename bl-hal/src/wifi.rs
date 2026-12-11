@@ -6,7 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
 
 use embassy_sync::waitqueue::AtomicWaker;
 
@@ -18,6 +18,32 @@ use crate::rf::{self, RadioClient, RadioLease};
 use crate::wifi_agcmem::AGCMEM;
 
 static RX_WAKER: AtomicWaker = AtomicWaker::new();
+static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
+static CCMP_DECRYPT_OK: AtomicU32 = AtomicU32::new(0);
+static CCMP_DECRYPT_FAIL: AtomicU32 = AtomicU32::new(0);
+
+/// Diagnostic counters for Wi-Fi IRQ and CCMP activity.
+#[derive(Debug, Clone, Copy)]
+pub struct WifiDiag {
+    pub irq_count: u32,
+    pub ccmp_ok: u32,
+    pub ccmp_fail: u32,
+    pub rx1_pending: bool,
+    pub rx2_pending: bool,
+    pub txrx_int_status: u32,
+}
+
+/// Read Wi-Fi IRQ and CCMP diagnostic counters.
+pub fn diagnostics() -> WifiDiag {
+    WifiDiag {
+        irq_count: IRQ_COUNT.load(Ordering::Relaxed),
+        ccmp_ok: CCMP_DECRYPT_OK.load(Ordering::Relaxed),
+        ccmp_fail: CCMP_DECRYPT_FAIL.load(Ordering::Relaxed),
+        rx1_pending: pac::WIFI.rx_buf1_wr().read() != pac::WIFI.rx_buf1_rd().read(),
+        rx2_pending: pac::WIFI.rx_buf2_wr().read() != pac::WIFI.rx_buf2_rd().read(),
+        txrx_int_status: pac::WIFI.txrx_int_status().read(),
+    }
+}
 
 /// Interrupt handler for `WIFI` (CLIC IRQ 70, RivieraWaves NXMAC TX/RX).
 pub struct InterruptHandler {
@@ -26,6 +52,7 @@ pub struct InterruptHandler {
 
 impl Handler<crate::interrupt::typelevel::WIFI> for InterruptHandler {
     unsafe fn on_interrupt() {
+        IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
         let status = pac::WIFI.txrx_int_status().read();
         pac::WIFI.txrx_int_ack().write_value(status);
         if (status & 0x00F1_0000) != 0 {
@@ -1156,9 +1183,11 @@ impl<'d> Wifi<'d> {
     pub fn poll_rx_ethernet(&mut self, out: &mut [u8]) -> Option<usize> {
         let mut mpdu = [0u8; 1600];
         let (copied, frmlen, _) = self.poll_rx_raw(&mut mpdu)?;
-        if copied < frmlen || copied < 24 {
+        if copied < frmlen || copied < 28 {
             return None;
         }
+        // NXMAC `rx_hd.frmlen` includes the trailing 4-byte 802.11 FCS.
+        let mpdu_len = copied - 4;
         let fc0 = mpdu[0];
         let fc1 = mpdu[1];
 
@@ -1172,7 +1201,7 @@ impl<'d> Wifi<'d> {
             return None;
         }
 
-        if copied < 32 {
+        if mpdu_len < 32 {
             return None;
         }
         // Data (type = 2 -> bits 3:2 == 0b10), FromDS = 1, ToDS = 0
@@ -1181,7 +1210,7 @@ impl<'d> Wifi<'d> {
         }
         let is_qos = (fc0 & 0x80) != 0;
         let hdr_len = if is_qos { 26 } else { 24 };
-        if copied < hdr_len + 8 {
+        if mpdu_len < hdr_len + 8 {
             return None;
         }
         // Reject A-MSDU subframes (QoS Control bit 7)
@@ -1204,15 +1233,23 @@ impl<'d> Wifi<'d> {
             #[cfg(feature = "wifi-net")]
             {
                 let ccmp = self.ccmp.as_mut()?;
-                let plain_len = ccmp.decrypt_data_mpdu(&mpdu[..copied], &mut decrypted)?;
-                &decrypted[..plain_len]
+                match ccmp.decrypt_data_mpdu(&mpdu[..mpdu_len], &mut decrypted) {
+                    Some(plain_len) => {
+                        CCMP_DECRYPT_OK.fetch_add(1, Ordering::Relaxed);
+                        &decrypted[..plain_len]
+                    }
+                    None => {
+                        CCMP_DECRYPT_FAIL.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
             }
             #[cfg(not(feature = "wifi-net"))]
             {
                 return None;
             }
         } else {
-            &mpdu[hdr_len..copied]
+            &mpdu[hdr_len..mpdu_len]
         };
 
         if llc_slice.len() < 8 || llc_slice[0..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
