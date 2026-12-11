@@ -198,9 +198,34 @@ impl Drop for SpiDmaGuard {
     }
 }
 
+/// Run two DMA futures concurrently, aborting the peer immediately if either returns `Err`.
+async fn try_join_dma<FA, FB>(a: FA, b: FB) -> Result<(), Error>
+where
+    FA: core::future::Future<Output = Result<(), crate::dma::Error>>,
+    FB: core::future::Future<Output = Result<(), crate::dma::Error>>,
+{
+    use core::pin::pin;
+    use embassy_futures::select::{Either, select};
+
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    match select(a.as_mut(), b.as_mut()).await {
+        Either::First(res) => {
+            res.map_err(Error::Dma)?;
+            b.await.map_err(Error::Dma)
+        }
+        Either::Second(res) => {
+            res.map_err(Error::Dma)?;
+            a.await.map_err(Error::Dma)
+        }
+    }
+}
+
 /// SPI master bus driver, parameterized by [`Blocking`] or [`Async`] mode.
 pub struct Spi<'d, T: Instance, M: Mode = Blocking> {
     _peri: Peri<'d, T>,
+    tx_dma: Option<DmaChannel<'d, M>>,
+    rx_dma: Option<DmaChannel<'d, M>>,
     _mode: PhantomData<M>,
 }
 
@@ -289,20 +314,107 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         Ok(())
     }
 
-    /// Async SPI read (clocks out `0xFF` bytes).
+    /// Async SPI read (clocks out `0xFF` bytes; uses attached DMA channels if present).
     pub async fn read(&mut self, words: &mut [u8]) -> Result<(), Error> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        if let (Some(tx_dma), Some(rx_dma)) = (self.tx_dma.as_mut(), self.rx_dma.as_mut()) {
+            let regs = T::regs();
+            regs.fifo_config_0().modify(|w| {
+                w.set_tx_fifo_clr(true);
+                w.set_rx_fifo_clr(true);
+                w.set_dma_tx_en(true);
+                w.set_dma_rx_en(true);
+            });
+            let _guard = SpiDmaGuard {
+                regs,
+                rx_enabled: true,
+            };
+            let len = words.len();
+            let dummy: u8 = 0xFF;
+            let rx_fut = unsafe {
+                rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), words)
+            };
+            let tx_fut = unsafe {
+                tx_dma.write_repeat_to_periph(
+                    T::tx_dma_request(),
+                    regs.fifo_wdata().as_ptr(),
+                    &dummy,
+                    len,
+                )
+            };
+            try_join_dma(rx_fut, tx_fut).await?;
+            return Self::wait_bus_idle_async(regs).await;
+        }
         self.run_transfer_async(words.len(), |_| 0xFF, |i, b| words[i] = b)
             .await
     }
 
-    /// Async SPI write (discards received bytes).
+    /// Async SPI write (discards received bytes; uses attached DMA channels if present).
     pub async fn write(&mut self, words: &[u8]) -> Result<(), Error> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        if let (Some(tx_dma), Some(rx_dma)) = (self.tx_dma.as_mut(), self.rx_dma.as_mut()) {
+            let regs = T::regs();
+            regs.fifo_config_0().modify(|w| {
+                w.set_tx_fifo_clr(true);
+                w.set_rx_fifo_clr(true);
+                w.set_dma_tx_en(true);
+                w.set_dma_rx_en(true);
+            });
+            let _guard = SpiDmaGuard {
+                regs,
+                rx_enabled: true,
+            };
+            let mut sink: u8 = 0;
+            let rx_fut = unsafe {
+                rx_dma.read_discard_from_periph(
+                    T::rx_dma_request(),
+                    regs.fifo_rdata().as_ptr(),
+                    &mut sink,
+                    words.len(),
+                )
+            };
+            let tx_fut = unsafe {
+                tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), words)
+            };
+            try_join_dma(rx_fut, tx_fut).await?;
+            return Self::wait_bus_idle_async(regs).await;
+        }
         self.run_transfer_async(words.len(), |i| words[i], |_, _| {})
             .await
     }
 
-    /// Async full-duplex SPI transfer.
+    /// Async full-duplex SPI transfer (uses attached DMA channels for equal-length slices).
     pub async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Error> {
+        if read.is_empty() && write.is_empty() {
+            return Ok(());
+        }
+        if read.len() == write.len()
+            && let (Some(tx_dma), Some(rx_dma)) = (self.tx_dma.as_mut(), self.rx_dma.as_mut())
+        {
+            let regs = T::regs();
+            regs.fifo_config_0().modify(|w| {
+                w.set_tx_fifo_clr(true);
+                w.set_rx_fifo_clr(true);
+                w.set_dma_tx_en(true);
+                w.set_dma_rx_en(true);
+            });
+            let _guard = SpiDmaGuard {
+                regs,
+                rx_enabled: true,
+            };
+            let rx_fut = unsafe {
+                rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), read)
+            };
+            let tx_fut = unsafe {
+                tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), write)
+            };
+            try_join_dma(rx_fut, tx_fut).await?;
+            return Self::wait_bus_idle_async(regs).await;
+        }
         let len = read.len().max(write.len());
         self.run_transfer_async(
             len,
@@ -453,8 +565,21 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
 
         Ok(Self {
             _peri: peri,
+            tx_dma: None,
+            rx_dma: None,
             _mode: PhantomData,
         })
+    }
+
+    /// Attach owned TX and RX DMA channels to this SPI bus.
+    pub fn with_dma(
+        mut self,
+        tx_dma: DmaChannel<'d, M>,
+        rx_dma: DmaChannel<'d, M>,
+    ) -> Self {
+        self.tx_dma = Some(tx_dma);
+        self.rx_dma = Some(rx_dma);
+        self
     }
 
     fn exchange_byte(&mut self, tx: u8) -> Result<u8, Error> {
@@ -557,113 +682,6 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
             embassy_futures::yield_now().await;
         }
         Ok(())
-    }
-
-    /// Async full-duplex DMA SPI transfer (requires equal-length `read` and `write` slices).
-    pub async fn transfer_dma(
-        &mut self,
-        tx_dma: &mut DmaChannel<'_, Async>,
-        rx_dma: &mut DmaChannel<'_, Async>,
-        read: &mut [u8],
-        write: &[u8],
-    ) -> Result<(), Error> {
-        if read.len() != write.len() {
-            return Err(Error::LengthMismatch);
-        }
-        if read.is_empty() {
-            return Ok(());
-        }
-        let regs = T::regs();
-        regs.fifo_config_0().modify(|w| {
-            w.set_tx_fifo_clr(true);
-            w.set_rx_fifo_clr(true);
-            w.set_dma_tx_en(true);
-            w.set_dma_rx_en(true);
-        });
-        let _guard = SpiDmaGuard {
-            regs,
-            rx_enabled: true,
-        };
-
-        let rx_fut = unsafe {
-            rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), read)
-        };
-        let tx_fut = unsafe {
-            tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), write)
-        };
-        let (rx_res, tx_res) = embassy_futures::join::join(rx_fut, tx_fut).await;
-        tx_res.map_err(Error::Dma)?;
-        rx_res.map_err(Error::Dma)?;
-        Self::wait_bus_idle_async(regs).await
-    }
-
-    /// Async DMA SPI write (discards received bytes).
-    pub async fn write_dma(
-        &mut self,
-        tx_dma: &mut DmaChannel<'_, Async>,
-        words: &[u8],
-    ) -> Result<(), Error> {
-        if words.is_empty() {
-            return Ok(());
-        }
-        let regs = T::regs();
-        regs.fifo_config_0().modify(|w| {
-            w.set_tx_fifo_clr(true);
-            w.set_rx_fifo_clr(true);
-            w.set_dma_tx_en(true);
-        });
-        let _guard = SpiDmaGuard {
-            regs,
-            rx_enabled: false,
-        };
-        unsafe {
-            tx_dma
-                .write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), words)
-                .await
-                .map_err(Error::Dma)?;
-        }
-        Self::wait_bus_idle_async(regs).await
-    }
-
-    /// Async DMA SPI read (clocks out `0xFF` bytes using `tx_dma`).
-    pub async fn read_dma(
-        &mut self,
-        tx_dma: &mut DmaChannel<'_, Async>,
-        rx_dma: &mut DmaChannel<'_, Async>,
-        read: &mut [u8],
-    ) -> Result<(), Error> {
-        if read.is_empty() {
-            return Ok(());
-        }
-        let regs = T::regs();
-        regs.fifo_config_0().modify(|w| {
-            w.set_tx_fifo_clr(true);
-            w.set_rx_fifo_clr(true);
-            w.set_dma_tx_en(true);
-            w.set_dma_rx_en(true);
-        });
-        let _guard = SpiDmaGuard {
-            regs,
-            rx_enabled: true,
-        };
-
-        let len = read.len();
-        let dummy: u8 = 0xFF;
-        let rx_fut = unsafe {
-            rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), read)
-        };
-        let tx_fut = unsafe {
-            tx_dma.write_repeat_to_periph(
-                T::tx_dma_request(),
-                regs.fifo_wdata().as_ptr(),
-                &dummy,
-                len,
-            )
-        };
-        let (rx_res, tx_res) = embassy_futures::join::join(rx_fut, tx_fut).await;
-        tx_res.map_err(Error::Dma)?;
-        rx_res.map_err(Error::Dma)?;
-        Self::wait_bus_idle_async(regs).await
     }
 }
 

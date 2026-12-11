@@ -101,25 +101,31 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
-    // 1c. UART0 DMA TX test (DMA0_CH0 -> UART0 FIFO_WDATA via Request::Uart0Tx)
+    // 1c. UART0 owned TX DMA test (DMA0_CH0 -> UART0 via embedded_io_async::Write)
+    let mut console = console.with_tx_dma(dma0);
+    let uart_dma_res = console
+        .write_all(b"[1c] UART0 owned TX DMA (DMA0_CH0 -> UART0): ")
+        .await;
     let _ = console
-        .write_dma(
-            &mut dma0,
-            b"[1c] UART0 DMA TX (DMA0_CH0 -> UART0): PASS\r\n",
-        )
+        .write_all(if uart_dma_res.is_ok() {
+            b"PASS\r\n"
+        } else {
+            b"FAIL\r\n"
+        })
         .await;
     let _ = console.flush().await;
 
-    // 1d. PWM0 1 kHz 25% duty test on P10 (CH2) & P27/P28 with hardware comparator timing + LED fade
+    // 1d. PWM0 1 kHz 25% duty test via typed Pwm::split() (SetDutyCycle on ch2/ch3/ch0)
     {
-        let mut pwm0 = Pwm::new(p.PWM0, pwm::Config { frequency: 1_000 }).unwrap();
-        let ch_p10 = pwm0.enable_pin(p.P10.reborrow());
-        let ch_p27 = pwm0.enable_pin(p.P27);
-        let ch_p28 = pwm0.enable_pin(p.P28);
-        let max_duty = pwm0.max_duty_cycle();
-        pwm0.set_duty(ch_p10, max_duty / 4); // 25% duty -> 250 us high / 1000 us period
-        pwm0.set_duty(ch_p27, max_duty / 4);
-        pwm0.set_duty(ch_p28, max_duty / 4);
+        use embedded_hal::pwm::SetDutyCycle as _;
+        let pwm0 = Pwm::new(p.PWM0, pwm::Config { frequency: 1_000 }).unwrap();
+        let mut chs = pwm0.split();
+        chs.ch2.enable_pin(p.P10.reborrow());
+        chs.ch3.enable_pin(p.P27);
+        chs.ch0.enable_pin(p.P28);
+        let _ = chs.ch2.set_duty_cycle_percent(25);
+        let _ = chs.ch3.set_duty_cycle_percent(25);
+        let _ = chs.ch0.set_duty_cycle_percent(25);
 
         let pwm_regs = bl_hal::pac::PWM0;
         const CH2H_INT: u32 = 1 << 5;
@@ -141,21 +147,46 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         line.clear();
         let _ = writeln!(
             line,
-            "[1d] PWM0 1kHz 25% (P10/P27/P28): high={}us period={}us -> {}\r",
+            "[1d] PWM0 1kHz 25% typed split (ch2/ch3/ch0): high={}us period={}us -> {}\r",
             high_us,
             period_us,
             if pwm_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
+    }
 
-        // Smooth LED breathe ramp on P27 & P28 (~1s total)
-        for step in (0..=50).chain((0..50).rev()) {
-            let duty = (u32::from(max_duty) * step / 50) as u16;
-            pwm0.set_duty(ch_p27, duty);
-            pwm0.set_duty(ch_p28, duty);
-            Timer::after_millis(10).await;
-        }
+    // 1e. SPI0 owned DMA test (64B > 32B RX FIFO depth: write, read, transfer)
+    {
+        let tx_dma = DmaChannel::new(p.DMA0_CH1, Irqs);
+        let rx_dma = DmaChannel::new(p.DMA0_CH2, Irqs);
+        let mut spi0 = Spi::new(
+            p.SPI0.reborrow(),
+            p.P17.reborrow(),
+            p.P11.reborrow(),
+            p.P10.reborrow(),
+            Irqs,
+            spi::Config::default(),
+        )
+        .unwrap()
+        .with_dma(tx_dma, rx_dma);
+        let tx_buf = [0xA5u8; 64];
+        let mut rx_buf = [0u8; 64];
+        let w_res = spi0.write(&tx_buf).await;
+        let r_res = spi0.read(&mut rx_buf).await;
+        let t_res = spi0.transfer(&mut rx_buf, &tx_buf).await;
+        let spi_dma_pass = w_res.is_ok() && r_res.is_ok() && t_res.is_ok();
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1e] SPI0 owned DMA (64B wr={:?} rd={:?} xfer={:?}): {}\r",
+            w_res,
+            r_res,
+            t_res,
+            if spi_dma_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
     }
 
     // 1e. GPADC blocking (GND, Vref) + async (VBAT via GPADC_DMA IRQ 41)

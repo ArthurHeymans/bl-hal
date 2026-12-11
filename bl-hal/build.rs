@@ -97,6 +97,8 @@ fn main() {
                 3 => quote! { impl crate::spi::MosiPin for peripherals::#ident {} },
                 _ => TokenStream::new(),
             };
+            let pwm_ch = pin % 4;
+            let pwm_trait = quote! { impl crate::pwm::PwmPin<#pwm_ch> for peripherals::#ident {} };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {
@@ -108,6 +110,7 @@ fn main() {
                 }
                 #i2c_trait
                 #spi_trait
+                #pwm_trait
             }
         })
         .collect();

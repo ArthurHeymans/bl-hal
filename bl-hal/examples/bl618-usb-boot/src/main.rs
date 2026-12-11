@@ -295,7 +295,7 @@ async fn read_exact<'d>(
     class: &mut CdcAcmClass<'d, Driver<'d>>,
     mut dst: &mut [u8],
 ) -> Result<(), ()> {
-    let mut pkt = [0u8; 64];
+    let mut pkt = [0u8; 512];
     while !dst.is_empty() {
         let n = class.read_packet(&mut pkt).await.map_err(|_| ())?;
         if n == 0 {
@@ -313,7 +313,7 @@ async fn read_exact_to_ptr<'d>(
     dst_addr: u32,
     len: usize,
 ) -> Result<(), ()> {
-    let mut pkt = [0u8; 64];
+    let mut pkt = [0u8; 512];
     let mut off = 0usize;
     while off < len {
         let n = class.read_packet(&mut pkt).await.map_err(|_| ())?;
@@ -350,7 +350,7 @@ async fn send_reply<'d>(
 
 #[embassy_executor::task]
 async fn boot_task(p: bl_hal::Peripherals) {
-    let driver = Driver::new(p.USB, Irqs, usb::Config { high_speed: false });
+    let driver = Driver::new(p.USB, Irqs, usb::Config { high_speed: true });
 
     let mut config = UsbConfig::new(0x349B, 0x6181);
     config.manufacturer = Some("bl-hal");
@@ -373,7 +373,7 @@ async fn boot_task(p: bl_hal::Peripherals) {
         &mut control_buf,
     );
 
-    let mut class = CdcAcmClass::new(&mut builder, &mut state, 64);
+    let mut class = CdcAcmClass::new(&mut builder, &mut state, 512);
     let mut usb = builder.build();
 
     let mut flash_cfg = [0u8; 84];

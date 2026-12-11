@@ -347,7 +347,7 @@ impl<'d> DmaChannel<'d, Async> {
     /// # Safety
     /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA TX enable bit set.
-    pub async unsafe fn write_to_periph<T: Word>(
+    pub(crate) async unsafe fn write_to_periph<T: Word>(
         &mut self,
         req: Request,
         periph_addr: *mut u32,
@@ -380,7 +380,7 @@ impl<'d> DmaChannel<'d, Async> {
     /// # Safety
     /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA TX enable bit set.
-    pub async unsafe fn write_repeat_to_periph<T: Word>(
+    pub(crate) async unsafe fn write_repeat_to_periph<T: Word>(
         &mut self,
         req: Request,
         periph_addr: *mut u32,
@@ -412,7 +412,7 @@ impl<'d> DmaChannel<'d, Async> {
     /// # Safety
     /// `periph_addr` must be a valid peripheral RX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA RX enable bit set.
-    pub async unsafe fn read_from_periph<T: Word>(
+    pub(crate) async unsafe fn read_from_periph<T: Word>(
         &mut self,
         req: Request,
         periph_addr: *const u32,
@@ -434,6 +434,38 @@ impl<'d> DmaChannel<'d, Async> {
             };
             self.run_chunk_async(&cfg).await?;
             offset += chunk;
+        }
+        Ok(())
+    }
+
+    /// Async peripheral-to-memory DMA drain into a single non-incrementing sink word.
+    ///
+    /// # Safety
+    /// `periph_addr` must be a valid peripheral RX FIFO register matching `req` and `T::WIDTH`,
+    /// with the peripheral's DMA RX enable bit set.
+    pub(crate) async unsafe fn read_discard_from_periph<T: Word>(
+        &mut self,
+        req: Request,
+        periph_addr: *const u32,
+        sink: &mut T,
+        count: usize,
+    ) -> Result<(), Error> {
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_TRANSFER_WORDS);
+            let cfg = TransferConfig {
+                src_addr: periph_addr as u32,
+                dst_addr: (sink as *mut T) as u32,
+                count: chunk as u16,
+                width: T::WIDTH,
+                src_inc: false,
+                dst_inc: false,
+                direction: Direction::PERIPH_TO_MEM,
+                src_req: Some(req),
+                dst_req: None,
+            };
+            self.run_chunk_async(&cfg).await?;
+            remaining -= chunk;
         }
         Ok(())
     }
@@ -506,7 +538,7 @@ impl<M: Mode> DmaChannel<'_, M> {
     /// # Safety
     /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA TX enable bit set.
-    pub unsafe fn blocking_write_to_periph<T: Word>(
+    pub(crate) unsafe fn blocking_write_to_periph<T: Word>(
         &mut self,
         req: Request,
         periph_addr: *mut u32,
@@ -539,7 +571,7 @@ impl<M: Mode> DmaChannel<'_, M> {
     /// # Safety
     /// `periph_addr` must be a valid peripheral RX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA RX enable bit set.
-    pub unsafe fn blocking_read_from_periph<T: Word>(
+    pub(crate) unsafe fn blocking_read_from_periph<T: Word>(
         &mut self,
         req: Request,
         periph_addr: *const u32,
