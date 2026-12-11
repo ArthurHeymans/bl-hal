@@ -28,9 +28,9 @@ def main():
         while True:
             if time.monotonic() >= deadline:
                 raise TimeoutError('No complete board run')
-            if not seen:
-                sock.send(b'start')
             try:
+                if not seen:
+                    sock.send(b'start')
                 data = sock.recv(SIZE + 1)
             except (TimeoutError, ConnectionRefusedError):
                 continue
