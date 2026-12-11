@@ -115,12 +115,33 @@ impl<'d> Efuse<'d> {
     }
 
     /// Read the effective manufacturing MAC address, checking slots 2, 1, then 0 (matching
-    /// `mfg_efuse_read_macaddr` in `bouffalo_sdk`).
+    /// `mfg_efuse_read_macaddr` in `bouffalo_sdk`: picks the highest non-empty slot and returns
+    /// `None` if that slot fails the 6-bit zero-count parity check).
     pub fn effective_mac_address(&self) -> Option<[u8; 6]> {
-        self.mac_address_slot2()
-            .filter(|m| *m != [0; 6])
-            .or_else(|| self.mac_address_slot1().filter(|m| *m != [0; 6]))
-            .or_else(|| self.mac_address().filter(|m| *m != [0; 6]))
+        let slots = [
+            (
+                pac::EFUSE.mac_slot2_low().read(),
+                pac::EFUSE.mac_slot2_high().read(),
+            ),
+            (
+                pac::EFUSE.sw_usage_2().read(),
+                pac::EFUSE.sw_usage_3().read(),
+            ),
+            (
+                pac::EFUSE.wifi_mac_low().read(),
+                pac::EFUSE.wifi_mac_high().read().0,
+            ),
+        ];
+        for (low, high_raw) in slots {
+            if low != 0 || (high_raw & 0x003f_ffff) != 0 {
+                return Self::decode_mac(
+                    low,
+                    (high_raw & 0xffff) as u16,
+                    ((high_raw >> 16) & 0x3f) as u8,
+                );
+            }
+        }
+        None
     }
 
     fn decode_mac(low: u32, hi: u16, expected_parity: u8) -> Option<[u8; 6]> {

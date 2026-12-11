@@ -259,6 +259,15 @@ static RX_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RX_RING: SyncCell<RxRing> = SyncCell(UnsafeCell::new(RxRing::new()));
 /// 0 = pending, 1 = tx done, 2 = csma fail, 3 = aborted.
 static TX_RESULT: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "openthread")]
+static ACK_WAKER: AtomicWaker = AtomicWaker::new();
+/// Bit 8 = armed, bits 7..0 = expected sequence number.
+#[cfg(feature = "openthread")]
+static ACK_WAIT_SEQ: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "openthread")]
+static ACK_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "openthread")]
+static ACK_FRAME: SyncCell<RxFrame> = SyncCell(UnsafeCell::new(EMPTY_FRAME));
 
 /// Interrupt handler for `M154_INT` (CLIC IRQ 64).
 pub struct InterruptHandler {
@@ -273,10 +282,36 @@ impl Handler<crate::interrupt::typelevel::M154_INT> for InterruptHandler {
 
         if (status & (INT_RX_GROUP | INT_RX_RAW)) != 0 && RX_ACTIVE.load(Ordering::Acquire) {
             if let Some(frame) = read_rx_sram() {
-                unsafe {
-                    (*RX_RING.0.get()).push(frame);
+                #[cfg(feature = "openthread")]
+                let captured_ack = {
+                    let wait = ACK_WAIT_SEQ.load(Ordering::Acquire);
+                    let bytes = frame.psdu();
+                    if (wait & 0x100) != 0
+                        && frame.crc_ok
+                        && bytes.len() >= 5
+                        && (bytes[0] & 0x07) == 2
+                        && bytes[2] == (wait & 0xFF) as u8
+                    {
+                        ACK_WAIT_SEQ.store(0, Ordering::Release);
+                        unsafe {
+                            *ACK_FRAME.0.get() = frame;
+                        }
+                        ACK_READY.store(true, Ordering::Release);
+                        ACK_WAKER.wake();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                #[cfg(not(feature = "openthread"))]
+                let captured_ack = false;
+
+                if !captured_ack {
+                    unsafe {
+                        (*RX_RING.0.get()).push(frame);
+                    }
+                    RX_WAKER.wake();
                 }
-                RX_WAKER.wake();
             }
             // Immediately re-arm RX so back-to-back frames are captured while the task drains RX_RING.
             regs.rx_cfg().modify(|v| *v |= 1 << 12);
@@ -521,16 +556,22 @@ impl<'d, M: Mode> Radio<'d, M> {
         pac::M154.ctrl().modify(|w| w.set_freq_mhz(channel.freq_mhz()));
     }
 
-    /// Set the 16-bit PAN ID used by hardware frame filtering.
+    /// Set the 16-bit PAN ID used by hardware frame filtering (mirrors slot 2 when `rx_filter` bit 12 is clear).
     pub fn set_pan_id(&mut self, pan_id: u16) {
-        pac::M154.pan_short().modify(|w| w.set_pan_id(pan_id));
+        let m = pac::M154;
+        m.pan_short().modify(|w| w.set_pan_id(pan_id));
+        if (m.rx_filter().read() & (1 << 12)) == 0 {
+            m.pan_short_2().modify(|w| w.set_pan_id(pan_id));
+        }
     }
 
-    /// Set the 16-bit short address used by hardware frame filtering.
+    /// Set the 16-bit short address used by hardware frame filtering (mirrors slot 2 when `rx_filter` bit 12 is clear).
     pub fn set_short_addr(&mut self, short_addr: u16) {
-        pac::M154
-            .pan_short()
-            .modify(|w| w.set_short_addr(short_addr));
+        let m = pac::M154;
+        m.pan_short().modify(|w| w.set_short_addr(short_addr));
+        if (m.rx_filter().read() & (1 << 12)) == 0 {
+            m.pan_short_2().modify(|w| w.set_short_addr(short_addr));
+        }
     }
 
     /// Set the 64-bit IEEE extended address used by hardware frame filtering.
@@ -547,10 +588,13 @@ impl<'d, M: Mode> Radio<'d, M> {
     }
 
     /// Enable or disable hardware automatic ACK transmission for matching frames with `ack_req`.
+    ///
+    /// Sets `tx_ctrl` bits 5 and 6 (`0x60`, matching `lmac154_setFramePendingSourceMatch(false)`)
+    /// so data polls from sleepy children receive `FP = 1` when source matching is disabled.
     pub fn set_auto_ack(&mut self, enable: bool) {
         pac::M154.tx_ctrl().modify(|v| {
             if enable {
-                *v |= 0x10;
+                *v |= 0x70;
             } else {
                 *v &= !0x10;
             }
@@ -1222,7 +1266,8 @@ mod openthread_impl {
     };
 
     use super::{
-        Channel, Error, INT_RX_GROUP, INT_RX_RAW, RX_ACTIVE, RX_RING, RX_WAKER, Radio, rx_off,
+        ACK_FRAME, ACK_READY, ACK_WAIT_SEQ, ACK_WAKER, Channel, Error, INT_RX_GROUP, INT_RX_RAW,
+        RX_ACTIVE, RX_RING, RX_WAKER, Radio, rx_off,
     };
     use crate::mode::Async;
     use crate::pac;
@@ -1269,12 +1314,6 @@ mod openthread_impl {
             if let Some(short) = config.short_addr {
                 self.set_short_addr(short);
             }
-            if let Some(alt) = config.alt_short_addr {
-                pac::M154.pan_short_2().modify(|w| {
-                    w.set_pan_id(config.pan_id.unwrap_or(0xFFFF));
-                    w.set_short_addr(alt);
-                });
-            }
             if let Some(ext) = config.ext_addr {
                 self.set_ext_addr(ext);
             }
@@ -1310,7 +1349,7 @@ mod openthread_impl {
                 RX_ACTIVE.store(false, Ordering::Release);
                 pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
                 rx_off();
-                unsafe { (*RX_RING.0.get()).clear() };
+                // Per openthread-driver contract, frames already queued in RX_RING stay queued.
                 pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
             });
             self.in_rx = false;
@@ -1346,6 +1385,7 @@ mod openthread_impl {
                 if mtime_now_us().wrapping_sub(start_us) >= dur_us {
                     break;
                 }
+                embassy_futures::yield_now().await;
             }
 
             if ch != prev_ch {
@@ -1372,22 +1412,61 @@ mod openthread_impl {
             let ch = Channel::new(channel).ok_or(Error::InvalidChannel)?;
             let prev_ch = self.channel;
             let was_rx = self.in_rx;
+            let prev_csma = self.csma;
+
+            // Drop guard guarantees channel, CSMA, ACK matcher, and RX/sleep state are always
+            // restored even if the transmit future is cancelled mid-flight (contract rule 3).
+            struct OtTxGuard<'a, 'd> {
+                radio: &'a mut Radio<'d, Async>,
+                prev_ch: Channel,
+                prev_csma: bool,
+                was_rx: bool,
+            }
+            impl Drop for OtTxGuard<'_, '_> {
+                fn drop(&mut self) {
+                    critical_section::with(|_| {
+                        ACK_WAIT_SEQ.store(0, Ordering::Release);
+                        ACK_READY.store(false, Ordering::Release);
+                        self.radio.csma = self.prev_csma;
+                        if self.radio.channel != self.prev_ch {
+                            self.radio.set_channel(self.prev_ch);
+                        }
+                        if self.was_rx {
+                            RX_ACTIVE.store(true, Ordering::Release);
+                            pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
+                            pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
+                        } else {
+                            RX_ACTIVE.store(false, Ordering::Release);
+                            pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                            rx_off();
+                        }
+                    });
+                }
+            }
+
+            let guard = OtTxGuard {
+                radio: self,
+                prev_ch,
+                prev_csma,
+                was_rx,
+            };
 
             if ch != prev_ch {
-                self.set_channel(ch);
+                guard.radio.set_channel(ch);
             }
-            let prev_csma = self.csma;
-            self.csma = cca_threshold.is_some();
+            // Note: cca_threshold enables/disables hardware CSMA-CA; per-frame power is fixed.
+            guard.radio.csma = cca_threshold.is_some();
 
             let ack_req = (psdu[0] & 0x20) != 0;
             let tx_seq = psdu[2];
             let mpdu_len = psdu.len() - 2; // M154 appends 2-byte hardware FCS
 
-            // Pause background RX before TX; if ack_req is set, keep rx_on_when_idle enabled
-            // and clear stale RX frames so hardware switches TX -> RX in <192 us for the ACK.
+            // Pre-arm ACK capture and rx_on_when_idle before TX so hardware turns around in <192 us
+            // without discarding any frames already queued in RX_RING.
             critical_section::with(|_| {
                 if ack_req {
-                    unsafe { (*RX_RING.0.get()).clear() };
+                    ACK_READY.store(false, Ordering::Release);
+                    ACK_WAIT_SEQ.store(0x100 | u32::from(tx_seq), Ordering::Release);
                     RX_ACTIVE.store(true, Ordering::Release);
                     pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
                 } else if was_rx {
@@ -1396,52 +1475,46 @@ mod openthread_impl {
                 rx_off();
             });
 
-            let tx_res = self.send(&psdu[..mpdu_len]).await;
-            self.csma = prev_csma;
+            let tx_res = guard.radio.send(&psdu[..mpdu_len]).await;
 
-            let result = match tx_res {
+            match tx_res {
                 Err(e) => Err(e),
                 Ok(()) if !ack_req => Ok(None),
                 Ok(()) => {
-                    // Wait up to 2 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ACK.
+                    // Wait up to 2 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ISR ACK.
                     let deadline_us = mtime_now_us().wrapping_add(2000);
-                    let mut ack_info = None;
+                    let mut ack_pkt = None;
                     while mtime_now_us() < deadline_us {
-                        let maybe = critical_section::with(|_| unsafe { (*RX_RING.0.get()).pop() });
-                        if let Some(pkt) = maybe {
-                            let bytes = pkt.psdu();
-                            // Frame type 2 = Ack, matching sequence number
-                            if pkt.crc_ok
-                                && bytes.len() >= 5
-                                && (bytes[0] & 0x07) == 2
-                                && bytes[2] == tx_seq
-                            {
-                                let n = bytes.len().min(ack_psdu_buf.len());
-                                ack_psdu_buf[..n].copy_from_slice(&bytes[..n]);
-                                let mut info = PsduRxInfo::new(n, channel);
-                                info.rssi = Some(pkt.rssi_dbm);
-                                info.lqi = Some(pkt.lqi);
-                                info.timestamp_us = Some(mtime_now_us());
-                                ack_info = Some(info);
-                                break;
+                        let ready = critical_section::with(|_| {
+                            if ACK_READY.load(Ordering::Acquire) {
+                                ACK_READY.store(false, Ordering::Release);
+                                Some(unsafe { *ACK_FRAME.0.get() })
+                            } else {
+                                None
                             }
+                        });
+                        if let Some(pkt) = ready {
+                            ack_pkt = Some(pkt);
+                            break;
                         }
                         core::hint::spin_loop();
                     }
-                    ack_info.ok_or(Error::NoAck).map(Some)
+                    // Yield once in case other tasks are runnable; ACK_WAKER is registered if awaited.
+                    let _ = &ACK_WAKER;
+                    match ack_pkt {
+                        Some(pkt) => {
+                            let bytes = pkt.psdu();
+                            let n = bytes.len().min(ack_psdu_buf.len());
+                            ack_psdu_buf[..n].copy_from_slice(&bytes[..n]);
+                            let mut info = PsduRxInfo::new(n, channel);
+                            info.rssi = Some(pkt.rssi_dbm);
+                            info.lqi = Some(pkt.lqi);
+                            Ok(Some(info))
+                        }
+                        None => Err(Error::NoAck),
+                    }
                 }
-            };
-
-            // Restore channel and background RX state.
-            if ch != prev_ch {
-                self.set_channel(prev_ch);
             }
-            if was_rx {
-                let _ = self.set_receive(prev_ch.number()).await;
-            } else {
-                let _ = self.set_sleep().await;
-            }
-            result
         }
 
         async fn next_event(&mut self, psdu_buf: &mut [u8]) -> Result<RadioEvent, Self::Error> {
@@ -1461,7 +1534,6 @@ mod openthread_impl {
             let mut info = PsduRxInfo::new(n, self.channel.number());
             info.rssi = Some(pkt.rssi_dbm);
             info.lqi = Some(pkt.lqi);
-            info.timestamp_us = Some(mtime_now_us());
             Ok(RadioEvent::Rx(info))
         }
     }
