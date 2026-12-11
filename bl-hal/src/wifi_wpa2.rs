@@ -1,0 +1,381 @@
+//! Pure-Rust IEEE 802.11i WPA2-PSK (RSN, PBKDF2-SHA1, PRF-384, EAPOL-Key 4-way handshake,
+//! RFC 3394 AES Key Unwrap, and AES-128-CCM CCMP) using audited RustCrypto primitives.
+
+use aes::Aes128;
+use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
+use ccm::aead::AeadInPlace;
+use ccm::consts::{U8, U13};
+use ccm::Ccm;
+use hmac::{Hmac, Mac};
+use pbkdf2::pbkdf2_hmac;
+use sha1::Sha1;
+use subtle::ConstantTimeEq;
+
+type HmacSha1 = Hmac<Sha1>;
+type Aes128Ccm = Ccm<Aes128, U8, U13>;
+
+/// Standard CCMP (AES-128) cipher suite selector (`00-0F-AC-04`).
+pub const CIPHER_CCMP: [u8; 4] = [0x00, 0x0F, 0xAC, 0x04];
+
+/// Pairwise Transient Key (PTK) derived via IEEE 802.11i PRF-384 (48 bytes).
+#[derive(Clone, Copy)]
+pub struct Ptk {
+    /// EAPOL-Key Confirmation Key (KCK, 16 bytes) for HMAC-SHA1-128 MIC.
+    pub kck: [u8; 16],
+    /// EAPOL-Key Encryption Key (KEK, 16 bytes) for RFC 3394 AES Key Unwrap.
+    pub kek: [u8; 16],
+    /// Temporal Key (TK, 16 bytes) for AES-128-CCM unicast data encryption.
+    pub tk: [u8; 16],
+}
+
+/// Derive the 32-byte Pairwise Master Key (PMK) from a WPA2-PSK passphrase and SSID
+/// (`PBKDF2-HMAC-SHA1`, 4096 iterations).
+pub fn derive_pmk(passphrase: &[u8], ssid: &[u8]) -> [u8; 32] {
+    let mut pmk = [0u8; 32];
+    pbkdf2_hmac::<Sha1>(passphrase, ssid, 4096, &mut pmk);
+    pmk
+}
+
+/// Derive the 48-byte PTK (KCK || KEK || TK) using IEEE 802.11i PRF-384.
+pub fn derive_ptk(
+    pmk: &[u8; 32],
+    aa: &[u8; 6],
+    spa: &[u8; 6],
+    anonce: &[u8; 32],
+    snonce: &[u8; 32],
+) -> Ptk {
+    let (mac_min, mac_max) = if aa <= spa { (aa, spa) } else { (spa, aa) };
+    let (nonce_min, nonce_max) = if anonce <= snonce {
+        (anonce, snonce)
+    } else {
+        (snonce, anonce)
+    };
+
+    let mut ptk_bytes = [0u8; 60];
+    for i in 0u8..3 {
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(pmk).expect("HMAC key size");
+        mac.update(b"Pairwise key expansion\0");
+        mac.update(mac_min);
+        mac.update(mac_max);
+        mac.update(nonce_min);
+        mac.update(nonce_max);
+        mac.update(&[i]);
+        let out = mac.finalize().into_bytes();
+        let off = usize::from(i) * 20;
+        ptk_bytes[off..off + 20].copy_from_slice(&out);
+    }
+
+    let mut kck = [0u8; 16];
+    let mut kek = [0u8; 16];
+    let mut tk = [0u8; 16];
+    kck.copy_from_slice(&ptk_bytes[0..16]);
+    kek.copy_from_slice(&ptk_bytes[16..32]);
+    tk.copy_from_slice(&ptk_bytes[32..48]);
+    Ptk { kck, kek, tk }
+}
+
+/// Compute the 16-byte EAPOL-Key MIC (HMAC-SHA1-128, Key Descriptor Version 2) over an EAPOL
+/// frame whose MIC field (`bytes[81..97]`) is zeroed.
+pub fn eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
+    let mut mac = <HmacSha1 as Mac>::new_from_slice(kck).expect("HMAC key size");
+    if eapol_frame.len() >= 97 {
+        mac.update(&eapol_frame[..81]);
+        mac.update(&[0u8; 16]);
+        mac.update(&eapol_frame[97..]);
+    } else {
+        mac.update(eapol_frame);
+    }
+    let full = mac.finalize().into_bytes();
+    let mut mic = [0u8; 16];
+    mic.copy_from_slice(&full[..16]);
+    mic
+}
+
+/// Verify an EAPOL-Key MIC in constant time.
+pub fn verify_eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
+    if eapol_frame.len() < 97 {
+        return false;
+    }
+    let expected = eapol_key_mic(kck, eapol_frame);
+    bool::from(expected.ct_eq(&eapol_frame[81..97]))
+}
+
+/// RFC 3394 AES-128 Key Unwrap. Returns the unwrapped plaintext length (`wrapped.len() - 8`) on
+/// integrity check success, or `None` on bad length or IV mismatch.
+pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8], out: &mut [u8]) -> Option<usize> {
+    if wrapped.len() < 24 || !wrapped.len().is_multiple_of(8) {
+        return None;
+    }
+    let n = (wrapped.len() / 8) - 1;
+    let out_len = n * 8;
+    if out.len() < out_len {
+        return None;
+    }
+
+    let cipher = Aes128::new(GenericArray::from_slice(kek));
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&wrapped[0..8]);
+    out[..out_len].copy_from_slice(&wrapped[8..]);
+
+    let mut block = GenericArray::default();
+    for j in (0u64..6).rev() {
+        for i in (1..=n as u64).rev() {
+            let t = (n as u64) * j + i;
+            let t_bytes = t.to_be_bytes();
+            for k in 0..8 {
+                block[k] = a[k] ^ t_bytes[k];
+            }
+            let off = ((i - 1) as usize) * 8;
+            block[8..16].copy_from_slice(&out[off..off + 8]);
+            cipher.decrypt_block(&mut block);
+            a.copy_from_slice(&block[0..8]);
+            out[off..off + 8].copy_from_slice(&block[8..16]);
+        }
+    }
+
+    if bool::from(a.ct_eq(&[0xA6u8; 8])) {
+        Some(out_len)
+    } else {
+        out[..out_len].fill(0);
+        None
+    }
+}
+
+/// Parse a 16-byte CCMP GTK KDE (`DD <len> 00-0F-AC 01 <key_id_flags> 00 <gtk[16]>`) from
+/// unwrapped EAPOL-Key Message 3 Key Data.
+pub fn parse_gtk_kde(key_data: &[u8]) -> Option<(u8, [u8; 16])> {
+    let mut pos = 0usize;
+    while pos + 2 <= key_data.len() {
+        let tag = key_data[pos];
+        if tag == 0xDD {
+            let len = usize::from(key_data[pos + 1]);
+            if pos + 2 + len > key_data.len() {
+                break;
+            }
+            let body = &key_data[pos + 2..pos + 2 + len];
+            // OUI 00-0F-AC, Data Type 01 (GTK), 2-byte header (key_id & 3, reserved) + 16-byte key
+            if body.len() >= 22 && body[0..4] == [0x00, 0x0F, 0xAC, 0x01] {
+                let key_id = body[4] & 0x03;
+                let mut gtk = [0u8; 16];
+                gtk.copy_from_slice(&body[6..22]);
+                return Some((key_id, gtk));
+            }
+            pos += 2 + len;
+        } else if tag == 0x00 {
+            // Padding byte
+            pos += 1;
+        } else {
+            let len = usize::from(key_data[pos + 1]);
+            if pos + 2 + len > key_data.len() {
+                break;
+            }
+            pos += 2 + len;
+        }
+    }
+    None
+}
+
+/// Build a 22-byte WPA2-PSK RSN Information Element for Association Request and EAPOL Message 2.
+///
+/// `group_cipher` should match the AP's advertised Group Data Cipher Suite (usually `CIPHER_CCMP`).
+pub fn build_rsn_ie(group_cipher: [u8; 4]) -> [u8; 22] {
+    [
+        0x30, 0x14, // Element ID = 48 (RSN), Length = 20
+        0x01, 0x00, // Version = 1
+        group_cipher[0], group_cipher[1], group_cipher[2], group_cipher[3], // Group Cipher
+        0x01, 0x00, // Pairwise Cipher Suite Count = 1
+        0x00, 0x0F, 0xAC, 0x04, // Pairwise Cipher = CCMP-128
+        0x01, 0x00, // AKM Suite Count = 1
+        0x00, 0x0F, 0xAC, 0x02, // AKM = PSK
+        0x00, 0x00, // RSN Capabilities
+    ]
+}
+
+/// Active WPA2 AES-128-CCM (CCMP) encryption/decryption session state.
+#[derive(Clone, Copy)]
+pub struct CcmpSession {
+    tk: [u8; 16],
+    tx_pn: u64,
+    rx_ptk_pn: u64,
+    gtk: Option<(u8, [u8; 16])>,
+    rx_gtk_pn: u64,
+}
+
+impl CcmpSession {
+    /// Create a new CCMP session from the negotiated PTK TK and optional GTK.
+    pub fn new(tk: [u8; 16], gtk: Option<(u8, [u8; 16])>) -> Self {
+        Self {
+            tk,
+            tx_pn: 0,
+            rx_ptk_pn: 0,
+            gtk,
+            rx_gtk_pn: 0,
+        }
+    }
+
+    /// Build the 13-byte CCMP nonce (`priority || A2[0..6] || PN[5..0]`).
+    fn build_nonce(priority: u8, a2: &[u8], pn: u64) -> [u8; 13] {
+        [
+            priority,
+            a2[0],
+            a2[1],
+            a2[2],
+            a2[3],
+            a2[4],
+            a2[5],
+            ((pn >> 40) & 0xFF) as u8,
+            ((pn >> 32) & 0xFF) as u8,
+            ((pn >> 24) & 0xFF) as u8,
+            ((pn >> 16) & 0xFF) as u8,
+            ((pn >> 8) & 0xFF) as u8,
+            (pn & 0xFF) as u8,
+        ]
+    }
+
+    /// Build the CCMP Additional Authentication Data (AAD, 22 bytes for non-QoS or 24 bytes for
+    /// QoS 3-address Data frames, per IEEE 802.11-2012 §11.4.3.3.3).
+    fn build_aad(hdr: &[u8], is_qos: bool) -> ([u8; 24], usize) {
+        let mut aad = [0u8; 24];
+        // Mask Frame Control: zero subtype bits 6:4 (for Data), zero Retry/PwrMgt/MoreData, set Protected=1.
+        aad[0] = hdr[0] & 0x8F;
+        aad[1] = (hdr[1] & 0xC7) | 0x40;
+        // A1, A2, A3
+        aad[2..20].copy_from_slice(&hdr[4..22]);
+        // Sequence Control: keep fragment number (bits 3:0), zero sequence number (bits 15:4)
+        aad[20] = hdr[22] & 0x0F;
+        aad[21] = 0x00;
+        if is_qos {
+            aad[22] = hdr[24] & 0x0F;
+            aad[23] = 0x00;
+            (aad, 24)
+        } else {
+            (aad, 22)
+        }
+    }
+
+    /// Encrypt a 3-address 802.11 Data MPDU (`hdr` + `plaintext`) into `out` as:
+    /// `[hdr (Protected=1)] [8-byte CCMP header] [ciphertext] [8-byte MIC]`.
+    pub fn encrypt_data_mpdu(
+        &mut self,
+        hdr: &[u8],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let is_qos = (hdr[0] & 0x80) != 0;
+        let hdr_len = if is_qos { 26 } else { 24 };
+        if hdr.len() != hdr_len {
+            return None;
+        }
+        let total_len = hdr_len + 8 + plaintext.len() + 8;
+        if out.len() < total_len {
+            return None;
+        }
+
+        self.tx_pn = self.tx_pn.wrapping_add(1);
+        let pn = self.tx_pn;
+
+        out[..hdr_len].copy_from_slice(hdr);
+        out[1] |= 0x40; // Set Protected Frame bit
+
+        // 8-byte CCMP header: PN0, PN1, 0, ExtIV(0x20) | KeyID(0), PN2, PN3, PN4, PN5
+        out[hdr_len] = (pn & 0xFF) as u8;
+        out[hdr_len + 1] = ((pn >> 8) & 0xFF) as u8;
+        out[hdr_len + 2] = 0;
+        out[hdr_len + 3] = 0x20;
+        out[hdr_len + 4] = ((pn >> 16) & 0xFF) as u8;
+        out[hdr_len + 5] = ((pn >> 24) & 0xFF) as u8;
+        out[hdr_len + 6] = ((pn >> 32) & 0xFF) as u8;
+        out[hdr_len + 7] = ((pn >> 40) & 0xFF) as u8;
+
+        let priority = if is_qos { hdr[24] & 0x0F } else { 0 };
+        let nonce = Self::build_nonce(priority, &out[10..16], pn);
+        let (aad, aad_len) = Self::build_aad(&out[..hdr_len], is_qos);
+
+        let payload_start = hdr_len + 8;
+        let payload_end = payload_start + plaintext.len();
+        out[payload_start..payload_end].copy_from_slice(plaintext);
+
+        let cipher = Aes128Ccm::new(GenericArray::from_slice(&self.tk));
+        let tag = cipher
+            .encrypt_in_place_detached(
+                GenericArray::from_slice(&nonce),
+                &aad[..aad_len],
+                &mut out[payload_start..payload_end],
+            )
+            .ok()?;
+        out[payload_end..payload_end + 8].copy_from_slice(&tag);
+        Some(total_len)
+    }
+
+    /// Decrypt an incoming Protected 3-address 802.11 Data MPDU (`mpdu` without FCS) into `out`
+    /// (writing the decrypted payload starting at `out[0]`), verifying MIC and PN monotonicity.
+    ///
+    /// Returns `Some(plaintext_len)` on success.
+    pub fn decrypt_data_mpdu(&mut self, mpdu: &[u8], out: &mut [u8]) -> Option<usize> {
+        if mpdu.len() < 24 + 8 + 8 {
+            return None;
+        }
+        let is_qos = (mpdu[0] & 0x80) != 0;
+        let hdr_len = if is_qos { 26 } else { 24 };
+        if mpdu.len() < hdr_len + 16 {
+            return None;
+        }
+
+        let ccmp = &mpdu[hdr_len..hdr_len + 8];
+        if (ccmp[3] & 0x20) == 0 {
+            return None; // ExtIV must be 1 for CCMP
+        }
+        let key_id = (ccmp[3] >> 6) & 0x03;
+        let pn = u64::from(ccmp[0])
+            | (u64::from(ccmp[1]) << 8)
+            | (u64::from(ccmp[4]) << 16)
+            | (u64::from(ccmp[5]) << 24)
+            | (u64::from(ccmp[6]) << 32)
+            | (u64::from(ccmp[7]) << 40);
+
+        let is_group = (mpdu[4] & 1) != 0;
+        let key = if is_group {
+            let (gtk_id, gtk) = self.gtk?;
+            if key_id != gtk_id || pn <= self.rx_gtk_pn {
+                return None;
+            }
+            gtk
+        } else {
+            if key_id != 0 || pn <= self.rx_ptk_pn {
+                return None;
+            }
+            self.tk
+        };
+
+        let ct_len = mpdu.len() - hdr_len - 16;
+        if out.len() < ct_len {
+            return None;
+        }
+
+        let priority = if is_qos { mpdu[24] & 0x0F } else { 0 };
+        let nonce = Self::build_nonce(priority, &mpdu[10..16], pn);
+        let (aad, aad_len) = Self::build_aad(&mpdu[..hdr_len], is_qos);
+
+        let ct_start = hdr_len + 8;
+        let ct_end = ct_start + ct_len;
+        out[..ct_len].copy_from_slice(&mpdu[ct_start..ct_end]);
+        let tag = GenericArray::from_slice(&mpdu[ct_end..ct_end + 8]);
+
+        let cipher = Aes128Ccm::new(GenericArray::from_slice(&key));
+        cipher
+            .decrypt_in_place_detached(
+                GenericArray::from_slice(&nonce),
+                &aad[..aad_len],
+                &mut out[..ct_len],
+                tag,
+            )
+            .ok()?;
+
+        if is_group {
+            self.rx_gtk_pn = pn;
+        } else {
+            self.rx_ptk_pn = pn;
+        }
+        Some(ct_len)
+    }
+}

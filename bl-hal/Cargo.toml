@@ -5,10 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes = { version = "0.8", default-features = false, optional = true }
 bl-metapac = { path = "../bl-metapac" }
+ccm = { version = "0.5", default-features = false, optional = true }
 critical-section = "1.2"
 embassy-futures = "0.1"
 embassy-hal-internal = "0.5"
+embassy-net-driver = { version = "0.2", optional = true }
 embassy-sync = "0.8"
 embassy-time-driver = { version = "0.2", optional = true }
 embassy-time-queue-utils = { version = "0.3", optional = true }
@@ -18,9 +21,13 @@ embedded-hal-async = "1.0"
 embedded-io = "0.7"
 embedded-io-async = "0.7"
 embedded-storage = "0.3"
+hmac = { version = "0.12", default-features = false, optional = true }
 openthread-driver = { version = "0.1", optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 rand_core = { version = "0.6", default-features = false }
 riscv = "0.16"
+sha1 = { version = "0.10", default-features = false, optional = true }
+subtle = { version = "2.6", default-features = false, optional = true }
 xuantie-riscv = { git = "https://github.com/rustsbi/xuantie", rev = "b0837ce0dd373481f70deab30fb139da7f8cae06" }
 
 [build-dependencies]
@@ -35,6 +42,15 @@ embassy = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
 time-driver-mtime = ["embassy"]
 memory-x = ["bl-metapac/memory-x"]
 openthread = ["dep:openthread-driver"]
+wifi-net = [
+    "dep:embassy-net-driver",
+    "dep:aes",
+    "dep:ccm",
+    "dep:hmac",
+    "dep:pbkdf2",
+    "dep:sha1",
+    "dep:subtle",
+]
 
 # Chip selection (enable exactly one)
 bl616 = ["bl-metapac/bl616", "bl-metadata/bl616"]
