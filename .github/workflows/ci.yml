@@ -39,6 +39,14 @@ jobs:
             (cd "bl-hal/examples/$ex" && cargo clippy --release -- -D warnings && cargo build --release)
           done
 
+      - name: Check Embassy Wi-Fi with UDP and TCP
+        working-directory: bl-hal/examples/bl618-wifi-ping
+        env:
+          UDP_PEER: 192.0.2.1
+        run: |
+          cargo clippy --release --all-features -- -D warnings
+          cargo build --release --all-features
+
       - name: Build and clippy host tool (bl-usb-load)
         run: |
           (cd tools/bl-usb-load && cargo clippy --release -- -D warnings && cargo build --release)
