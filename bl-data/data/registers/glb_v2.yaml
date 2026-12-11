@@ -47,6 +47,7 @@ block/Glb:
     - name: cgen_cfg2
       description: Clock generation gate 2.
       byte_offset: 0x588
+      fieldset: CgenCfg2
     - name: cgen_cfg3
       description: Clock generation gate 3.
       byte_offset: 0x58c
@@ -192,6 +193,7 @@ fieldset/CgenCfg1:
       bit_offset: 12
       bit_size: 1
     - name: usb
+      description: USB 2.0 / SDU AHB clock gate (GLB_AHB_CLOCK_IP_USB20_SDU in bl616_glb.c).
       bit_offset: 13
       bit_size: 1
     - name: spi
@@ -205,6 +207,14 @@ fieldset/CgenCfg1:
       bit_size: 1
     - name: i2c1
       bit_offset: 25
+      bit_size: 1
+
+fieldset/CgenCfg2:
+  description: Clock generation gate 2.
+  fields:
+    - name: usb
+      description: USB 2.0 controller AHB clock gate (GLB_CGEN_S1_EXT_USB).
+      bit_offset: 19
       bit_size: 1
 
 fieldset/WifiPllCfg10:

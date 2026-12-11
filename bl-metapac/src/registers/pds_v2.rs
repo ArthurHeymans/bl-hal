@@ -28,7 +28,9 @@ impl Pds {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0500usize) as _) }
     }
     #[inline(always)]
-    pub const fn usb_phy_ctrl(self) -> crate::common::Reg<regs::UsbPhyCtrl, crate::common::RW> {
+    pub const fn usb_phy_ctrl(
+        self,
+    ) -> crate::common::Reg<regs::UsbPhyCtrl, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0504usize) as _) }
     }
 }

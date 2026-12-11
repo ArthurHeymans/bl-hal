@@ -7,8 +7,8 @@ pub const METADATA: Metadata = Metadata {
         arch: "riscv32",
         xtal_hz: 40000000,
         pins: &[
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+            22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
         ],
         uart_mux_count: 12,
     },
@@ -322,10 +322,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "uart",
             version: "v2",
             block: "Uart",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "UART0",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "UART0",
+                },
+            ],
         },
         Peripheral {
             name: "UART1",
@@ -333,10 +335,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "uart",
             version: "v2",
             block: "Uart",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "UART1",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "UART1",
+                },
+            ],
         },
         Peripheral {
             name: "SPI0",
@@ -344,10 +348,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "spi",
             version: "v2",
             block: "Spi",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "SPI0",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "SPI0",
+                },
+            ],
         },
         Peripheral {
             name: "I2C0",
@@ -355,10 +361,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "i2c",
             version: "v2",
             block: "I2c",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "I2C0",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "I2C0",
+                },
+            ],
         },
         Peripheral {
             name: "I2C1",
@@ -366,10 +374,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "i2c",
             version: "v2",
             block: "I2c",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "I2C1",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "I2C1",
+                },
+            ],
         },
         Peripheral {
             name: "DMA0",
@@ -377,10 +387,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "dma",
             version: "v2",
             block: "Dma",
-            interrupts: &[PeripheralInterrupt {
-                signal: "ALL",
-                interrupt: "DMA0_ALL",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "ALL",
+                    interrupt: "DMA0_ALL",
+                },
+            ],
         },
         Peripheral {
             name: "PWM0",
@@ -388,10 +400,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "pwm",
             version: "v2",
             block: "Pwm",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "PWM",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "PWM",
+                },
+            ],
         },
         Peripheral {
             name: "GPADC",
@@ -399,10 +413,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "gpadc",
             version: "v2",
             block: "Gpadc",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "GPADC_DMA",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "GPADC_DMA",
+                },
+            ],
         },
         Peripheral {
             name: "GPIP",
@@ -426,10 +442,12 @@ pub const METADATA: Metadata = Metadata {
             kind: "usb",
             version: "v2",
             block: "Usb",
-            interrupts: &[PeripheralInterrupt {
-                signal: "GLOBAL",
-                interrupt: "USB",
-            }],
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "USB",
+                },
+            ],
         },
     ],
 };

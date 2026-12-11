@@ -43,10 +43,50 @@ const EP0_VDMA_DONE: u32 = 1 << 1;
 const EP0_RESET_ABORT: u32 = 1 << 2;
 
 #[repr(align(4))]
-struct AlignedSetupBuf(UnsafeCell<[u8; 8]>);
-unsafe impl Sync for AlignedSetupBuf {}
+struct AlignedBuf<const N: usize>(UnsafeCell<[u8; N]>);
+unsafe impl<const N: usize> Sync for AlignedBuf<N> {}
 
-static SETUP_BUF: AlignedSetupBuf = AlignedSetupBuf(UnsafeCell::new([0; 8]));
+/// Static DMA buffers owned by the USB driver so VDMA never accesses caller stack/heap
+/// memory (eliminating cancellation UAF) and accessed through the BL616 uncached OCRAM
+/// alias (`0x2xxx_xxxx`) for D-cache coherence even on default cached `memory.x` layouts.
+static SETUP_BUF: AlignedBuf<8> = AlignedBuf(UnsafeCell::new([0; 8]));
+static EP0_BUF: AlignedBuf<64> = AlignedBuf(UnsafeCell::new([0; 64]));
+static EP_BUFS: [AlignedBuf<512>; NUM_DATA_EPS] = [
+    AlignedBuf(UnsafeCell::new([0; 512])),
+    AlignedBuf(UnsafeCell::new([0; 512])),
+    AlignedBuf(UnsafeCell::new([0; 512])),
+    AlignedBuf(UnsafeCell::new([0; 512])),
+];
+
+/// Map a BL616 cached OCRAM/WRAM address (`0x6xxx_xxxx`) to its uncached alias (`0x2xxx_xxxx`).
+#[inline]
+fn uncached_addr(ptr: *mut u8) -> *mut u8 {
+    let addr = ptr as usize;
+    if (addr & 0xF000_0000) == 0x6000_0000 {
+        (addr & !0x4000_0000) as *mut u8
+    } else {
+        ptr
+    }
+}
+
+/// Copy `src` into an uncached static DMA buffer and return its DMA address.
+#[inline]
+unsafe fn write_uncached_buf<const N: usize>(buf: &AlignedBuf<N>, src: &[u8]) -> u32 {
+    let dst = uncached_addr(buf.0.get().cast::<u8>());
+    for (i, &b) in src.iter().enumerate() {
+        unsafe { dst.add(i).write_volatile(b) };
+    }
+    dst as u32
+}
+
+/// Copy `dst.len()` bytes out of an uncached static DMA buffer.
+#[inline]
+unsafe fn read_uncached_buf<const N: usize>(buf: &AlignedBuf<N>, dst: &mut [u8]) {
+    let src = uncached_addr(buf.0.get().cast::<u8>());
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = unsafe { src.add(i).read_volatile() };
+    }
+}
 
 static BUS_WAKER: AtomicWaker = AtomicWaker::new();
 static BUS_EVENTS: AtomicU32 = AtomicU32::new(0);
@@ -162,8 +202,12 @@ impl Handler<UsbIrq> for InterruptHandler {
         if igr.int_g0() {
             let isg0 = usb.dev_isg0().read() & !usb.dev_misg0().read();
             if (isg0 & CX_SETUP_INT) != 0 {
-                // Read 8-byte SETUP packet synchronously via CXF VDMA (exact bouffalo_sdk sequence).
-                vdma_start_cxf(SETUP_BUF.0.get() as u32, 8, false);
+                // Mask CX_SETUP_INT until ControlPipe::setup() consumes SETUP_BUF so a
+                // back-to-back SETUP cannot race on the 8-byte buffer.
+                usb.dev_misg0().modify(|w| *w |= CX_SETUP_INT);
+                // Read 8-byte SETUP packet synchronously via CXF VDMA into uncached SETUP_BUF.
+                let setup_dma = uncached_addr(SETUP_BUF.0.get().cast::<u8>()) as u32;
+                vdma_start_cxf(setup_dma, 8, false);
                 while usb.vdma_cxfps1().read().start() {
                     core::hint::spin_loop();
                 }
@@ -176,8 +220,33 @@ impl Handler<UsbIrq> for InterruptHandler {
 
         if igr.int_g2() {
             let isg2 = usb.dev_isg2().read() & !usb.dev_misg2().read();
-            if isg2 != 0 {
+            if (isg2 & USBRST_INT) != 0 {
                 usb.dev_isg2().write_value(isg2);
+                usb.dev_isg3().write_value(0xffff_ffff);
+                reset_all_fifos();
+                // Select SOF timer mask from actual negotiated link speed (2 = High-Speed).
+                let is_hs = usb.otg_csr().read().spd_typ() == 2;
+                usb.dev_smt().write_value(if is_hs {
+                    SOF_TIMER_MASK_HS
+                } else {
+                    SOF_TIMER_MASK_FS
+                });
+                usb.dev_adr().write(|w| {
+                    w.set_devadr(0);
+                    w.set_aft_conf(false);
+                });
+                usb.dev_misg0().modify(|w| *w &= !CX_SETUP_INT);
+                EP_ENABLED.store(0, Ordering::Release);
+                EP_DONE.store(0, Ordering::Release);
+                EP0_STATE.fetch_or(EP0_RESET_ABORT, Ordering::Release);
+                BUS_EVENTS.fetch_or(BUS_EVT_RESET, Ordering::Release);
+                BUS_WAKER.wake();
+                EP0_WAKER.wake();
+                for w in &EP_WAKERS {
+                    w.wake();
+                }
+                // Skip G3 handling on reset so pre-reset VDMA completions cannot re-arm EP_DONE.
+                return;
             }
             if (isg2 & SUSP_INT) != 0 {
                 reset_all_fifos();
@@ -207,6 +276,8 @@ impl Handler<UsbIrq> for InterruptHandler {
                     usb.dev_rxz().write_value(rxz);
                     for fifo in 0..NUM_DATA_EPS {
                         if (rxz & (1 << fifo)) != 0 {
+                            // Reset FIFO to clear any armed VDMA before completing the ZLP read.
+                            usb.dev_fibc(fifo).modify(|w| w.set_ffrst(true));
                             EP_ACTUAL_LEN[fifo].store(0, Ordering::Release);
                             EP_DONE.fetch_or(1 << fifo, Ordering::Release);
                             EP_WAKERS[fifo].wake();
@@ -214,27 +285,8 @@ impl Handler<UsbIrq> for InterruptHandler {
                     }
                 }
             }
-            if (isg2 & USBRST_INT) != 0 {
-                reset_all_fifos();
-                let smt = if HIGH_SPEED.load(Ordering::Relaxed) {
-                    SOF_TIMER_MASK_HS
-                } else {
-                    SOF_TIMER_MASK_FS
-                };
-                usb.dev_smt().write_value(smt);
-                usb.dev_adr().write(|w| {
-                    w.set_devadr(0);
-                    w.set_aft_conf(false);
-                });
-                EP_ENABLED.store(0, Ordering::Release);
-                EP_DONE.store(0, Ordering::Release);
-                EP0_STATE.fetch_or(EP0_RESET_ABORT, Ordering::Release);
-                BUS_EVENTS.fetch_or(BUS_EVT_RESET, Ordering::Release);
-                BUS_WAKER.wake();
-                EP0_WAKER.wake();
-                for w in &EP_WAKERS {
-                    w.wake();
-                }
+            if isg2 != 0 {
+                usb.dev_isg2().write_value(isg2);
             }
         }
 
@@ -264,9 +316,11 @@ impl Handler<UsbIrq> for InterruptHandler {
 }
 
 fn phy_and_clock_init() {
-    // Enable USB AHB gate and USB PLL divider from Wi-Fi PLL.
+    // Enable USB 2.0 AHB gates (GLB_CGEN_CFG1 bit 13 = USB20_SDU, GLB_CGEN_CFG2 bit 19 = EXT_USB)
+    // and USB PLL divider from Wi-Fi PLL.
     critical_section::with(|_| {
         pac::GLB.cgen_cfg1().modify(|w| w.set_usb(true));
+        pac::GLB.cgen_cfg2().modify(|w| w.set_usb(true));
         pac::GLB
             .wifi_pll_cfg10()
             .modify(|w| w.set_pu_usbpll_mmdiv(true));
@@ -409,7 +463,8 @@ impl<'d> Driver<'d> {
         max_packet_size: u16,
         interval_ms: u8,
     ) -> Result<EndpointInfo, EndpointAllocError> {
-        if max_packet_size > 512 {
+        let max_allowed = if self.config.high_speed { 512 } else { 64 };
+        if max_packet_size > max_allowed {
             return Err(EndpointAllocError);
         }
         let slot = if let Some(addr) = ep_addr {
@@ -551,7 +606,8 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
 
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
         EP_XFER_LEN[fifo].store(mps as u32, Ordering::Release);
-        vdma_start_fifo(fifo, buf.as_mut_ptr() as u32, mps as u32, false);
+        let dma_ptr = uncached_addr(EP_BUFS[fifo].0.get().cast::<u8>()) as u32;
+        vdma_start_fifo(fifo, dma_ptr, mps as u32, false);
 
         poll_fn(|cx| {
             EP_WAKERS[fifo].register(cx.waker());
@@ -560,8 +616,9 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
             }
             if (EP_DONE.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
                 fence_after_vdma();
-                let n = EP_ACTUAL_LEN[fifo].load(Ordering::Acquire) as usize;
-                return Poll::Ready(Ok(n.min(buf.len())));
+                let n = (EP_ACTUAL_LEN[fifo].load(Ordering::Acquire) as usize).min(buf.len());
+                unsafe { read_uncached_buf(&EP_BUFS[fifo], &mut buf[..n]) };
+                return Poll::Ready(Ok(n));
             }
             Poll::Pending
         })
@@ -580,17 +637,11 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
             return Err(EndpointError::BufferOverflow);
         }
 
-        let mut bounce = [0u8; 512];
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
         if buf.is_empty() {
             pac::USB.dev_inmps(fifo).modify(|w| w.set_tx0byte(true));
         } else {
-            let dma_ptr = if (buf.as_ptr() as u32) >= 0xA000_0000 {
-                bounce[..buf.len()].copy_from_slice(buf);
-                bounce.as_ptr() as u32
-            } else {
-                buf.as_ptr() as u32
-            };
+            let dma_ptr = unsafe { write_uncached_buf(&EP_BUFS[fifo], buf) };
             EP_XFER_LEN[fifo].store(buf.len() as u32, Ordering::Release);
             vdma_start_fifo(fifo, dma_ptr, buf.len() as u32, true);
         }
@@ -625,7 +676,11 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
             EP0_WAKER.register(cx.waker());
             let prev = EP0_STATE.fetch_and(!(EP0_SETUP_READY | EP0_RESET_ABORT), Ordering::AcqRel);
             if (prev & EP0_SETUP_READY) != 0 {
-                let pkt = unsafe { *SETUP_BUF.0.get() };
+                let mut pkt = [0u8; 8];
+                unsafe { read_uncached_buf(&SETUP_BUF, &mut pkt) };
+                critical_section::with(|_| {
+                    pac::USB.dev_misg0().modify(|w| *w &= !CX_SETUP_INT);
+                });
                 Poll::Ready(pkt)
             } else {
                 Poll::Pending
@@ -640,13 +695,14 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
         _first: bool,
         _last: bool,
     ) -> Result<usize, EndpointError> {
-        let len = buf.len().min(self.max_packet_size);
+        let len = buf.len().min(self.max_packet_size).min(64);
         if len == 0 {
             return Ok(0);
         }
         EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel);
         EP0_XFER_LEN.store(len as u32, Ordering::Release);
-        vdma_start_cxf(buf.as_mut_ptr() as u32, len as u32, false);
+        let dma_ptr = uncached_addr(EP0_BUF.0.get().cast::<u8>()) as u32;
+        vdma_start_cxf(dma_ptr, len as u32, false);
 
         poll_fn(|cx| {
             EP0_WAKER.register(cx.waker());
@@ -656,8 +712,9 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
             }
             if (EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel) & EP0_VDMA_DONE) != 0 {
                 fence_after_vdma();
-                let n = EP0_ACTUAL_LEN.load(Ordering::Acquire) as usize;
-                return Poll::Ready(Ok(n.min(buf.len())));
+                let n = (EP0_ACTUAL_LEN.load(Ordering::Acquire) as usize).min(len);
+                unsafe { read_uncached_buf(&EP0_BUF, &mut buf[..n]) };
+                return Poll::Ready(Ok(n));
             }
             Poll::Pending
         })
@@ -670,15 +727,9 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
         _first: bool,
         last: bool,
     ) -> Result<(), EndpointError> {
-        let mut bounce = [0u8; 64];
         if !data.is_empty() {
-            let len = data.len().min(self.max_packet_size);
-            let dma_ptr = if (data.as_ptr() as u32) >= 0xA000_0000 {
-                bounce[..len].copy_from_slice(&data[..len]);
-                bounce.as_ptr() as u32
-            } else {
-                data.as_ptr() as u32
-            };
+            let len = data.len().min(self.max_packet_size).min(64);
+            let dma_ptr = unsafe { write_uncached_buf(&EP0_BUF, &data[..len]) };
             EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel);
             EP0_XFER_LEN.store(len as u32, Ordering::Release);
             vdma_start_cxf(dma_ptr, len as u32, true);
@@ -778,10 +829,10 @@ impl embassy_usb_driver::Bus for Bus<'_> {
         // Unmask VDMA complete for CXF and F0..F3 in group 3.
         usb.dev_misg3().write_value(!0x1f);
 
-        // Unmask device interrupt groups 0..3.
+        // Unmask device interrupt groups 0, 2, 3 (group 1 legacy FIFO IRQs unused).
         usb.dev_migr().write(|w| {
             w.set_mint_g0(false);
-            w.set_mint_g1(false);
+            w.set_mint_g1(true);
             w.set_mint_g2(false);
             w.set_mint_g3(false);
             w.set_mint_g4(true);
@@ -817,6 +868,15 @@ impl embassy_usb_driver::Bus for Bus<'_> {
         let usb = pac::USB;
         usb.dev_ctl().modify(|w| w.set_glint_en(false));
         usb.phy_tst().modify(|w| w.set_unplug(true));
+        reset_all_fifos();
+
+        EP_ENABLED.store(0, Ordering::Release);
+        EP_DONE.store(0, Ordering::Release);
+        EP0_STATE.fetch_or(EP0_RESET_ABORT, Ordering::Release);
+        EP0_WAKER.wake();
+        for w in &EP_WAKERS {
+            w.wake();
+        }
 
         let pds = pac::PDS;
         pds.usb_phy_ctrl().modify(|w| {

@@ -498,6 +498,7 @@ impl<T: Instance, M: Mode> UartRx<'_, T, M> {
         }
         let regs = T::regs();
         if let Some(dma) = self.rx_dma.as_mut() {
+            check_rx_errors(regs)?;
             critical_section::with(|_| {
                 regs.fifo_config_1().modify(|w| w.set_rx_fifo_th(0));
                 regs.fifo_config_0().modify(|w| w.set_dma_rx_en(true));
@@ -513,7 +514,8 @@ impl<T: Instance, M: Mode> UartRx<'_, T, M> {
             critical_section::with(|_| {
                 regs.fifo_config_0().modify(|w| w.set_dma_rx_en(false));
             });
-            return res;
+            res?;
+            return check_rx_errors(regs);
         }
         let mut off = 0usize;
         while off < buf.len() {
@@ -701,6 +703,7 @@ impl<T: Instance> UartRx<'_, T, Async> {
         }
         let regs = T::regs();
         if let Some(dma) = self.rx_dma.as_mut() {
+            check_rx_errors(regs)?;
             struct RxDmaGuard(pac::uart::Uart);
             impl Drop for RxDmaGuard {
                 fn drop(&mut self) {
@@ -714,11 +717,12 @@ impl<T: Instance> UartRx<'_, T, Async> {
                 regs.fifo_config_0().modify(|w| w.set_dma_rx_en(true));
             });
             let _guard = RxDmaGuard(regs);
-            return unsafe {
+            unsafe {
                 dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr().cast(), buf)
                     .await
-                    .map_err(Error::Dma)
-            };
+                    .map_err(Error::Dma)?;
+            }
+            return check_rx_errors(regs);
         }
         let mut off = 0usize;
         while off < buf.len() {

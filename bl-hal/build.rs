@@ -98,7 +98,10 @@ fn main() {
                 _ => TokenStream::new(),
             };
             let pwm_ch = pin % 4;
-            let pwm_trait = quote! { impl crate::pwm::PwmPin<#pwm_ch> for peripherals::#ident {} };
+            let pwm_trait = quote! {
+                impl crate::pwm::SealedPwmPin<#pwm_ch> for peripherals::#ident {}
+                impl crate::pwm::PwmPin<#pwm_ch> for peripherals::#ident {}
+            };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {

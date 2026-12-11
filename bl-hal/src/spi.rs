@@ -59,13 +59,12 @@ pub enum ConfigError {
 pub enum Error {
     Timeout,
     Dma(dma::Error),
-    LengthMismatch,
 }
 
 impl embedded_hal::spi::Error for Error {
     fn kind(&self) -> ErrorKind {
         match self {
-            Self::Timeout | Self::Dma(_) | Self::LengthMismatch => ErrorKind::Other,
+            Self::Timeout | Self::Dma(_) => ErrorKind::Other,
         }
     }
 }
@@ -182,17 +181,14 @@ impl Drop for CancelGuard {
 
 struct SpiDmaGuard {
     regs: pac::spi::Spi,
-    rx_enabled: bool,
 }
 
 impl Drop for SpiDmaGuard {
     fn drop(&mut self) {
         self.regs.fifo_config_0().modify(|w| {
             w.set_dma_tx_en(false);
-            if self.rx_enabled {
-                w.set_dma_rx_en(false);
-                w.set_tx_fifo_clr(true);
-            }
+            w.set_dma_rx_en(false);
+            w.set_tx_fifo_clr(true);
             w.set_rx_fifo_clr(true);
         });
     }
@@ -255,6 +251,17 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         let spi = Self::new_inner(peri, sck, mosi, miso, config)?;
         crate::rt::enable_irq(T::Interrupt::IRQ);
         Ok(spi)
+    }
+
+    /// Attach owned TX and RX DMA channels to this async SPI bus.
+    pub fn with_dma(
+        mut self,
+        tx_dma: DmaChannel<'d, Async>,
+        rx_dma: DmaChannel<'d, Async>,
+    ) -> Self {
+        self.tx_dma = Some(tx_dma);
+        self.rx_dma = Some(rx_dma);
+        self
     }
 
     async fn run_transfer_async(
@@ -327,10 +334,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 w.set_dma_tx_en(true);
                 w.set_dma_rx_en(true);
             });
-            let _guard = SpiDmaGuard {
-                regs,
-                rx_enabled: true,
-            };
+            let _guard = SpiDmaGuard { regs };
             let len = words.len();
             let dummy: u8 = 0xFF;
             let rx_fut = unsafe {
@@ -364,10 +368,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 w.set_dma_tx_en(true);
                 w.set_dma_rx_en(true);
             });
-            let _guard = SpiDmaGuard {
-                regs,
-                rx_enabled: true,
-            };
+            let _guard = SpiDmaGuard { regs };
             let mut sink: u8 = 0;
             let rx_fut = unsafe {
                 rx_dma.read_discard_from_periph(
@@ -402,10 +403,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 w.set_dma_tx_en(true);
                 w.set_dma_rx_en(true);
             });
-            let _guard = SpiDmaGuard {
-                regs,
-                rx_enabled: true,
-            };
+            let _guard = SpiDmaGuard { regs };
             let rx_fut = unsafe {
                 rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), read)
             };
@@ -569,17 +567,6 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
             rx_dma: None,
             _mode: PhantomData,
         })
-    }
-
-    /// Attach owned TX and RX DMA channels to this SPI bus.
-    pub fn with_dma(
-        mut self,
-        tx_dma: DmaChannel<'d, M>,
-        rx_dma: DmaChannel<'d, M>,
-    ) -> Self {
-        self.tx_dma = Some(tx_dma);
-        self.rx_dma = Some(rx_dma);
-        self
     }
 
     fn exchange_byte(&mut self, tx: u8) -> Result<u8, Error> {

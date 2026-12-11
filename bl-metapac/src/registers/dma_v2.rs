@@ -109,7 +109,9 @@ impl Dma {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x2cusize) as _) }
     }
     #[inline(always)]
-    pub const fn top_config(self) -> crate::common::Reg<regs::TopConfig, crate::common::RW> {
+    pub const fn top_config(
+        self,
+    ) -> crate::common::Reg<regs::TopConfig, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x30usize) as _) }
     }
     #[inline(always)]
@@ -164,7 +166,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_flow_cntrl(&mut self, val: super::vals::Direction) {
-            self.0 = (self.0 & !(0x07 << 11usize)) | (((val.to_bits() as u32) & 0x07) << 11usize);
+            self.0 = (self.0 & !(0x07 << 11usize))
+                | (((val.to_bits() as u32) & 0x07) << 11usize);
         }
         ///Interrupt error mask (1 = masked, 0 = unmasked).
         #[inline(always)]
@@ -228,7 +231,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_lli_counter(&mut self, val: u16) {
-            self.0 = (self.0 & !(0x03ff << 20usize)) | (((val as u32) & 0x03ff) << 20usize);
+            self.0 = (self.0 & !(0x03ff << 20usize))
+                | (((val as u32) & 0x03ff) << 20usize);
         }
     }
     impl Default for Config {
@@ -248,7 +252,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_transfer_size(&mut self, val: u16) {
-            self.0 = (self.0 & !(0x0fff << 0usize)) | (((val as u32) & 0x0fff) << 0usize);
+            self.0 = (self.0 & !(0x0fff << 0usize))
+                | (((val as u32) & 0x0fff) << 0usize);
         }
         #[inline(always)]
         pub const fn sbsize(&self) -> super::vals::BurstSize {
@@ -257,7 +262,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_sbsize(&mut self, val: super::vals::BurstSize) {
-            self.0 = (self.0 & !(0x03 << 12usize)) | (((val.to_bits() as u32) & 0x03) << 12usize);
+            self.0 = (self.0 & !(0x03 << 12usize))
+                | (((val.to_bits() as u32) & 0x03) << 12usize);
         }
         #[inline(always)]
         pub const fn dst_min_mode(&self) -> bool {
@@ -275,7 +281,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_dbsize(&mut self, val: super::vals::BurstSize) {
-            self.0 = (self.0 & !(0x03 << 15usize)) | (((val.to_bits() as u32) & 0x03) << 15usize);
+            self.0 = (self.0 & !(0x03 << 15usize))
+                | (((val.to_bits() as u32) & 0x03) << 15usize);
         }
         #[inline(always)]
         pub const fn dst_add_mode(&self) -> bool {
@@ -293,7 +300,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_swidth(&mut self, val: super::vals::DataWidth) {
-            self.0 = (self.0 & !(0x03 << 18usize)) | (((val.to_bits() as u32) & 0x03) << 18usize);
+            self.0 = (self.0 & !(0x03 << 18usize))
+                | (((val.to_bits() as u32) & 0x03) << 18usize);
         }
         #[inline(always)]
         pub const fn dwidth(&self) -> super::vals::DataWidth {
@@ -302,7 +310,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_dwidth(&mut self, val: super::vals::DataWidth) {
-            self.0 = (self.0 & !(0x03 << 21usize)) | (((val.to_bits() as u32) & 0x03) << 21usize);
+            self.0 = (self.0 & !(0x03 << 21usize))
+                | (((val.to_bits() as u32) & 0x03) << 21usize);
         }
         #[inline(always)]
         pub const fn fix_cnt(&self) -> u8 {

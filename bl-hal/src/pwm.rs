@@ -41,8 +41,11 @@ pub(crate) trait SealedInstance {
 #[allow(private_bounds)]
 pub trait Instance: PeripheralType + SealedInstance + 'static {}
 
-/// Marker trait implemented by GPIO pins that map to PWM channel `CH` (`pin % 4 == CH`).
-pub trait PwmPin<const CH: u8>: Pin {}
+pub(crate) trait SealedPwmPin<const CH: u8> {}
+
+/// Sealed marker trait implemented by GPIO pins that map to PWM channel `CH` (`pin % 4 == CH`).
+#[allow(private_bounds)]
+pub trait PwmPin<const CH: u8>: Pin + SealedPwmPin<CH> {}
 
 /// Compute `(clk_div, period)` in `1..=65535` maximizing duty resolution for `freq_hz`.
 fn compute_div_period(clk_hz: u32, freq_hz: u32) -> Result<(u16, u16), ConfigError> {

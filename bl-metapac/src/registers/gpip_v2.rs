@@ -24,7 +24,9 @@ impl Gpip {
         self.ptr as _
     }
     #[inline(always)]
-    pub const fn gpadc_config(self) -> crate::common::Reg<regs::GpadcConfig, crate::common::RW> {
+    pub const fn gpadc_config(
+        self,
+    ) -> crate::common::Reg<regs::GpadcConfig, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0usize) as _) }
     }
     #[inline(always)]

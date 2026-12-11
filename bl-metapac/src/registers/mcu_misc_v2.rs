@@ -44,7 +44,8 @@ pub mod regs {
         ///Clock divider minus one (0..1023 -> divide by 1..1024).
         #[inline(always)]
         pub fn set_div(&mut self, val: u16) {
-            self.0 = (self.0 & !(0x03ff << 0usize)) | (((val as u32) & 0x03ff) << 0usize);
+            self.0 = (self.0 & !(0x03ff << 0usize))
+                | (((val as u32) & 0x03ff) << 0usize);
         }
         ///Clock source (0 = XCLK, 1 = MCU clock).
         #[inline(always)]

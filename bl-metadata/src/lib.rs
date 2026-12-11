@@ -50,8 +50,20 @@ pub struct Peripheral {
 pub const ALL_CHIPS: &[&str] = &["bl616", "bl618"];
 pub const ALL_FAMILIES: &[&str] = &["bl616"];
 pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
-    "DMA0", "GLB", "GPADC", "GPIP", "HBN", "I2C0", "I2C1", "MCU_MISC", "PDS", "PWM0", "SPI0",
-    "UART0", "UART1", "USB",
+    "DMA0",
+    "GLB",
+    "GPADC",
+    "GPIP",
+    "HBN",
+    "I2C0",
+    "I2C1",
+    "MCU_MISC",
+    "PDS",
+    "PWM0",
+    "SPI0",
+    "UART0",
+    "UART1",
+    "USB",
 ];
 pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
     ("dma", &["v2"]),

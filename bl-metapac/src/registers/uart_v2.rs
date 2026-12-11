@@ -25,12 +25,16 @@ impl Uart {
     }
     ///Transmit configuration.
     #[inline(always)]
-    pub const fn tx_config(self) -> crate::common::Reg<regs::TxConfig, crate::common::RW> {
+    pub const fn tx_config(
+        self,
+    ) -> crate::common::Reg<regs::TxConfig, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0usize) as _) }
     }
     ///Receive configuration.
     #[inline(always)]
-    pub const fn rx_config(self) -> crate::common::Reg<regs::RxConfig, crate::common::RW> {
+    pub const fn rx_config(
+        self,
+    ) -> crate::common::Reg<regs::RxConfig, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x04usize) as _) }
     }
     ///Bit period in UART clock cycles minus one.
@@ -40,7 +44,9 @@ impl Uart {
     }
     ///Bit order configuration.
     #[inline(always)]
-    pub const fn data_config(self) -> crate::common::Reg<regs::DataConfig, crate::common::RW> {
+    pub const fn data_config(
+        self,
+    ) -> crate::common::Reg<regs::DataConfig, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0cusize) as _) }
     }
     ///Interrupt status.
@@ -50,12 +56,16 @@ impl Uart {
     }
     ///Interrupt mask (1 = masked).
     #[inline(always)]
-    pub const fn int_mask(self) -> crate::common::Reg<regs::IntFlags, crate::common::RW> {
+    pub const fn int_mask(
+        self,
+    ) -> crate::common::Reg<regs::IntFlags, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x24usize) as _) }
     }
     ///Interrupt clear (write 1 to clear; FIFO ready flags are level-driven).
     #[inline(always)]
-    pub const fn int_clear(self) -> crate::common::Reg<regs::IntClear, crate::common::W> {
+    pub const fn int_clear(
+        self,
+    ) -> crate::common::Reg<regs::IntClear, crate::common::W> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x28usize) as _) }
     }
     ///Interrupt enable.
@@ -70,12 +80,16 @@ impl Uart {
     }
     ///FIFO control and error flags.
     #[inline(always)]
-    pub const fn fifo_config_0(self) -> crate::common::Reg<regs::FifoConfig0, crate::common::RW> {
+    pub const fn fifo_config_0(
+        self,
+    ) -> crate::common::Reg<regs::FifoConfig0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x80usize) as _) }
     }
     ///FIFO counts and thresholds.
     #[inline(always)]
-    pub const fn fifo_config_1(self) -> crate::common::Reg<regs::FifoConfig1, crate::common::RW> {
+    pub const fn fifo_config_1(
+        self,
+    ) -> crate::common::Reg<regs::FifoConfig1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x84usize) as _) }
     }
     ///TX FIFO write port.
@@ -101,7 +115,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_tx(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 0usize)) | (((val as u32) & 0xffff) << 0usize);
+            self.0 = (self.0 & !(0xffff << 0usize))
+                | (((val as u32) & 0xffff) << 0usize);
         }
         #[inline(always)]
         pub const fn rx(&self) -> u16 {
@@ -110,7 +125,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_rx(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 16usize)) | (((val as u32) & 0xffff) << 16usize);
+            self.0 = (self.0 & !(0xffff << 16usize))
+                | (((val as u32) & 0xffff) << 16usize);
         }
     }
     impl Default for BitPrd {
@@ -518,7 +534,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_len(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 16usize)) | (((val as u32) & 0xffff) << 16usize);
+            self.0 = (self.0 & !(0xffff << 16usize))
+                | (((val as u32) & 0xffff) << 16usize);
         }
     }
     impl Default for RxConfig {
@@ -672,7 +689,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_len(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 16usize)) | (((val as u32) & 0xffff) << 16usize);
+            self.0 = (self.0 & !(0xffff << 16usize))
+                | (((val as u32) & 0xffff) << 16usize);
         }
     }
     impl Default for TxConfig {

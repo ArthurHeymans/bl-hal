@@ -69,7 +69,8 @@ pub mod regs {
         ///XCLK source (0 = RC32M, 1 = XTAL).
         #[inline(always)]
         pub fn set_root_clk_sel1(&mut self, val: super::vals::RootClkSel1) {
-            self.0 = (self.0 & !(0x01 << 0usize)) | (((val.to_bits() as u32) & 0x01) << 0usize);
+            self.0 = (self.0 & !(0x01 << 0usize))
+                | (((val.to_bits() as u32) & 0x01) << 0usize);
         }
         ///MCU root clock source (0 = XCLK, 1 = PLL).
         #[inline(always)]
@@ -80,7 +81,8 @@ pub mod regs {
         ///MCU root clock source (0 = XCLK, 1 = PLL).
         #[inline(always)]
         pub fn set_root_clk_sel2(&mut self, val: super::vals::RootClkSel2) {
-            self.0 = (self.0 & !(0x01 << 1usize)) | (((val.to_bits() as u32) & 0x01) << 1usize);
+            self.0 = (self.0 & !(0x01 << 1usize))
+                | (((val.to_bits() as u32) & 0x01) << 1usize);
         }
         ///Low bit of UART clock source selector.
         #[inline(always)]

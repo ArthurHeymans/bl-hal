@@ -30,7 +30,7 @@ def crc32(data: bytes) -> int:
 
 def build_bl616_bootheader(img_len: int, img_hash: bytes) -> bytes:
     """Build a 256-byte BL616/BL618 flash bootheader (matches bouffalo_sdk fw_header.c)."""
-    # spi_flash_cfg_t: 84 bytes, universal 1-bit SPI fast read (ioMode = 0x10)
+    # spi_flash_cfg_t: 84 bytes, dual-output unwrap (ioMode = 0x11, matches bouffalo_sdk fw_header.c)
     flash_cfg = struct.pack(
         "<14BH40B4B4B8B5H2B",
         0x11,  # ioMode: 0x11 = DO (dual output) + unwrap (matches bouffalo_sdk fw_header.c)

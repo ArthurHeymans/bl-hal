@@ -55,11 +55,15 @@ impl Spi {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x1cusize) as _) }
     }
     #[inline(always)]
-    pub const fn fifo_config_0(self) -> crate::common::Reg<regs::FifoConfig0, crate::common::RW> {
+    pub const fn fifo_config_0(
+        self,
+    ) -> crate::common::Reg<regs::FifoConfig0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x80usize) as _) }
     }
     #[inline(always)]
-    pub const fn fifo_config_1(self) -> crate::common::Reg<regs::FifoConfig1, crate::common::RW> {
+    pub const fn fifo_config_1(
+        self,
+    ) -> crate::common::Reg<regs::FifoConfig1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x84usize) as _) }
     }
     #[inline(always)]

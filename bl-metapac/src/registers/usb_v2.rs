@@ -56,7 +56,9 @@ impl Usb {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0114usize) as _) }
     }
     #[inline(always)]
-    pub const fn dev_cxcfe(self) -> crate::common::Reg<regs::DevCxcfe, crate::common::RW> {
+    pub const fn dev_cxcfe(
+        self,
+    ) -> crate::common::Reg<regs::DevCxcfe, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0120usize) as _) }
     }
     #[inline(always)]
@@ -105,7 +107,9 @@ impl Usb {
         n: usize,
     ) -> crate::common::Reg<regs::DevInmps, crate::common::RW> {
         assert!(n < 4usize);
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0160usize + n * 4usize) as _) }
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x0160usize + n * 4usize) as _)
+        }
     }
     #[inline(always)]
     pub const fn dev_outmps(
@@ -113,7 +117,9 @@ impl Usb {
         n: usize,
     ) -> crate::common::Reg<regs::DevOutmps, crate::common::RW> {
         assert!(n < 4usize);
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0180usize + n * 4usize) as _) }
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x0180usize + n * 4usize) as _)
+        }
     }
     #[inline(always)]
     pub const fn dev_epmap0(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -128,12 +134,19 @@ impl Usb {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01acusize) as _) }
     }
     #[inline(always)]
-    pub const fn dev_fibc(self, n: usize) -> crate::common::Reg<regs::DevFibc, crate::common::RW> {
+    pub const fn dev_fibc(
+        self,
+        n: usize,
+    ) -> crate::common::Reg<regs::DevFibc, crate::common::RW> {
         assert!(n < 4usize);
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01b0usize + n * 4usize) as _) }
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x01b0usize + n * 4usize) as _)
+        }
     }
     #[inline(always)]
-    pub const fn vdma_cxfps1(self) -> crate::common::Reg<regs::VdmaPs1, crate::common::RW> {
+    pub const fn vdma_cxfps1(
+        self,
+    ) -> crate::common::Reg<regs::VdmaPs1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0300usize) as _) }
     }
     #[inline(always)]
@@ -154,7 +167,9 @@ impl Usb {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x032cusize) as _) }
     }
     #[inline(always)]
-    pub const fn vdma_ctrl(self) -> crate::common::Reg<regs::VdmaCtrl, crate::common::RW> {
+    pub const fn vdma_ctrl(
+        self,
+    ) -> crate::common::Reg<regs::VdmaCtrl, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0330usize) as _) }
     }
 }
@@ -317,7 +332,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_bc(&mut self, val: u16) {
-            self.0 = (self.0 & !(0x07ff << 0usize)) | (((val as u32) & 0x07ff) << 0usize);
+            self.0 = (self.0 & !(0x07ff << 0usize))
+                | (((val as u32) & 0x07ff) << 0usize);
         }
         #[inline(always)]
         pub const fn ffrst(&self) -> bool {
@@ -402,7 +418,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_maxps(&mut self, val: u16) {
-            self.0 = (self.0 & !(0x07ff << 0usize)) | (((val as u32) & 0x07ff) << 0usize);
+            self.0 = (self.0 & !(0x07ff << 0usize))
+                | (((val as u32) & 0x07ff) << 0usize);
         }
         #[inline(always)]
         pub const fn stl(&self) -> bool {
@@ -514,7 +531,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_maxps(&mut self, val: u16) {
-            self.0 = (self.0 & !(0x07ff << 0usize)) | (((val as u32) & 0x07ff) << 0usize);
+            self.0 = (self.0 & !(0x07ff << 0usize))
+                | (((val as u32) & 0x07ff) << 0usize);
         }
         #[inline(always)]
         pub const fn stl(&self) -> bool {
@@ -746,7 +764,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_len(&mut self, val: u32) {
-            self.0 = (self.0 & !(0x0001_ffff << 8usize)) | (((val as u32) & 0x0001_ffff) << 8usize);
+            self.0 = (self.0 & !(0x0001_ffff << 8usize))
+                | (((val as u32) & 0x0001_ffff) << 8usize);
         }
     }
     impl Default for VdmaPs1 {

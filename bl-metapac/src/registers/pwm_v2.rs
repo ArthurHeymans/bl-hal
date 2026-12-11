@@ -28,15 +28,21 @@ impl Pwm {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0usize) as _) }
     }
     #[inline(always)]
-    pub const fn mc0_config0(self) -> crate::common::Reg<regs::McConfig0, crate::common::RW> {
+    pub const fn mc0_config0(
+        self,
+    ) -> crate::common::Reg<regs::McConfig0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x40usize) as _) }
     }
     #[inline(always)]
-    pub const fn mc0_config1(self) -> crate::common::Reg<regs::McConfig1, crate::common::RW> {
+    pub const fn mc0_config1(
+        self,
+    ) -> crate::common::Reg<regs::McConfig1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x44usize) as _) }
     }
     #[inline(always)]
-    pub const fn mc0_period(self) -> crate::common::Reg<regs::McPeriod, crate::common::RW> {
+    pub const fn mc0_period(
+        self,
+    ) -> crate::common::Reg<regs::McPeriod, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x48usize) as _) }
     }
     #[inline(always)]
@@ -49,7 +55,9 @@ impl Pwm {
         n: usize,
     ) -> crate::common::Reg<regs::ChThre, crate::common::RW> {
         assert!(n < 4usize);
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x50usize + n * 4usize) as _) }
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x50usize + n * 4usize) as _)
+        }
     }
     #[inline(always)]
     pub const fn mc0_int_sts(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -80,7 +88,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_threl(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 0usize)) | (((val as u32) & 0xffff) << 0usize);
+            self.0 = (self.0 & !(0xffff << 0usize))
+                | (((val as u32) & 0xffff) << 0usize);
         }
         #[inline(always)]
         pub const fn threh(&self) -> u16 {
@@ -89,7 +98,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_threh(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 16usize)) | (((val as u32) & 0xffff) << 16usize);
+            self.0 = (self.0 & !(0xffff << 16usize))
+                | (((val as u32) & 0xffff) << 16usize);
         }
     }
     impl Default for ChThre {
@@ -109,7 +119,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_clk_div(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 0usize)) | (((val as u32) & 0xffff) << 0usize);
+            self.0 = (self.0 & !(0xffff << 0usize))
+                | (((val as u32) & 0xffff) << 0usize);
         }
         #[inline(always)]
         pub const fn stop_on_rept(&self) -> bool {
@@ -190,7 +201,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_reg_clk_sel(&mut self, val: super::vals::ClkSel) {
-            self.0 = (self.0 & !(0x03 << 30usize)) | (((val.to_bits() as u32) & 0x03) << 30usize);
+            self.0 = (self.0 & !(0x03 << 30usize))
+                | (((val.to_bits() as u32) & 0x03) << 30usize);
         }
     }
     impl Default for McConfig0 {
@@ -509,7 +521,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_period(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 0usize)) | (((val as u32) & 0xffff) << 0usize);
+            self.0 = (self.0 & !(0xffff << 0usize))
+                | (((val as u32) & 0xffff) << 0usize);
         }
         #[inline(always)]
         pub const fn int_period_cnt(&self) -> u16 {
@@ -518,7 +531,8 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_int_period_cnt(&mut self, val: u16) {
-            self.0 = (self.0 & !(0xffff << 16usize)) | (((val as u32) & 0xffff) << 16usize);
+            self.0 = (self.0 & !(0xffff << 16usize))
+                | (((val as u32) & 0xffff) << 16usize);
         }
     }
     impl Default for McPeriod {

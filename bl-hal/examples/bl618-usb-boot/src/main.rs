@@ -35,6 +35,7 @@ const ERR_FLASH_ERASE: u32 = 5;
 const ERR_FLASH_WRITE: u32 = 6;
 const ERR_FLASH_READ: u32 = 7;
 const ERR_FLASH_VERIFY: u32 = 8;
+const ERR_XIP_MODE: u32 = 9;
 
 const ROM_APITABLE: *const usize = 0x9001_5800 as *const usize;
 const ROM_API_AON_POWER_ON_SFREG: usize = 12;
@@ -247,16 +248,22 @@ fn disconnect_usb_and_quiesce() {
     unsafe {
         asm!("csrci mstatus, 8", options(nomem, nostack));
     }
+    let usb = pac::USB;
+    usb.dev_ctl().modify(|w| w.set_glint_en(false));
+    usb.vdma_ctrl().modify(|w| w.set_en(false));
+    usb.phy_tst().modify(|w| w.set_unplug(true));
     // Disconnect USB PHY cleanly so host sees disconnect immediately.
     pac::PDS.usb_phy_ctrl().modify(|w| {
         w.set_pu_usb20_psw(false);
         w.set_ponrst(false);
     });
-    // Disable MTIME (IRQ 7) and USB (IRQ 37) in CLIC so loaded app boots clean.
+    // Disable MTIME (IRQ 7) and USB (IRQ 37) and clear pending bits in CLIC.
     for irq in [7usize, 37usize] {
         unsafe {
+            let clic_ip = (0xe080_0000usize + 0x1000 + irq * 4) as *mut u8;
             let clic_ie = (0xe080_0000usize + 0x1000 + irq * 4 + 1) as *mut u8;
             clic_ie.write_volatile(0);
+            clic_ip.write_volatile(0);
         }
     }
 }
@@ -291,46 +298,74 @@ fn sw_system_reset() -> ! {
     }
 }
 
-async fn read_exact<'d>(
-    class: &mut CdcAcmClass<'d, Driver<'d>>,
-    mut dst: &mut [u8],
-) -> Result<(), ()> {
-    let mut pkt = [0u8; 512];
-    while !dst.is_empty() {
-        let n = class.read_packet(&mut pkt).await.map_err(|_| ())?;
-        if n == 0 {
-            continue;
-        }
-        let take = n.min(dst.len());
-        dst[..take].copy_from_slice(&pkt[..take]);
-        dst = &mut dst[take..];
-    }
-    Ok(())
+struct CdcReader {
+    buf: [u8; 512],
+    pos: usize,
+    len: usize,
 }
 
-async fn read_exact_to_ptr<'d>(
-    class: &mut CdcAcmClass<'d, Driver<'d>>,
-    dst_addr: u32,
-    len: usize,
-) -> Result<(), ()> {
-    let mut pkt = [0u8; 512];
-    let mut off = 0usize;
-    while off < len {
-        let n = class.read_packet(&mut pkt).await.map_err(|_| ())?;
-        if n == 0 {
-            continue;
+impl CdcReader {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 512],
+            pos: 0,
+            len: 0,
         }
-        let take = n.min(len - off);
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                pkt.as_ptr(),
-                (dst_addr as *mut u8).add(off),
-                take,
-            );
-        }
-        off += take;
     }
-    Ok(())
+
+    fn reset(&mut self) {
+        self.pos = 0;
+        self.len = 0;
+    }
+
+    async fn fill<'d>(&mut self, class: &mut CdcAcmClass<'d, Driver<'d>>) -> Result<(), ()> {
+        while self.pos == self.len {
+            let n = class.read_packet(&mut self.buf).await.map_err(|_| ())?;
+            self.pos = 0;
+            self.len = n;
+        }
+        Ok(())
+    }
+
+    async fn read_exact<'d>(
+        &mut self,
+        class: &mut CdcAcmClass<'d, Driver<'d>>,
+        mut dst: &mut [u8],
+    ) -> Result<(), ()> {
+        while !dst.is_empty() {
+            self.fill(class).await?;
+            let avail = self.len - self.pos;
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    async fn read_exact_to_ptr<'d>(
+        &mut self,
+        class: &mut CdcAcmClass<'d, Driver<'d>>,
+        dst_addr: u32,
+        len: usize,
+    ) -> Result<(), ()> {
+        let mut off = 0usize;
+        while off < len {
+            self.fill(class).await?;
+            let avail = self.len - self.pos;
+            let take = avail.min(len - off);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.buf.as_ptr().add(self.pos),
+                    (dst_addr as *mut u8).add(off),
+                    take,
+                );
+            }
+            self.pos += take;
+            off += take;
+        }
+        Ok(())
+    }
 }
 
 async fn send_reply<'d>(
@@ -381,10 +416,12 @@ async fn boot_task(p: bl_hal::Peripherals) {
 
     let usb_fut = usb.run();
     let proto_fut = async {
+        let mut reader = CdcReader::new();
         let mut hdr = [0u8; 20];
         loop {
             class.wait_connection().await;
-            while read_exact(&mut class, &mut hdr).await.is_ok() {
+            reader.reset();
+            while reader.read_exact(&mut class, &mut hdr).await.is_ok() {
                 if hdr[0..4] != MAGIC_REQ {
                     let _ = send_reply(&mut class, MAGIC_ERR, ERR_BAD_CMD, 0, 0).await;
                     continue;
@@ -396,7 +433,7 @@ async fn boot_task(p: bl_hal::Peripherals) {
 
                 match cmd {
                     CMD_PING => {
-                        if jedec_id == 0 {
+                        if !running_from_xip() && jedec_id == 0 {
                             jedec_id = flash_identify(&mut flash_cfg);
                         }
                         let flags = u32::from(running_from_xip())
@@ -420,7 +457,8 @@ async fn boot_task(p: bl_hal::Peripherals) {
                                 .await;
                             continue;
                         }
-                        if read_exact_to_ptr(&mut class, addr, len as usize)
+                        if reader
+                            .read_exact_to_ptr(&mut class, addr, len as usize)
                             .await
                             .is_err()
                         {
@@ -446,18 +484,27 @@ async fn boot_task(p: bl_hal::Peripherals) {
                         jump_to_ram(addr);
                     }
                     CMD_FLASH => {
+                        if running_from_xip() {
+                            let _ = send_reply(&mut class, MAGIC_ERR, ERR_XIP_MODE, 0, 0).await;
+                            continue;
+                        }
                         let offset = arg0;
                         let len = arg1;
                         let want_crc = arg2;
                         let base = ram_stage_base();
                         let max_len = ram_stage_limit() - base;
-                        if (offset & 4095) != 0 || len == 0 || len > max_len {
+                        if (offset & 4095) != 0
+                            || len == 0
+                            || len > max_len
+                            || offset.checked_add(len).is_none()
+                        {
                             let _ =
                                 send_reply(&mut class, MAGIC_ERR, ERR_BAD_RANGE, offset, len)
                                     .await;
                             continue;
                         }
-                        if read_exact_to_ptr(&mut class, base, len as usize)
+                        if reader
+                            .read_exact_to_ptr(&mut class, base, len as usize)
                             .await
                             .is_err()
                         {
