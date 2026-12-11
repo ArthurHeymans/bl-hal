@@ -49,6 +49,23 @@ impl Glb {
     ) -> crate::common::Reg<regs::UartMuxHi, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0158usize) as _) }
     }
+    ///I2C clock divider, source, and gate configuration.
+    #[inline(always)]
+    pub const fn i2c_cfg0(self) -> crate::common::Reg<regs::I2cCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0180usize) as _) }
+    }
+    ///SPI clock divider, source, and gate configuration.
+    #[inline(always)]
+    pub const fn spi_cfg0(self) -> crate::common::Reg<regs::SpiCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01b0usize) as _) }
+    }
+    ///Peripheral parameter configuration (includes SPI0 master/slave select).
+    #[inline(always)]
+    pub const fn param_cfg0(
+        self,
+    ) -> crate::common::Reg<regs::ParamCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0510usize) as _) }
+    }
     ///Clock generation gate 0.
     #[inline(always)]
     pub const fn cgen_cfg0(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -56,7 +73,9 @@ impl Glb {
     }
     ///Clock generation gate 1.
     #[inline(always)]
-    pub const fn cgen_cfg1(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn cgen_cfg1(
+        self,
+    ) -> crate::common::Reg<regs::CgenCfg1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0584usize) as _) }
     }
     ///Clock generation gate 2.
@@ -123,6 +142,45 @@ impl Glb {
     }
 }
 pub mod regs {
+    ///Clock generation gate 1.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct CgenCfg1(pub u32);
+    impl CgenCfg1 {
+        #[inline(always)]
+        pub const fn spi(&self) -> bool {
+            let val = (self.0 >> 18usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_spi(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 18usize)) | (((val as u32) & 0x01) << 18usize);
+        }
+        #[inline(always)]
+        pub const fn i2c0(&self) -> bool {
+            let val = (self.0 >> 19usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_i2c0(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 19usize)) | (((val as u32) & 0x01) << 19usize);
+        }
+        #[inline(always)]
+        pub const fn i2c1(&self) -> bool {
+            let val = (self.0 >> 25usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_i2c1(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 25usize)) | (((val as u32) & 0x01) << 25usize);
+        }
+    }
+    impl Default for CgenCfg1 {
+        #[inline(always)]
+        fn default() -> CgenCfg1 {
+            CgenCfg1(0)
+        }
+    }
     ///Per-pad GPIO configuration.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
@@ -303,6 +361,111 @@ pub mod regs {
         #[inline(always)]
         fn default() -> GpioCfg {
             GpioCfg(0)
+        }
+    }
+    ///I2C clock divider, source, and gate.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct I2cCfg0(pub u32);
+    impl I2cCfg0 {
+        #[inline(always)]
+        pub const fn clk_div(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 16usize)) | (((val as u32) & 0xff) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn clk_en(&self) -> bool {
+            let val = (self.0 >> 24usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 24usize)) | (((val as u32) & 0x01) << 24usize);
+        }
+        ///0 = BCLK, 1 = XCLK.
+        #[inline(always)]
+        pub const fn clk_sel(&self) -> bool {
+            let val = (self.0 >> 25usize) & 0x01;
+            val != 0
+        }
+        ///0 = BCLK, 1 = XCLK.
+        #[inline(always)]
+        pub fn set_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 25usize)) | (((val as u32) & 0x01) << 25usize);
+        }
+    }
+    impl Default for I2cCfg0 {
+        #[inline(always)]
+        fn default() -> I2cCfg0 {
+            I2cCfg0(0)
+        }
+    }
+    ///Peripheral parameter configuration.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct ParamCfg0(pub u32);
+    impl ParamCfg0 {
+        ///0 = Slave, 1 = Master.
+        #[inline(always)]
+        pub const fn spi_0_master_mode(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        ///0 = Slave, 1 = Master.
+        #[inline(always)]
+        pub fn set_spi_0_master_mode(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+    }
+    impl Default for ParamCfg0 {
+        #[inline(always)]
+        fn default() -> ParamCfg0 {
+            ParamCfg0(0)
+        }
+    }
+    ///SPI clock divider, source, and gate.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct SpiCfg0(pub u32);
+    impl SpiCfg0 {
+        #[inline(always)]
+        pub const fn clk_div(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x1f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x1f << 0usize)) | (((val as u32) & 0x1f) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn clk_en(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+        ///0 = MUX_PLL_160M, 1 = XCLK.
+        #[inline(always)]
+        pub const fn clk_sel(&self) -> bool {
+            let val = (self.0 >> 9usize) & 0x01;
+            val != 0
+        }
+        ///0 = MUX_PLL_160M, 1 = XCLK.
+        #[inline(always)]
+        pub fn set_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+    }
+    impl Default for SpiCfg0 {
+        #[inline(always)]
+        fn default() -> SpiCfg0 {
+            SpiCfg0(0)
         }
     }
     ///System clock configuration 0.

@@ -10,7 +10,9 @@ mod macros;
 
 pub mod clocks;
 pub mod gpio;
+pub mod i2c;
 pub mod rt;
+pub mod spi;
 #[cfg(feature = "time-driver-mtime")]
 pub mod time_driver;
 pub mod uart;

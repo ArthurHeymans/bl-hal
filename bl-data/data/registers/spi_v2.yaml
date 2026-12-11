@@ -9,12 +9,15 @@ block/Spi:
     - name: bus_busy
       byte_offset: 0x08
       access: Read
+      fieldset: BusBusy
     - name: prd_0
       description: Start/stop/phase signal periods.
       byte_offset: 0x10
+      fieldset: Prd0
     - name: prd_1
       description: Inter-frame interval period.
       byte_offset: 0x14
+      fieldset: Prd1
     - name: rxd_ignr
       byte_offset: 0x18
     - name: sto_value
@@ -61,6 +64,33 @@ fieldset/Config:
     - name: m_cont_en
       bit_offset: 9
       bit_size: 1
+
+fieldset/BusBusy:
+  fields:
+    - name: busy
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/Prd0:
+  fields:
+    - name: start
+      bit_offset: 0
+      bit_size: 8
+    - name: stop
+      bit_offset: 8
+      bit_size: 8
+    - name: ph_0
+      bit_offset: 16
+      bit_size: 8
+    - name: ph_1
+      bit_offset: 24
+      bit_size: 8
+
+fieldset/Prd1:
+  fields:
+    - name: interval
+      bit_offset: 0
+      bit_size: 8
 
 fieldset/FifoConfig0:
   fields:

@@ -32,17 +32,17 @@ impl Spi {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x04usize) as _) }
     }
     #[inline(always)]
-    pub const fn bus_busy(self) -> crate::common::Reg<u32, crate::common::R> {
+    pub const fn bus_busy(self) -> crate::common::Reg<regs::BusBusy, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x08usize) as _) }
     }
     ///Start/stop/phase signal periods.
     #[inline(always)]
-    pub const fn prd_0(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn prd_0(self) -> crate::common::Reg<regs::Prd0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x10usize) as _) }
     }
     ///Inter-frame interval period.
     #[inline(always)]
-    pub const fn prd_1(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn prd_1(self) -> crate::common::Reg<regs::Prd1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x14usize) as _) }
     }
     #[inline(always)]
@@ -75,6 +75,26 @@ impl Spi {
     }
 }
 pub mod regs {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct BusBusy(pub u32);
+    impl BusBusy {
+        #[inline(always)]
+        pub const fn busy(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_busy(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+    }
+    impl Default for BusBusy {
+        #[inline(always)]
+        fn default() -> BusBusy {
+            BusBusy(0)
+        }
+    }
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct Config(pub u32);
@@ -295,6 +315,73 @@ pub mod regs {
         #[inline(always)]
         fn default() -> FifoConfig1 {
             FifoConfig1(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct Prd0(pub u32);
+    impl Prd0 {
+        #[inline(always)]
+        pub const fn start(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_start(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 0usize)) | (((val as u32) & 0xff) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn stop(&self) -> u8 {
+            let val = (self.0 >> 8usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_stop(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 8usize)) | (((val as u32) & 0xff) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn ph_0(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ph_0(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 16usize)) | (((val as u32) & 0xff) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn ph_1(&self) -> u8 {
+            let val = (self.0 >> 24usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ph_1(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 24usize)) | (((val as u32) & 0xff) << 24usize);
+        }
+    }
+    impl Default for Prd0 {
+        #[inline(always)]
+        fn default() -> Prd0 {
+            Prd0(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct Prd1(pub u32);
+    impl Prd1 {
+        #[inline(always)]
+        pub const fn interval(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_interval(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 0usize)) | (((val as u32) & 0xff) << 0usize);
+        }
+    }
+    impl Default for Prd1 {
+        #[inline(always)]
+        fn default() -> Prd1 {
+            Prd1(0)
         }
     }
 }

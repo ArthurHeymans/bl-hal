@@ -17,12 +17,25 @@ block/Glb:
       description: UART signal multiplexer group 1 (signals 8..11).
       byte_offset: 0x158
       fieldset: UartMuxHi
+    - name: i2c_cfg0
+      description: I2C clock divider, source, and gate configuration.
+      byte_offset: 0x180
+      fieldset: I2cCfg0
+    - name: spi_cfg0
+      description: SPI clock divider, source, and gate configuration.
+      byte_offset: 0x1b0
+      fieldset: SpiCfg0
+    - name: param_cfg0
+      description: Peripheral parameter configuration (includes SPI0 master/slave select).
+      byte_offset: 0x510
+      fieldset: ParamCfg0
     - name: cgen_cfg0
       description: Clock generation gate 0.
       byte_offset: 0x580
     - name: cgen_cfg1
       description: Clock generation gate 1.
       byte_offset: 0x584
+      fieldset: CgenCfg1
     - name: cgen_cfg2
       description: Clock generation gate 2.
       byte_offset: 0x588
@@ -97,6 +110,55 @@ fieldset/UartCfg0:
       bit_size: 3
     - name: clk_en
       bit_offset: 4
+      bit_size: 1
+
+fieldset/I2cCfg0:
+  description: I2C clock divider, source, and gate.
+  fields:
+    - name: clk_div
+      bit_offset: 16
+      bit_size: 8
+    - name: clk_en
+      bit_offset: 24
+      bit_size: 1
+    - name: clk_sel
+      description: 0 = BCLK, 1 = XCLK.
+      bit_offset: 25
+      bit_size: 1
+
+fieldset/SpiCfg0:
+  description: SPI clock divider, source, and gate.
+  fields:
+    - name: clk_div
+      bit_offset: 0
+      bit_size: 5
+    - name: clk_en
+      bit_offset: 8
+      bit_size: 1
+    - name: clk_sel
+      description: 0 = MUX_PLL_160M, 1 = XCLK.
+      bit_offset: 9
+      bit_size: 1
+
+fieldset/ParamCfg0:
+  description: Peripheral parameter configuration.
+  fields:
+    - name: spi_0_master_mode
+      description: 0 = Slave, 1 = Master.
+      bit_offset: 12
+      bit_size: 1
+
+fieldset/CgenCfg1:
+  description: Clock generation gate 1.
+  fields:
+    - name: spi
+      bit_offset: 18
+      bit_size: 1
+    - name: i2c0
+      bit_offset: 19
+      bit_size: 1
+    - name: i2c1
+      bit_offset: 25
       bit_size: 1
 
 fieldset/UartMux:

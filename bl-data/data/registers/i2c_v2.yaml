@@ -8,27 +8,35 @@ block/I2c:
       byte_offset: 0x04
       bit_size: 8
       access: Read
+      fieldset: IntFlags
     - name: int_mask
       byte_offset: 0x05
       bit_size: 8
+      fieldset: IntFlags
     - name: int_clear
       byte_offset: 0x06
       bit_size: 8
       access: Write
+      fieldset: IntFlags
     - name: int_en
       byte_offset: 0x07
       bit_size: 8
+      fieldset: IntFlags
     - name: sub_addr
       byte_offset: 0x08
     - name: bus_busy
       byte_offset: 0x0c
       access: Read
+      fieldset: BusBusy
     - name: prd_start
       byte_offset: 0x10
+      fieldset: Prd
     - name: prd_stop
       byte_offset: 0x14
+      fieldset: Prd
     - name: prd_data
       byte_offset: 0x18
+      fieldset: Prd
     - name: fifo_config_0
       byte_offset: 0x80
       fieldset: FifoConfig0
@@ -74,6 +82,49 @@ fieldset/Config:
     - name: deg_cnt
       bit_offset: 28
       bit_size: 4
+
+fieldset/IntFlags:
+  bit_size: 8
+  fields:
+    - name: end
+      bit_offset: 0
+      bit_size: 1
+    - name: txf
+      bit_offset: 1
+      bit_size: 1
+    - name: rxf
+      bit_offset: 2
+      bit_size: 1
+    - name: nack
+      bit_offset: 3
+      bit_size: 1
+    - name: arb
+      bit_offset: 4
+      bit_size: 1
+    - name: fer
+      bit_offset: 5
+      bit_size: 1
+
+fieldset/BusBusy:
+  fields:
+    - name: busy
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/Prd:
+  fields:
+    - name: ph_0
+      bit_offset: 0
+      bit_size: 8
+    - name: ph_1
+      bit_offset: 8
+      bit_size: 8
+    - name: ph_2
+      bit_offset: 16
+      bit_size: 8
+    - name: ph_3
+      bit_offset: 24
+      bit_size: 8
 
 fieldset/FifoConfig0:
   fields:

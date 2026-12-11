@@ -28,19 +28,23 @@ impl I2c {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0usize) as _) }
     }
     #[inline(always)]
-    pub const fn int_sts(self) -> crate::common::Reg<u8, crate::common::R> {
+    pub const fn int_sts(self) -> crate::common::Reg<regs::IntFlags, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x04usize) as _) }
     }
     #[inline(always)]
-    pub const fn int_mask(self) -> crate::common::Reg<u8, crate::common::RW> {
+    pub const fn int_mask(
+        self,
+    ) -> crate::common::Reg<regs::IntFlags, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x05usize) as _) }
     }
     #[inline(always)]
-    pub const fn int_clear(self) -> crate::common::Reg<u8, crate::common::W> {
+    pub const fn int_clear(
+        self,
+    ) -> crate::common::Reg<regs::IntFlags, crate::common::W> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x06usize) as _) }
     }
     #[inline(always)]
-    pub const fn int_en(self) -> crate::common::Reg<u8, crate::common::RW> {
+    pub const fn int_en(self) -> crate::common::Reg<regs::IntFlags, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x07usize) as _) }
     }
     #[inline(always)]
@@ -48,19 +52,19 @@ impl I2c {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x08usize) as _) }
     }
     #[inline(always)]
-    pub const fn bus_busy(self) -> crate::common::Reg<u32, crate::common::R> {
+    pub const fn bus_busy(self) -> crate::common::Reg<regs::BusBusy, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0cusize) as _) }
     }
     #[inline(always)]
-    pub const fn prd_start(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn prd_start(self) -> crate::common::Reg<regs::Prd, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x10usize) as _) }
     }
     #[inline(always)]
-    pub const fn prd_stop(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn prd_stop(self) -> crate::common::Reg<regs::Prd, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x14usize) as _) }
     }
     #[inline(always)]
-    pub const fn prd_data(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn prd_data(self) -> crate::common::Reg<regs::Prd, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x18usize) as _) }
     }
     #[inline(always)]
@@ -85,6 +89,26 @@ impl I2c {
     }
 }
 pub mod regs {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct BusBusy(pub u32);
+    impl BusBusy {
+        #[inline(always)]
+        pub const fn busy(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_busy(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+    }
+    impl Default for BusBusy {
+        #[inline(always)]
+        fn default() -> BusBusy {
+            BusBusy(0)
+        }
+    }
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct Config(pub u32);
@@ -315,6 +339,118 @@ pub mod regs {
         #[inline(always)]
         fn default() -> FifoConfig1 {
             FifoConfig1(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct IntFlags(pub u8);
+    impl IntFlags {
+        #[inline(always)]
+        pub const fn end(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_end(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u8) & 0x01) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn txf(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_txf(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u8) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn rxf(&self) -> bool {
+            let val = (self.0 >> 2usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_rxf(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u8) & 0x01) << 2usize);
+        }
+        #[inline(always)]
+        pub const fn nack(&self) -> bool {
+            let val = (self.0 >> 3usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_nack(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 3usize)) | (((val as u8) & 0x01) << 3usize);
+        }
+        #[inline(always)]
+        pub const fn arb(&self) -> bool {
+            let val = (self.0 >> 4usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_arb(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u8) & 0x01) << 4usize);
+        }
+        #[inline(always)]
+        pub const fn fer(&self) -> bool {
+            let val = (self.0 >> 5usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_fer(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u8) & 0x01) << 5usize);
+        }
+    }
+    impl Default for IntFlags {
+        #[inline(always)]
+        fn default() -> IntFlags {
+            IntFlags(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct Prd(pub u32);
+    impl Prd {
+        #[inline(always)]
+        pub const fn ph_0(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ph_0(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 0usize)) | (((val as u32) & 0xff) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn ph_1(&self) -> u8 {
+            let val = (self.0 >> 8usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ph_1(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 8usize)) | (((val as u32) & 0xff) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn ph_2(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ph_2(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 16usize)) | (((val as u32) & 0xff) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn ph_3(&self) -> u8 {
+            let val = (self.0 >> 24usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ph_3(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 24usize)) | (((val as u32) & 0xff) << 24usize);
+        }
+    }
+    impl Default for Prd {
+        #[inline(always)]
+        fn default() -> Prd {
+            Prd(0)
         }
     }
 }
