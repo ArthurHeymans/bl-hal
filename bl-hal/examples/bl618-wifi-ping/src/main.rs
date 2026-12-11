@@ -22,17 +22,18 @@ bind_interrupts!(struct Irqs {
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
-static RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
+// DHCP, UDP benchmark, and two TCP listeners.
+static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
 
 #[embassy_executor::task]
 async fn net_task(mut runner: Runner<'static, WifiNetDriver<'static>>) -> ! {
     runner.run().await
 }
 
-/// One connection at a time. Dropping the socket on error releases its slot
-/// before the next accept, including when a peer resets mid-transfer.
+/// Keep a listener available while the previous connection waits for its
+/// final FIN acknowledgement. A single socket refused back-to-back connects.
 #[cfg(feature = "tcp-echo")]
-#[embassy_executor::task]
+#[embassy_executor::task(pool_size = 2)]
 async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
     use embassy_net::tcp::TcpSocket;
     use embassy_time::Duration;
@@ -337,7 +338,9 @@ async fn wifi_main(spawner: Spawner) {
         embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
     spawner.spawn(net_task(runner).unwrap());
     #[cfg(feature = "tcp-echo")]
-    spawner.spawn(echo_task(stack).unwrap());
+    for _ in 0..2 {
+        spawner.spawn(echo_task(stack).unwrap());
+    }
 
     for _ in 0..10 {
         if let Some(cfg) = stack.config_v4() {
