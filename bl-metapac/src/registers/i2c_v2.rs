@@ -27,25 +27,10 @@ impl I2c {
     pub const fn config(self) -> crate::common::Reg<regs::Config, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0usize) as _) }
     }
+    ///Combined 32-bit interrupt status (bits 0..5), mask (8..13), clear (16..21), enable (24..29).
     #[inline(always)]
-    pub const fn int_sts(self) -> crate::common::Reg<regs::IntFlags, crate::common::R> {
+    pub const fn int_sts(self) -> crate::common::Reg<regs::IntSts, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x04usize) as _) }
-    }
-    #[inline(always)]
-    pub const fn int_mask(
-        self,
-    ) -> crate::common::Reg<regs::IntFlags, crate::common::RW> {
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x05usize) as _) }
-    }
-    #[inline(always)]
-    pub const fn int_clear(
-        self,
-    ) -> crate::common::Reg<regs::IntFlags, crate::common::W> {
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x06usize) as _) }
-    }
-    #[inline(always)]
-    pub const fn int_en(self) -> crate::common::Reg<regs::IntFlags, crate::common::RW> {
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x07usize) as _) }
     }
     #[inline(always)]
     pub const fn sub_addr(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -343,8 +328,8 @@ pub mod regs {
     }
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
-    pub struct IntFlags(pub u8);
-    impl IntFlags {
+    pub struct IntSts(pub u32);
+    impl IntSts {
         #[inline(always)]
         pub const fn end(&self) -> bool {
             let val = (self.0 >> 0usize) & 0x01;
@@ -352,7 +337,7 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_end(&mut self, val: bool) {
-            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u8) & 0x01) << 0usize);
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
         }
         #[inline(always)]
         pub const fn txf(&self) -> bool {
@@ -361,7 +346,7 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_txf(&mut self, val: bool) {
-            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u8) & 0x01) << 1usize);
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
         }
         #[inline(always)]
         pub const fn rxf(&self) -> bool {
@@ -370,7 +355,7 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_rxf(&mut self, val: bool) {
-            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u8) & 0x01) << 2usize);
+            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
         }
         #[inline(always)]
         pub const fn nack(&self) -> bool {
@@ -379,7 +364,7 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_nack(&mut self, val: bool) {
-            self.0 = (self.0 & !(0x01 << 3usize)) | (((val as u8) & 0x01) << 3usize);
+            self.0 = (self.0 & !(0x01 << 3usize)) | (((val as u32) & 0x01) << 3usize);
         }
         #[inline(always)]
         pub const fn arb(&self) -> bool {
@@ -388,7 +373,7 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_arb(&mut self, val: bool) {
-            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u8) & 0x01) << 4usize);
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
         }
         #[inline(always)]
         pub const fn fer(&self) -> bool {
@@ -397,13 +382,148 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_fer(&mut self, val: bool) {
-            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u8) & 0x01) << 5usize);
+            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u32) & 0x01) << 5usize);
+        }
+        #[inline(always)]
+        pub const fn end_mask(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_end_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn txf_mask(&self) -> bool {
+            let val = (self.0 >> 9usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_txf_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+        #[inline(always)]
+        pub const fn rxf_mask(&self) -> bool {
+            let val = (self.0 >> 10usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_rxf_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 10usize)) | (((val as u32) & 0x01) << 10usize);
+        }
+        #[inline(always)]
+        pub const fn nack_mask(&self) -> bool {
+            let val = (self.0 >> 11usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_nack_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 11usize)) | (((val as u32) & 0x01) << 11usize);
+        }
+        #[inline(always)]
+        pub const fn arb_mask(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_arb_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub const fn fer_mask(&self) -> bool {
+            let val = (self.0 >> 13usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_fer_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
+        }
+        #[inline(always)]
+        pub const fn end_clr(&self) -> bool {
+            let val = (self.0 >> 16usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_end_clr(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 16usize)) | (((val as u32) & 0x01) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn nack_clr(&self) -> bool {
+            let val = (self.0 >> 19usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_nack_clr(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 19usize)) | (((val as u32) & 0x01) << 19usize);
+        }
+        #[inline(always)]
+        pub const fn arb_clr(&self) -> bool {
+            let val = (self.0 >> 20usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_arb_clr(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 20usize)) | (((val as u32) & 0x01) << 20usize);
+        }
+        #[inline(always)]
+        pub const fn end_en(&self) -> bool {
+            let val = (self.0 >> 24usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_end_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 24usize)) | (((val as u32) & 0x01) << 24usize);
+        }
+        #[inline(always)]
+        pub const fn txf_en(&self) -> bool {
+            let val = (self.0 >> 25usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_txf_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 25usize)) | (((val as u32) & 0x01) << 25usize);
+        }
+        #[inline(always)]
+        pub const fn rxf_en(&self) -> bool {
+            let val = (self.0 >> 26usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_rxf_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 26usize)) | (((val as u32) & 0x01) << 26usize);
+        }
+        #[inline(always)]
+        pub const fn nack_en(&self) -> bool {
+            let val = (self.0 >> 27usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_nack_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 27usize)) | (((val as u32) & 0x01) << 27usize);
+        }
+        #[inline(always)]
+        pub const fn arb_en(&self) -> bool {
+            let val = (self.0 >> 28usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_arb_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 28usize)) | (((val as u32) & 0x01) << 28usize);
+        }
+        #[inline(always)]
+        pub const fn fer_en(&self) -> bool {
+            let val = (self.0 >> 29usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_fer_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 29usize)) | (((val as u32) & 0x01) << 29usize);
         }
     }
-    impl Default for IntFlags {
+    impl Default for IntSts {
         #[inline(always)]
-        fn default() -> IntFlags {
-            IntFlags(0)
+        fn default() -> IntSts {
+            IntSts(0)
         }
     }
     #[repr(transparent)]

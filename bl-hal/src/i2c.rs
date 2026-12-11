@@ -102,15 +102,37 @@ impl<'d, T: Instance> I2c<'d, T, Blocking> {
 
         configure_timing(regs, pclk_hz, config.frequency);
 
-        // Enable status flags; mask hardware interrupts (blocking driver).
-        regs.int_mask().write_value(pac::i2c::regs::IntFlags(0xFF));
-        regs.int_en().write_value(pac::i2c::regs::IntFlags(0x3F));
-        regs.int_clear().write_value(pac::i2c::regs::IntFlags(0x3F));
+        // Enable status flags (bits 24..29), mask hardware IRQs (bits 8..13), clear latched flags.
+        regs.int_sts().write(|w| {
+            w.set_end_mask(true);
+            w.set_txf_mask(true);
+            w.set_rxf_mask(true);
+            w.set_nack_mask(true);
+            w.set_arb_mask(true);
+            w.set_fer_mask(true);
+            w.set_end_clr(true);
+            w.set_nack_clr(true);
+            w.set_arb_clr(true);
+            w.set_end_en(true);
+            w.set_txf_en(true);
+            w.set_rxf_en(true);
+            w.set_nack_en(true);
+            w.set_arb_en(true);
+            w.set_fer_en(true);
+        });
 
         Ok(Self {
             _peri: peri,
             _mode: PhantomData,
         })
+    }
+
+    fn clear_interrupts(regs: pac::i2c::I2c) {
+        regs.int_sts().modify(|w| {
+            w.set_end_clr(true);
+            w.set_nack_clr(true);
+            w.set_arb_clr(true);
+        });
     }
 
     fn clear_and_prepare(&mut self, addr: u8, is_read: bool, len: usize) -> Result<(), Error> {
@@ -123,7 +145,7 @@ impl<'d, T: Instance> I2c<'d, T, Blocking> {
             w.set_tx_fifo_clr(true);
             w.set_rx_fifo_clr(true);
         });
-        regs.int_clear().write_value(pac::i2c::regs::IntFlags(0x3F));
+        Self::clear_interrupts(regs);
         regs.config().modify(|w| {
             w.set_pkt_dir(is_read);
             w.set_slv_addr(u16::from(addr));
@@ -137,14 +159,17 @@ impl<'d, T: Instance> I2c<'d, T, Blocking> {
         let sts = regs.int_sts().read();
         if sts.arb() {
             regs.config().modify(|w| w.set_m_en(false));
+            Self::clear_interrupts(regs);
             return Err(Error::ArbitrationLoss);
         }
         if sts.nack() {
             regs.config().modify(|w| w.set_m_en(false));
+            Self::clear_interrupts(regs);
             return Err(Error::Nack);
         }
         if sts.fer() {
             regs.config().modify(|w| w.set_m_en(false));
+            Self::clear_interrupts(regs);
             return Err(Error::FifoError);
         }
         Ok(())
@@ -159,7 +184,7 @@ impl<'d, T: Instance> I2c<'d, T, Blocking> {
             core::hint::spin_loop();
         }
         regs.config().modify(|w| w.set_m_en(false));
-        regs.int_clear().write_value(pac::i2c::regs::IntFlags(0x3F));
+        Self::clear_interrupts(regs);
         Ok(())
     }
 

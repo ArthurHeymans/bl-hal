@@ -5,23 +5,9 @@ block/I2c:
       byte_offset: 0x00
       fieldset: Config
     - name: int_sts
+      description: Combined 32-bit interrupt status (bits 0..5), mask (8..13), clear (16..21), enable (24..29).
       byte_offset: 0x04
-      bit_size: 8
-      access: Read
-      fieldset: IntFlags
-    - name: int_mask
-      byte_offset: 0x05
-      bit_size: 8
-      fieldset: IntFlags
-    - name: int_clear
-      byte_offset: 0x06
-      bit_size: 8
-      access: Write
-      fieldset: IntFlags
-    - name: int_en
-      byte_offset: 0x07
-      bit_size: 8
-      fieldset: IntFlags
+      fieldset: IntSts
     - name: sub_addr
       byte_offset: 0x08
     - name: bus_busy
@@ -83,8 +69,7 @@ fieldset/Config:
       bit_offset: 28
       bit_size: 4
 
-fieldset/IntFlags:
-  bit_size: 8
+fieldset/IntSts:
   fields:
     - name: end
       bit_offset: 0
@@ -103,6 +88,51 @@ fieldset/IntFlags:
       bit_size: 1
     - name: fer
       bit_offset: 5
+      bit_size: 1
+    - name: end_mask
+      bit_offset: 8
+      bit_size: 1
+    - name: txf_mask
+      bit_offset: 9
+      bit_size: 1
+    - name: rxf_mask
+      bit_offset: 10
+      bit_size: 1
+    - name: nack_mask
+      bit_offset: 11
+      bit_size: 1
+    - name: arb_mask
+      bit_offset: 12
+      bit_size: 1
+    - name: fer_mask
+      bit_offset: 13
+      bit_size: 1
+    - name: end_clr
+      bit_offset: 16
+      bit_size: 1
+    - name: nack_clr
+      bit_offset: 19
+      bit_size: 1
+    - name: arb_clr
+      bit_offset: 20
+      bit_size: 1
+    - name: end_en
+      bit_offset: 24
+      bit_size: 1
+    - name: txf_en
+      bit_offset: 25
+      bit_size: 1
+    - name: rxf_en
+      bit_offset: 26
+      bit_size: 1
+    - name: nack_en
+      bit_offset: 27
+      bit_size: 1
+    - name: arb_en
+      bit_offset: 28
+      bit_size: 1
+    - name: fer_en
+      bit_offset: 29
       bit_size: 1
 
 fieldset/BusBusy:
