@@ -14,6 +14,7 @@ const CLIENT_M154: u8 = 1 << 1;
 
 static ACTIVE_CLIENTS: AtomicU8 = AtomicU8::new(0);
 static RF_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static RF_INITIALIZING: AtomicBool = AtomicBool::new(false);
 static LAST_CAL_LO: AtomicU8 = AtomicU8::new(0);
 static LAST_CAL_HI: AtomicU8 = AtomicU8::new(0);
 static LAST_IDAC_LO: AtomicU8 = AtomicU8::new(0);
@@ -74,37 +75,58 @@ pub(crate) fn acquire(client: RadioClient, pkg: Package) -> Result<RadioLease, R
         RadioClient::M154 => CLIENT_M154,
     };
 
-    let (need_init, clients_after) = critical_section::with(|_| {
-        let prev = ACTIVE_CLIENTS.fetch_or(bit, Ordering::AcqRel);
-        let after = prev | bit;
-        (!RF_INITIALIZED.load(Ordering::Acquire), after)
-    });
-
-    let cal = if need_init {
-        let c = match init_40mhz(pkg) {
-            Ok(c) => c,
-            Err(e) => {
-                ACTIVE_CLIENTS.fetch_and(!bit, Ordering::AcqRel);
-                return Err(e);
+    // Serialize one-time RF initialization across callers so concurrent acquires never race on
+    // calibration registers or observe a half-initialized front-end.
+    loop {
+        let state = critical_section::with(|_| {
+            if RF_INITIALIZED.load(Ordering::Acquire) {
+                ACTIVE_CLIENTS.fetch_or(bit, Ordering::AcqRel);
+                0u8 // already initialized
+            } else if !RF_INITIALIZING.swap(true, Ordering::AcqRel) {
+                1u8 // we own initialization
+            } else {
+                2u8 // another caller is initializing; retry
             }
-        };
-        LAST_CAL_LO.store(c.vco_freq_lo, Ordering::Relaxed);
-        LAST_CAL_HI.store(c.vco_freq_hi, Ordering::Relaxed);
-        LAST_IDAC_LO.store(c.vco_idac_lo, Ordering::Relaxed);
-        LAST_IDAC_HI.store(c.vco_idac_hi, Ordering::Relaxed);
-        RF_INITIALIZED.store(true, Ordering::Release);
-        c
-    } else {
-        CalSummary {
-            vco_freq_lo: LAST_CAL_LO.load(Ordering::Relaxed),
-            vco_freq_hi: LAST_CAL_HI.load(Ordering::Relaxed),
-            vco_idac_lo: LAST_IDAC_LO.load(Ordering::Relaxed),
-            vco_idac_hi: LAST_IDAC_HI.load(Ordering::Relaxed),
+        });
+        match state {
+            0 => break,
+            1 => {
+                let res = init_40mhz(pkg);
+                match res {
+                    Ok(c) => {
+                        LAST_CAL_LO.store(c.vco_freq_lo, Ordering::Relaxed);
+                        LAST_CAL_HI.store(c.vco_freq_hi, Ordering::Relaxed);
+                        LAST_IDAC_LO.store(c.vco_idac_lo, Ordering::Relaxed);
+                        LAST_IDAC_HI.store(c.vco_idac_hi, Ordering::Relaxed);
+                        critical_section::with(|_| {
+                            RF_INITIALIZED.store(true, Ordering::Release);
+                            RF_INITIALIZING.store(false, Ordering::Release);
+                            ACTIVE_CLIENTS.fetch_or(bit, Ordering::AcqRel);
+                        });
+                        break;
+                    }
+                    Err(e) => {
+                        RF_INITIALIZING.store(false, Ordering::Release);
+                        return Err(e);
+                    }
+                }
+            }
+            _ => core::hint::spin_loop(),
         }
+    }
+
+    let cal = CalSummary {
+        vco_freq_lo: LAST_CAL_LO.load(Ordering::Relaxed),
+        vco_freq_hi: LAST_CAL_HI.load(Ordering::Relaxed),
+        vco_idac_lo: LAST_IDAC_LO.load(Ordering::Relaxed),
+        vco_idac_hi: LAST_IDAC_HI.load(Ordering::Relaxed),
     };
 
     critical_section::with(|_| {
-        apply_coex_policy(clients_after);
+        // Re-read current active mask under the lock so concurrent acquire/drop never leaves a
+        // stale coexistence policy applied.
+        let current = ACTIVE_CLIENTS.load(Ordering::Acquire);
+        apply_coex_policy(current);
     });
 
     Ok(RadioLease {

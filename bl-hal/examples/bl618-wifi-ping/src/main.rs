@@ -171,8 +171,7 @@ async fn wifi_main(spawner: Spawner) {
         }
     }
 
-    wifi.enable_irq(Irqs);
-    let driver = WifiNetDriver::new(wifi);
+    let driver = WifiNetDriver::new(wifi, Irqs);
     let config = NetConfig::dhcpv4(DhcpConfig::default());
     let (stack, runner) = embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
     spawner.spawn(net_task(runner).unwrap());

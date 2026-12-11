@@ -476,16 +476,16 @@ impl<'d> Wifi<'d> {
             TX_BUF_LEN,
         )?;
 
-        // 1. Ungate Wi-Fi AHB clock (GLB_CGEN_CFG2 bit 4) and release Wi-Fi reset (GLB_SWRST_CFG0 bit 4).
+        // 1. Acquire shared 40 MHz RF front-end lease before touching Wi-Fi clocks/resets.
+        let rf_lease = rf::acquire(RadioClient::Wifi, crate::efuse::read_package())
+            .map_err(|_| Error::CalibrationFailed)?;
+
+        // 2. Ungate Wi-Fi AHB clock (GLB_CGEN_CFG2 bit 4) and release Wi-Fi reset (GLB_SWRST_CFG0 bit 4).
         rf::mmio_rmw(0x2000_0588, !0x10, 0x10);
         rf::mmio_rmw(0x2000_0540, !0x10, 0x10);
         rf::delay_us(5);
         rf::mmio_rmw(0x2000_0540, !0x10, 0x00);
         rf::delay_us(5);
-
-        // 2. Acquire shared 40 MHz RF front-end lease (runs LO cal, Wi-Fi/BZ power tables, and coex policy).
-        let rf_lease = rf::acquire(RadioClient::Wifi, crate::efuse::read_package())
-            .map_err(|_| Error::CalibrationFailed)?;
 
         // Complete rf_pri_init + modem_init_core tail (RF FSM, Wi-Fi DFE, RF-to-PHY bridge, RC2 timing).
         rf::mmio_rmw(0x2000_1220, 0xF3FF_E61C, 0x0800_0000);
@@ -550,7 +550,8 @@ impl<'d> Wifi<'d> {
         Ok(wifi)
     }
 
-    /// Enable interrupt-driven RX wakeups on CLIC IRQ 70 (`WIFI`) for `embassy-net`.
+    /// Enable interrupt-driven RX wakeups on CLIC IRQ 70 (`WIFI`) via the Wi-Fi INTC
+    /// (`0x2491_0010`/`0x2491_0014`, matching `intc_init` in `libmacsw`).
     pub fn enable_irq(
         &mut self,
         _irq: impl Binding<crate::interrupt::typelevel::WIFI, InterruptHandler>,
@@ -558,6 +559,9 @@ impl<'d> Wifi<'d> {
         pac::WIFI.txrx_int_ack().write_value(0xFFFF_FFFF);
         pac::WIFI.gen_int_ack().write_value(0xFFFF_FFFF);
         pac::WIFI.txrx_int_enable().write_value(0x8001_0000);
+        // Unmask NXMAC TX/RX/GEN lines in Wi-Fi INTC (0x2491_0010/14) so they route to CLIC IRQ 70.
+        rf::mmio_write(0x2491_0010, 0xFF00_0000);
+        rf::mmio_write(0x2491_0014, 0x2010_0500);
         crate::rt::enable_irq(crate::interrupt::typelevel::WIFI::IRQ);
         self.irq_enabled = true;
     }
@@ -629,9 +633,14 @@ impl<'d> Wifi<'d> {
         });
     }
 
-    /// Switch NXMAC back into passive monitor mode (disables all hardware auto-responses and
-    /// accepts all frames).
+    /// Switch NXMAC back into passive monitor mode (disables all hardware auto-responses,
+    /// accepts all frames, and invalidates any active STA association).
     pub fn set_monitor_mode(&mut self) {
+        self.associated = false;
+        #[cfg(feature = "wifi-net")]
+        {
+            self.ccmp = None;
+        }
         self.with_mac_idle(|w| {
             pac::WIFI
                 .mac_cntrl_1()
@@ -1284,23 +1293,27 @@ mod embassy_net_impl {
 
     use embassy_net_driver::{Capabilities, Driver, HardwareAddress, LinkState, RxToken, TxToken};
 
-    use super::{RX_WAKER, Wifi};
+    use super::{InterruptHandler, RX_WAKER, Wifi};
+    use crate::interrupt::typelevel::Binding;
     use crate::pac;
 
-    /// `embassy-net` [`Driver`] adapter wrapping a connected [`Wifi`] station.
+    /// `embassy-net` [`Driver`] adapter wrapping a connected, IRQ-backed [`Wifi`] station.
     pub struct WifiNetDriver<'d> {
         wifi: Wifi<'d>,
         rx_buf: [u8; 1536],
-        rx_len: usize,
     }
 
     impl<'d> WifiNetDriver<'d> {
-        /// Wrap an initialized (and optionally IRQ-enabled) [`Wifi`] driver for `embassy-net`.
-        pub fn new(wifi: Wifi<'d>) -> Self {
+        /// Wrap a [`Wifi`] driver for `embassy-net` and bind CLIC IRQ 70 (`WIFI`) so async
+        /// RX wakeups are guaranteed to be active.
+        pub fn new(
+            mut wifi: Wifi<'d>,
+            irq: impl Binding<crate::interrupt::typelevel::WIFI, InterruptHandler>,
+        ) -> Self {
+            wifi.enable_irq(irq);
             Self {
                 wifi,
                 rx_buf: [0u8; 1536],
-                rx_len: 0,
             }
         }
 
@@ -1363,10 +1376,9 @@ mod embassy_net_impl {
             // both rings are empty.
             for _ in 0..16 {
                 if let Some(len) = self.wifi.poll_rx_ethernet(&mut self.rx_buf) {
-                    self.rx_len = len;
                     return Some((
                         WifiRxToken {
-                            buf: &mut self.rx_buf[..self.rx_len],
+                            buf: &mut self.rx_buf[..len],
                         },
                         WifiTxToken {
                             wifi: &mut self.wifi,
@@ -1379,7 +1391,13 @@ mod embassy_net_impl {
                     break;
                 }
             }
-            if self.wifi.irq_enabled {
+            // If the 16-frame budget was exhausted with frames still queued, schedule an immediate
+            // re-poll so queued packets never stall waiting for another IRQ edge.
+            if self.wifi.rx1.read_wr() != self.wifi.rx1.rd
+                || self.wifi.rx2.read_wr() != self.wifi.rx2.rd
+            {
+                cx.waker().wake_by_ref();
+            } else {
                 pac::WIFI.txrx_int_enable().write_value(0x8001_0000);
             }
             None
@@ -1405,7 +1423,8 @@ mod embassy_net_impl {
 
         fn capabilities(&self) -> Capabilities {
             let mut caps = Capabilities::default();
-            caps.max_transmission_unit = 1500;
+            // Embassy Ethernet MTU includes the 14-byte Ethernet II header (1500 IP + 14).
+            caps.max_transmission_unit = 1514;
             caps.max_burst_size = Some(1);
             caps
         }

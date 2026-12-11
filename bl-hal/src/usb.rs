@@ -187,6 +187,13 @@ fn vdma_start_fifo(fifo: usize, addr: u32, len: u32, is_write: bool) {
     f.ps1().modify(|w| w.set_start(true));
 }
 
+fn vdma_stop_fifo(fifo: usize) {
+    let usb = pac::USB;
+    usb.vdma_fps(fifo).ps1().modify(|w| w.set_start(false));
+    usb.dev_fibc(fifo).modify(|w| w.set_ffrst(true));
+    usb.dev_isg3().write_value(1u32 << (fifo + 1));
+}
+
 /// Interrupt handler for [`Driver`], bound to `USB` (IRQ 37) via [`crate::bind_interrupts!`].
 pub struct InterruptHandler;
 
@@ -592,6 +599,33 @@ impl<D> embassy_usb_driver::Endpoint for Endpoint<'_, D> {
     }
 }
 
+struct FifoVdmaGuard {
+    fifo: usize,
+    armed: bool,
+}
+
+impl FifoVdmaGuard {
+    fn new(fifo: usize) -> Self {
+        Self { fifo, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FifoVdmaGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let bit = 1u32 << self.fifo;
+            critical_section::with(|_| {
+                vdma_stop_fifo(self.fifo);
+                EP_DONE.fetch_and(!bit, Ordering::AcqRel);
+            });
+        }
+    }
+}
+
 impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let fifo = self.info.addr.index() - 1;
@@ -607,9 +641,10 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
         EP_XFER_LEN[fifo].store(mps as u32, Ordering::Release);
         let dma_ptr = uncached_addr(EP_BUFS[fifo].0.get().cast::<u8>()) as u32;
+        let mut guard = FifoVdmaGuard::new(fifo);
         vdma_start_fifo(fifo, dma_ptr, mps as u32, false);
 
-        poll_fn(|cx| {
+        let res = poll_fn(|cx| {
             EP_WAKERS[fifo].register(cx.waker());
             if (EP_ENABLED.load(Ordering::Acquire) & bit) == 0 {
                 return Poll::Ready(Err(EndpointError::Disabled));
@@ -622,7 +657,11 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
             }
             Poll::Pending
         })
-        .await
+        .await;
+        if res.is_ok() {
+            guard.disarm();
+        }
+        res
     }
 }
 
@@ -638,6 +677,7 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
         }
 
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
+        let mut guard = FifoVdmaGuard::new(fifo);
         if buf.is_empty() {
             pac::USB.dev_inmps(fifo).modify(|w| w.set_tx0byte(true));
         } else {
@@ -646,7 +686,7 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
             vdma_start_fifo(fifo, dma_ptr, buf.len() as u32, true);
         }
 
-        poll_fn(|cx| {
+        let res = poll_fn(|cx| {
             EP_WAKERS[fifo].register(cx.waker());
             if (EP_ENABLED.load(Ordering::Acquire) & bit) == 0 {
                 return Poll::Ready(Err(EndpointError::Disabled));
@@ -656,7 +696,11 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
             }
             Poll::Pending
         })
-        .await
+        .await;
+        if res.is_ok() {
+            guard.disarm();
+        }
+        res
     }
 }
 

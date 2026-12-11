@@ -67,14 +67,27 @@ pub fn init(config: Config) -> Peripherals {
     #[cfg(target_arch = "riscv32")]
     riscv::interrupt::disable();
 
-    let _clocks = clocks::init(config.clocks);
+    let clocks = clocks::init(config.clocks);
+
+    // Always configure E907 MTIME to tick at 1 MHz so microsecond delays and radio timeouts
+    // work even when `time-driver-mtime` is disabled.
+    let mtime_div = clocks.xclk_hz / 1_000_000;
+    if (1..=1024).contains(&mtime_div) {
+        pac::MCU_MISC.e907_rtc().modify(|w| w.set_en(false));
+        pac::MCU_MISC.e907_rtc().modify(|w| {
+            w.set_rst(false);
+            w.set_src_mcu_clk(false);
+            w.set_div((mtime_div - 1) as u16);
+            w.set_en(true);
+        });
+    }
 
     unsafe {
         rt::init_clic();
     }
 
     #[cfg(feature = "time-driver-mtime")]
-    time_driver::init(_clocks.xclk_hz);
+    time_driver::init(clocks.xclk_hz);
 
     #[cfg(target_arch = "riscv32")]
     unsafe {
