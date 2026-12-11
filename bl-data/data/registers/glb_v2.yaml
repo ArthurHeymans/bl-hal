@@ -151,6 +151,9 @@ fieldset/ParamCfg0:
 fieldset/CgenCfg1:
   description: Clock generation gate 1.
   fields:
+    - name: dma
+      bit_offset: 12
+      bit_size: 1
     - name: spi
       bit_offset: 18
       bit_size: 1

@@ -1,0 +1,194 @@
+block/Dma:
+  description: Direct Memory Access controller (DMA v2, BL616/BL618, 4 channels).
+  items:
+    - name: int_status
+      byte_offset: 0x00
+      access: Read
+    - name: int_tc_status
+      byte_offset: 0x04
+      access: Read
+    - name: int_tc_clear
+      byte_offset: 0x08
+      access: Write
+    - name: int_err_status
+      byte_offset: 0x0c
+      access: Read
+    - name: int_err_clear
+      byte_offset: 0x10
+      access: Write
+    - name: raw_int_tc_status
+      byte_offset: 0x14
+      access: Read
+    - name: raw_int_err_status
+      byte_offset: 0x18
+      access: Read
+    - name: enbld_chns
+      byte_offset: 0x1c
+      access: Read
+    - name: soft_breq
+      byte_offset: 0x20
+    - name: soft_sreq
+      byte_offset: 0x24
+    - name: soft_lbreq
+      byte_offset: 0x28
+    - name: soft_lsreq
+      byte_offset: 0x2c
+    - name: top_config
+      byte_offset: 0x30
+      fieldset: TopConfig
+    - name: sync
+      byte_offset: 0x34
+    - name: ch
+      description: Per-channel control and LLI registers (CH0..CH3).
+      byte_offset: 0x100
+      array:
+        len: 4
+        stride: 0x100
+      block: Channel
+
+block/Channel:
+  description: DMA channel register bank.
+  items:
+    - name: src_addr
+      byte_offset: 0x00
+    - name: dst_addr
+      byte_offset: 0x04
+    - name: lli
+      byte_offset: 0x08
+    - name: control
+      byte_offset: 0x0c
+      fieldset: Control
+    - name: config
+      byte_offset: 0x10
+      fieldset: Config
+
+fieldset/TopConfig:
+  fields:
+    - name: e
+      description: Global DMA controller enable.
+      bit_offset: 0
+      bit_size: 1
+    - name: m
+      description: AHB master endianness (0 = little-endian).
+      bit_offset: 1
+      bit_size: 1
+
+fieldset/Control:
+  fields:
+    - name: transfer_size
+      bit_offset: 0
+      bit_size: 12
+    - name: sbsize
+      bit_offset: 12
+      bit_size: 2
+      enum: BurstSize
+    - name: dst_min_mode
+      bit_offset: 14
+      bit_size: 1
+    - name: dbsize
+      bit_offset: 15
+      bit_size: 2
+      enum: BurstSize
+    - name: dst_add_mode
+      bit_offset: 17
+      bit_size: 1
+    - name: swidth
+      bit_offset: 18
+      bit_size: 2
+      enum: DataWidth
+    - name: dwidth
+      bit_offset: 21
+      bit_size: 2
+      enum: DataWidth
+    - name: fix_cnt
+      bit_offset: 23
+      bit_size: 3
+    - name: si
+      description: Source address increment enable.
+      bit_offset: 26
+      bit_size: 1
+    - name: di
+      description: Destination address increment enable.
+      bit_offset: 27
+      bit_size: 1
+    - name: prot
+      bit_offset: 28
+      bit_size: 3
+    - name: i
+      description: Terminal count interrupt enable for this transfer/LLI node.
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/Config:
+  fields:
+    - name: e
+      description: Channel enable.
+      bit_offset: 0
+      bit_size: 1
+    - name: src_peripheral
+      bit_offset: 1
+      bit_size: 5
+    - name: dst_peripheral
+      bit_offset: 6
+      bit_size: 5
+    - name: flow_cntrl
+      bit_offset: 11
+      bit_size: 3
+      enum: Direction
+    - name: ie
+      description: Interrupt error mask (1 = masked, 0 = unmasked).
+      bit_offset: 14
+      bit_size: 1
+    - name: itc
+      description: Terminal count interrupt mask (1 = masked, 0 = unmasked).
+      bit_offset: 15
+      bit_size: 1
+    - name: l
+      description: Bus lock.
+      bit_offset: 16
+      bit_size: 1
+    - name: a
+      description: Active (FIFO has data).
+      bit_offset: 17
+      bit_size: 1
+    - name: h
+      description: Halt DMA requests.
+      bit_offset: 18
+      bit_size: 1
+    - name: lli_counter
+      bit_offset: 20
+      bit_size: 10
+
+enum/BurstSize:
+  bit_size: 2
+  variants:
+    - name: INCR1
+      value: 0
+    - name: INCR4
+      value: 1
+    - name: INCR8
+      value: 2
+    - name: INCR16
+      value: 3
+
+enum/DataWidth:
+  bit_size: 2
+  variants:
+    - name: BITS8
+      value: 0
+    - name: BITS16
+      value: 1
+    - name: BITS32
+      value: 2
+
+enum/Direction:
+  bit_size: 3
+  variants:
+    - name: MEM_TO_MEM
+      value: 0
+    - name: MEM_TO_PERIPH
+      value: 1
+    - name: PERIPH_TO_MEM
+      value: 2
+    - name: PERIPH_TO_PERIPH
+      value: 3

@@ -66,6 +66,7 @@ pub enum Interrupt {
     MAC_INT_PROT_TRIGGER = 78,
     WIFI_IPC = 79,
 }
+pub use crate::registers::dma_v2 as dma;
 pub use crate::registers::glb_v2 as glb;
 pub use crate::registers::hbn_v2 as hbn;
 pub use crate::registers::i2c_v2 as i2c;
@@ -81,3 +82,4 @@ pub const UART1: uart::Uart = unsafe { uart::Uart::from_ptr(0x2000a100 as *mut (
 pub const SPI0: spi::Spi = unsafe { spi::Spi::from_ptr(0x2000a200 as *mut ()) };
 pub const I2C0: i2c::I2c = unsafe { i2c::I2c::from_ptr(0x2000a300 as *mut ()) };
 pub const I2C1: i2c::I2c = unsafe { i2c::I2c::from_ptr(0x2000a900 as *mut ()) };
+pub const DMA0: dma::Dma = unsafe { dma::Dma::from_ptr(0x2000c000 as *mut ()) };

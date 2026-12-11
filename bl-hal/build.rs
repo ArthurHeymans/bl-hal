@@ -56,11 +56,15 @@ fn main() {
         println!("cargo:rustc-cfg=peri_{}", p.name.to_ascii_lowercase());
     }
 
-    // Build singleton list: user-facing peripherals + bonded GPIO pins + UART mux slots.
+    // Build singleton list: user-facing peripherals + DMA channels + bonded GPIO pins + UART mux slots.
     // System control blocks (GLB, HBN, MCU_MISC) are owned internally by the HAL.
     let mut singletons: Vec<String> = Vec::new();
     for p in METADATA.peripherals {
-        if !matches!(p.kind, "glb" | "hbn" | "mcu_misc") {
+        if p.kind == "dma" {
+            for ch in 0..4u8 {
+                singletons.push(format!("{}_CH{ch}", p.name));
+            }
+        } else if !matches!(p.kind, "glb" | "hbn" | "mcu_misc") {
             singletons.push(p.name.to_string());
         }
     }
@@ -217,6 +221,18 @@ fn main() {
                     type Interrupt = crate::interrupt::typelevel::#irq_ident;
                 }
             });
+        } else if p.kind == "dma" {
+            for ch in 0..4u8 {
+                let ch_ident = format_ident!("{}_CH{ch}", p.name);
+                peri_impls.extend(quote! {
+                    impl crate::dma::SealedChannel for peripherals::#ch_ident {
+                        fn number(&self) -> u8 {
+                            #ch
+                        }
+                    }
+                    impl crate::dma::Channel for peripherals::#ch_ident {}
+                });
+            }
         }
     }
 

@@ -370,5 +370,16 @@ pub const METADATA: Metadata = Metadata {
                 interrupt: "I2C1",
             }],
         },
+        Peripheral {
+            name: "DMA0",
+            address: 0x2000c000,
+            kind: "dma",
+            version: "v2",
+            block: "Dma",
+            interrupts: &[PeripheralInterrupt {
+                signal: "ALL",
+                interrupt: "DMA0_ALL",
+            }],
+        },
     ],
 };

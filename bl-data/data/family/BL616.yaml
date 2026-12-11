@@ -67,3 +67,11 @@ peripherals:
     interrupts:
       - signal: GLOBAL
         interrupt: I2C1
+  - name: DMA0
+    address: 0x2000c000
+    kind: dma
+    version: v2
+    block: Dma
+    interrupts:
+      - signal: ALL
+        interrupt: DMA0_ALL

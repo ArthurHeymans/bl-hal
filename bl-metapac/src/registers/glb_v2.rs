@@ -116,6 +116,15 @@ pub mod regs {
     pub struct CgenCfg1(pub u32);
     impl CgenCfg1 {
         #[inline(always)]
+        pub const fn dma(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dma(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
         pub const fn spi(&self) -> bool {
             let val = (self.0 >> 18usize) & 0x01;
             val != 0

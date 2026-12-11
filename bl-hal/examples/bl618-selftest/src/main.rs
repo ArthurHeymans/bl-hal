@@ -4,6 +4,7 @@
 use core::fmt::Write as _;
 
 use bl_hal::bind_interrupts;
+use bl_hal::dma::{self, DmaChannel};
 use bl_hal::exti::{self, ExtiInput};
 use bl_hal::gpio::{Input, Level, Output, Pull};
 use bl_hal::i2c::{self, I2c};
@@ -24,6 +25,7 @@ bind_interrupts!(struct Irqs {
     I2C0 => i2c::InterruptHandler<peripherals::I2C0>;
     SPI0 => spi::InterruptHandler<peripherals::SPI0>;
     GPIO_INT0 => exti::InterruptHandler;
+    DMA0_ALL => dma::InterruptHandler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -72,6 +74,26 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         back,
         rd_res,
         if i2c_pass { "PASS" } else { "FAIL" }
+    );
+    let _ = console.write_all(line.as_bytes()).await;
+    let _ = console.flush().await;
+
+    // 1b. DMA0 mem-to-mem test (blocking + async via DMA0_ALL IRQ 31)
+    let mut dma0 = DmaChannel::new(p.DMA0_CH0, Irqs);
+    let src_u8: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+    let mut dst_blocking = [0u8; 32];
+    let mut dst_async = [0u8; 32];
+    let dma_blk = dma0.blocking_memcpy(&src_u8, &mut dst_blocking);
+    let dma_async = dma0.memcpy(&src_u8, &mut dst_async).await;
+    let dma_pass =
+        dma_blk.is_ok() && dma_async.is_ok() && dst_blocking == src_u8 && dst_async == src_u8;
+    line.clear();
+    let _ = writeln!(
+        line,
+        "[1b] DMA0_CH0 memcpy (32B blk={:?} async={:?}): {}\r",
+        dma_blk,
+        dma_async,
+        if dma_pass { "PASS" } else { "FAIL" }
     );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;

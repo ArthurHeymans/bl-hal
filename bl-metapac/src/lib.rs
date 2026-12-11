@@ -3,6 +3,7 @@
 #![allow(unused)]
 pub mod common;
 pub mod registers {
+    pub mod dma_v2;
     pub mod glb_v2;
     pub mod hbn_v2;
     pub mod i2c_v2;
