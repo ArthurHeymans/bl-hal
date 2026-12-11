@@ -703,6 +703,15 @@ impl<T: Instance, M: Mode> Uart<'_, T, M> {
         self.tx.write_dma(dma, buf).await
     }
 
+    /// Blocking transmit of `buf` using a DMA channel.
+    pub fn blocking_write_dma<DM: Mode>(
+        &mut self,
+        dma: &mut DmaChannel<'_, DM>,
+        buf: &[u8],
+    ) -> Result<(), Error> {
+        self.tx.blocking_write_dma(dma, buf)
+    }
+
     /// Asynchronously receive `buf.len()` bytes using a DMA channel.
     pub async fn read_exact_dma(
         &mut self,
@@ -710,6 +719,15 @@ impl<T: Instance, M: Mode> Uart<'_, T, M> {
         buf: &mut [u8],
     ) -> Result<(), Error> {
         self.rx.read_exact_dma(dma, buf).await
+    }
+
+    /// Blocking receive of `buf.len()` bytes using a DMA channel.
+    pub fn blocking_read_exact_dma<DM: Mode>(
+        &mut self,
+        dma: &mut DmaChannel<'_, DM>,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
+        self.rx.blocking_read_exact_dma(dma, buf)
     }
 }
 

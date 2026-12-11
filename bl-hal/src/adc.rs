@@ -44,9 +44,9 @@ pub enum Channel {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Resolution {
-    #[default]
     Bits12 = 0,
     Bits14 = 2,
+    #[default]
     Bits16 = 4,
 }
 
@@ -134,28 +134,44 @@ impl Handler<GPADC_DMA> for InterruptHandler {
 }
 
 #[inline]
-fn short_delay(iters: u32) {
-    for _ in 0..iters {
-        core::hint::spin_loop();
+fn delay_us(us: u64) {
+    #[cfg(feature = "time-driver-mtime")]
+    {
+        let ticks = us
+            .saturating_mul(embassy_time_driver::TICK_HZ / 1_000_000)
+            .max(1);
+        let target = embassy_time_driver::now().saturating_add(ticks);
+        while embassy_time_driver::now() < target {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(not(feature = "time-driver-mtime"))]
+    {
+        for _ in 0..us.saturating_mul(40) {
+            core::hint::spin_loop();
+        }
     }
 }
 
-fn pulse_clear_gpip_flags() {
+fn pulse_clear_gpip_flags(clear_fifo: bool) {
     let cfg = pac::GPIP.gpadc_config();
     cfg.modify(|w| {
         w.set_rdy_clr(false);
         w.set_fifo_overrun_clr(false);
         w.set_fifo_underrun_clr(false);
+        w.set_fifo_clr(false);
     });
     cfg.modify(|w| {
         w.set_rdy_clr(true);
         w.set_fifo_overrun_clr(true);
         w.set_fifo_underrun_clr(true);
+        w.set_fifo_clr(clear_fifo);
     });
     cfg.modify(|w| {
         w.set_rdy_clr(false);
         w.set_fifo_overrun_clr(false);
         w.set_fifo_underrun_clr(false);
+        w.set_fifo_clr(false);
     });
 }
 
@@ -198,6 +214,7 @@ impl Drop for CancelGuard {
 pub struct Adc<'d, M: Mode = Blocking> {
     _peri: Peri<'d, GPADC>,
     config: Config,
+    gnd_offset_raw16: u16,
     _mode: PhantomData<M>,
 }
 
@@ -245,7 +262,7 @@ impl<'d> Adc<'d, Async> {
 
         let raw = pac::GPIP.gpadc_dma_rdata().read();
         pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
-        pulse_clear_gpip_flags();
+        pulse_clear_gpip_flags(false);
         guard.disarm();
         Ok(self.scale_raw(raw))
     }
@@ -266,8 +283,11 @@ impl<'d> Adc<'d, Async> {
         }
         pac::GPADC.config2().modify(|w| w.set_vbat_en(true));
         let _guard = VbatGuard;
-        // Discard first settling sample.
-        let _ = self.read_raw(Channel::VbatHalf).await?;
+        delay_us(1_000);
+        // Discard settling samples after enabling internal VBAT/2 divider.
+        for _ in 0..4 {
+            let _ = self.read_raw(Channel::VbatHalf).await?;
+        }
         let code = self.read_raw(Channel::VbatHalf).await?;
         Ok(self.code_to_mv(code).saturating_mul(2))
     }
@@ -281,7 +301,7 @@ impl<'d, M: Mode> Adc<'d, M> {
         adc.cmd().modify(|w| w.set_global_en(false));
         adc.cmd().modify(|w| w.set_global_en(true));
         adc.cmd().modify(|w| w.set_soft_rst(true));
-        short_delay(32);
+        delay_us(10);
         adc.cmd().modify(|w| w.set_soft_rst(false));
 
         adc.config1().write(|w| {
@@ -292,7 +312,7 @@ impl<'d, M: Mode> Adc<'d, M> {
             w.set_cont_conv_en(false);
             w.set_scan_en(false);
         });
-        short_delay(32);
+        delay_us(10);
 
         adc.config2().write(|w| {
             w.set_dly_sel(2);
@@ -318,15 +338,33 @@ impl<'d, M: Mode> Adc<'d, M> {
             w.set_fifo_overrun_mask(true);
             w.set_fifo_underrun_mask(true);
             w.set_fifo_thl(0);
-            w.set_fifo_clr(true);
         });
-        pulse_clear_gpip_flags();
+        pulse_clear_gpip_flags(true);
 
-        Self {
+        // Allow internal bandgap, VCM, and PGA decoupling caps to settle after global_en.
+        delay_us(10_000);
+
+        let mut this = Self {
             _peri: peri,
             config,
+            gnd_offset_raw16: 0,
             _mode: PhantomData,
+        };
+        // Calibrate single-ended GND offset (os1) matching bouffalo_sdk bflb_update_adc_trim.
+        let mut sum = 0u32;
+        let mut count = 0u32;
+        for i in 0..10 {
+            if let Ok(raw16) = this.blocking_read_raw16(Channel::Gnd)
+                && i >= 5
+            {
+                sum += u32::from(raw16);
+                count += 1;
+            }
         }
+        if let Some(avg) = sum.checked_div(count) {
+            this.gnd_offset_raw16 = avg as u16;
+        }
+        this
     }
 
     fn start_single(&self, channel: Channel) {
@@ -336,15 +374,16 @@ impl<'d, M: Mode> Adc<'d, M> {
             w.set_pos_sel(channel as u8);
             w.set_neg_sel(Channel::Gnd as u8);
         });
-        pac::GPIP.gpadc_config().modify(|w| w.set_fifo_clr(true));
-        pulse_clear_gpip_flags();
-        short_delay(200);
+        pulse_clear_gpip_flags(true);
+        delay_us(100);
         adc.cmd().modify(|w| w.set_conv_start(true));
     }
 
     #[inline]
     fn scale_raw(&self, raw: u32) -> u16 {
-        let v = ((raw & 0xffff) >> self.config.resolution.shift()) as u16;
+        let raw16 = (raw & 0xffff) as u16;
+        let cal = raw16.saturating_sub(self.gnd_offset_raw16);
+        let v = (u32::from(cal) >> self.config.resolution.shift()) as u16;
         v.min(self.config.resolution.max_code())
     }
 
@@ -354,8 +393,7 @@ impl<'d, M: Mode> Adc<'d, M> {
             / self.config.resolution.full_scale_div()) as u16
     }
 
-    /// Blocking single-shot conversion returning the scaled raw code.
-    pub fn blocking_read_raw(&mut self, channel: Channel) -> Result<u16, Error> {
+    fn blocking_read_raw16(&mut self, channel: Channel) -> Result<u16, Error> {
         self.start_single(channel);
         let mut spins = 0u32;
         while pac::GPIP.gpadc_config().read().fifo_data_count() == 0 {
@@ -368,8 +406,14 @@ impl<'d, M: Mode> Adc<'d, M> {
         }
         let raw = pac::GPIP.gpadc_dma_rdata().read();
         pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
-        pulse_clear_gpip_flags();
-        Ok(self.scale_raw(raw))
+        pulse_clear_gpip_flags(false);
+        Ok((raw & 0xffff) as u16)
+    }
+
+    /// Blocking single-shot conversion returning the scaled raw code.
+    pub fn blocking_read_raw(&mut self, channel: Channel) -> Result<u16, Error> {
+        let raw16 = self.blocking_read_raw16(channel)?;
+        Ok(self.scale_raw(u32::from(raw16)))
     }
 
     /// Blocking single-shot conversion returning millivolts.
@@ -381,7 +425,10 @@ impl<'d, M: Mode> Adc<'d, M> {
     /// Blocking measurement of the internal VBAT supply rail in millivolts (via VBAT/2 divider).
     pub fn blocking_read_vbat_mv(&mut self) -> Result<u16, Error> {
         pac::GPADC.config2().modify(|w| w.set_vbat_en(true));
-        let _ = self.blocking_read_raw(Channel::VbatHalf);
+        delay_us(1_000);
+        for _ in 0..4 {
+            let _ = self.blocking_read_raw(Channel::VbatHalf);
+        }
         let res = self.blocking_read_raw(Channel::VbatHalf);
         pac::GPADC.config2().modify(|w| w.set_vbat_en(false));
         res.map(|code| self.code_to_mv(code).saturating_mul(2))

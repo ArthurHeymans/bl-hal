@@ -15,7 +15,28 @@ use crate::{Peri, PeripheralType};
 
 const NUM_CHANNELS: usize = 4;
 const MAX_TRANSFER_WORDS: usize = 4095;
-const TIMEOUT_SPINS: u32 = 4_000_000;
+const MEMCPY_TIMEOUT_SPINS: u32 = 4_000_000;
+const STOP_WAIT_SPINS: u32 = 100_000;
+
+/// Order normal memory writes before MMIO DMA trigger (`fence w,o`).
+#[inline]
+fn fence_before_dma() {
+    compiler_fence(Ordering::SeqCst);
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
+    }
+}
+
+/// Order DMA completion / MMIO status reads before reading destination memory (`fence i,r`).
+#[inline]
+fn fence_after_dma() {
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        core::arch::asm!("fence i, r", options(nostack, preserves_flags));
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 static ACTIVE_MASK: AtomicU32 = AtomicU32::new(0);
 static ERROR_MASK: AtomicU32 = AtomicU32::new(0);
@@ -143,11 +164,19 @@ fn stop_and_clear(ch: usize) {
         w.set_itc(true);
         w.set_ie(true);
     });
+    // Wait until the PL080 channel drains any in-flight AHB burst before returning
+    // so dropped/reused caller buffers cannot be written after cancellation.
+    for _ in 0..STOP_WAIT_SPINS {
+        if (dma.enbld_chns().read() & bit) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
     dma.int_tc_clear().write_value(bit);
     dma.int_err_clear().write_value(bit);
     ACTIVE_MASK.fetch_and(!bit, Ordering::AcqRel);
     ERROR_MASK.fetch_and(!bit, Ordering::AcqRel);
-    compiler_fence(Ordering::SeqCst);
+    fence_after_dma();
 }
 
 struct TransferConfig {
@@ -194,7 +223,7 @@ fn launch_chunk(ch: usize, cfg: &TransferConfig, async_irq: bool) {
     if async_irq {
         ACTIVE_MASK.fetch_or(bit, Ordering::Release);
     }
-    compiler_fence(Ordering::SeqCst);
+    fence_before_dma();
     c.config().modify(|w| w.set_e(true));
 }
 
@@ -278,7 +307,7 @@ impl<'d> DmaChannel<'d, Async> {
         })
         .await;
 
-        compiler_fence(Ordering::SeqCst);
+        fence_after_dma();
         let had_err = (ERROR_MASK.fetch_and(!bit, Ordering::AcqRel) & bit) != 0;
         guard.disarm();
         if had_err {
@@ -411,7 +440,11 @@ impl<'d> DmaChannel<'d, Async> {
 }
 
 impl<M: Mode> DmaChannel<'_, M> {
-    fn run_chunk_blocking(&mut self, cfg: &TransferConfig) -> Result<(), Error> {
+    fn run_chunk_blocking(
+        &mut self,
+        cfg: &TransferConfig,
+        timeout_spins: Option<u32>,
+    ) -> Result<(), Error> {
         let ch = usize::from(self.ch);
         let bit = 1u32 << ch;
         let dma = pac::DMA0;
@@ -425,19 +458,23 @@ impl<M: Mode> DmaChannel<'_, M> {
             }
             if (dma.raw_int_tc_status().read() & bit) != 0 {
                 dma.int_tc_clear().write_value(bit);
-                compiler_fence(Ordering::SeqCst);
+                fence_after_dma();
                 return Ok(());
             }
-            spins += 1;
-            if spins >= TIMEOUT_SPINS {
-                stop_and_clear(ch);
-                return Err(Error::Timeout);
+            if let Some(limit) = timeout_spins {
+                spins += 1;
+                if spins >= limit {
+                    stop_and_clear(ch);
+                    return Err(Error::Timeout);
+                }
             }
             core::hint::spin_loop();
         }
     }
 
     /// Blocking memory-to-memory DMA copy.
+    ///
+    /// Assumes D-cache is disabled or buffers reside in non-cacheable memory.
     pub fn blocking_memcpy<T: Word>(&mut self, src: &[T], dst: &mut [T]) -> Result<(), Error> {
         if src.len() != dst.len() {
             return Err(Error::LengthMismatch);
@@ -456,13 +493,15 @@ impl<M: Mode> DmaChannel<'_, M> {
                 src_req: None,
                 dst_req: None,
             };
-            self.run_chunk_blocking(&cfg)?;
+            self.run_chunk_blocking(&cfg, Some(MEMCPY_TIMEOUT_SPINS))?;
             offset += chunk;
         }
         Ok(())
     }
 
     /// Blocking memory-to-peripheral DMA transfer.
+    ///
+    /// Waits for peripheral-paced completion without an arbitrary spin timeout.
     ///
     /// # Safety
     /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
@@ -487,13 +526,15 @@ impl<M: Mode> DmaChannel<'_, M> {
                 src_req: None,
                 dst_req: Some(req),
             };
-            self.run_chunk_blocking(&cfg)?;
+            self.run_chunk_blocking(&cfg, None)?;
             offset += chunk;
         }
         Ok(())
     }
 
     /// Blocking peripheral-to-memory DMA transfer.
+    ///
+    /// Waits for peripheral-paced completion without an arbitrary spin timeout.
     ///
     /// # Safety
     /// `periph_addr` must be a valid peripheral RX FIFO register matching `req` and `T::WIDTH`,
@@ -518,7 +559,7 @@ impl<M: Mode> DmaChannel<'_, M> {
                 src_req: Some(req),
                 dst_req: None,
             };
-            self.run_chunk_blocking(&cfg)?;
+            self.run_chunk_blocking(&cfg, None)?;
             offset += chunk;
         }
         Ok(())

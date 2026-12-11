@@ -180,6 +180,24 @@ impl Drop for CancelGuard {
     }
 }
 
+struct SpiDmaGuard {
+    regs: pac::spi::Spi,
+    rx_enabled: bool,
+}
+
+impl Drop for SpiDmaGuard {
+    fn drop(&mut self) {
+        self.regs.fifo_config_0().modify(|w| {
+            w.set_dma_tx_en(false);
+            if self.rx_enabled {
+                w.set_dma_rx_en(false);
+                w.set_tx_fifo_clr(true);
+            }
+            w.set_rx_fifo_clr(true);
+        });
+    }
+}
+
 /// SPI master bus driver, parameterized by [`Blocking`] or [`Async`] mode.
 pub struct Spi<'d, T: Instance, M: Mode = Blocking> {
     _peri: Peri<'d, T>,
@@ -529,7 +547,9 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
 
     async fn wait_bus_idle_async(regs: pac::spi::Spi) -> Result<(), Error> {
         let mut spins = 0u32;
-        while regs.bus_busy().read().busy() {
+        while usize::from(regs.fifo_config_1().read().tx_fifo_cnt()) < SPI_FIFO_DEPTH
+            || regs.bus_busy().read().busy()
+        {
             spins += 1;
             if spins >= TIMEOUT_SPINS {
                 return Err(Error::Timeout);
@@ -554,24 +574,16 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
             return Ok(());
         }
         let regs = T::regs();
-        struct SpiDmaGuard(pac::spi::Spi);
-        impl Drop for SpiDmaGuard {
-            fn drop(&mut self) {
-                self.0.fifo_config_0().modify(|w| {
-                    w.set_dma_tx_en(false);
-                    w.set_dma_rx_en(false);
-                    w.set_tx_fifo_clr(true);
-                    w.set_rx_fifo_clr(true);
-                });
-            }
-        }
         regs.fifo_config_0().modify(|w| {
             w.set_tx_fifo_clr(true);
             w.set_rx_fifo_clr(true);
             w.set_dma_tx_en(true);
             w.set_dma_rx_en(true);
         });
-        let _guard = SpiDmaGuard(regs);
+        let _guard = SpiDmaGuard {
+            regs,
+            rx_enabled: true,
+        };
 
         let rx_fut = unsafe {
             rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), read)
@@ -595,21 +607,15 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
             return Ok(());
         }
         let regs = T::regs();
-        struct SpiTxDmaGuard(pac::spi::Spi);
-        impl Drop for SpiTxDmaGuard {
-            fn drop(&mut self) {
-                self.0.fifo_config_0().modify(|w| {
-                    w.set_dma_tx_en(false);
-                    w.set_rx_fifo_clr(true);
-                });
-            }
-        }
         regs.fifo_config_0().modify(|w| {
             w.set_tx_fifo_clr(true);
             w.set_rx_fifo_clr(true);
             w.set_dma_tx_en(true);
         });
-        let _guard = SpiTxDmaGuard(regs);
+        let _guard = SpiDmaGuard {
+            regs,
+            rx_enabled: false,
+        };
         unsafe {
             tx_dma
                 .write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), words)
@@ -630,24 +636,16 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
             return Ok(());
         }
         let regs = T::regs();
-        struct SpiDmaGuard(pac::spi::Spi);
-        impl Drop for SpiDmaGuard {
-            fn drop(&mut self) {
-                self.0.fifo_config_0().modify(|w| {
-                    w.set_dma_tx_en(false);
-                    w.set_dma_rx_en(false);
-                    w.set_tx_fifo_clr(true);
-                    w.set_rx_fifo_clr(true);
-                });
-            }
-        }
         regs.fifo_config_0().modify(|w| {
             w.set_tx_fifo_clr(true);
             w.set_rx_fifo_clr(true);
             w.set_dma_tx_en(true);
             w.set_dma_rx_en(true);
         });
-        let _guard = SpiDmaGuard(regs);
+        let _guard = SpiDmaGuard {
+            regs,
+            rx_enabled: true,
+        };
 
         let len = read.len();
         let dummy: u8 = 0xFF;

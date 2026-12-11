@@ -158,18 +158,20 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         }
     }
 
-    // 1e. GPADC blocking (GND) + async (VBAT via GPADC_DMA IRQ 41)
+    // 1e. GPADC blocking (GND, Vref) + async (VBAT via GPADC_DMA IRQ 41)
     {
         let mut adc0 = Adc::new(p.GPADC, Irqs, adc::Config::default());
         let gnd_mv = adc0.blocking_read_mv(AdcChannel::Gnd);
+        let vref_mv = adc0.blocking_read_mv(AdcChannel::Vref);
         let vbat_mv = adc0.read_vbat_mv().await;
         let adc_pass = matches!(gnd_mv, Ok(g) if g < 200)
             && matches!(vbat_mv, Ok(v) if (2500..=3800).contains(&v));
         line.clear();
         let _ = writeln!(
             line,
-            "[1e] GPADC (blk GND={:?}mV, async VBAT={:?}mV): {}\r",
+            "[1e] GPADC (blk GND={:?}mV VREF={:?}mV, async VBAT={:?}mV): {}\r",
             gnd_mv,
+            vref_mv,
             vbat_mv,
             if adc_pass { "PASS" } else { "FAIL" }
         );
