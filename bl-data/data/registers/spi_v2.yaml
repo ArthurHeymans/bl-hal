@@ -5,7 +5,9 @@ block/Spi:
       byte_offset: 0x00
       fieldset: Config
     - name: int_sts
+      description: Combined 32-bit interrupt status (bits 0..5), mask (8..13), clear (16, 19..20), enable (24..29).
       byte_offset: 0x04
+      fieldset: IntSts
     - name: bus_busy
       byte_offset: 0x08
       access: Read
@@ -63,6 +65,72 @@ fieldset/Config:
       bit_size: 1
     - name: m_cont_en
       bit_offset: 9
+      bit_size: 1
+
+fieldset/IntSts:
+  fields:
+    - name: end
+      bit_offset: 0
+      bit_size: 1
+    - name: txf
+      bit_offset: 1
+      bit_size: 1
+    - name: rxf
+      bit_offset: 2
+      bit_size: 1
+    - name: sto
+      bit_offset: 3
+      bit_size: 1
+    - name: txu
+      bit_offset: 4
+      bit_size: 1
+    - name: fer
+      bit_offset: 5
+      bit_size: 1
+    - name: end_mask
+      bit_offset: 8
+      bit_size: 1
+    - name: txf_mask
+      bit_offset: 9
+      bit_size: 1
+    - name: rxf_mask
+      bit_offset: 10
+      bit_size: 1
+    - name: sto_mask
+      bit_offset: 11
+      bit_size: 1
+    - name: txu_mask
+      bit_offset: 12
+      bit_size: 1
+    - name: fer_mask
+      bit_offset: 13
+      bit_size: 1
+    - name: end_clr
+      bit_offset: 16
+      bit_size: 1
+    - name: sto_clr
+      bit_offset: 19
+      bit_size: 1
+    - name: txu_clr
+      bit_offset: 20
+      bit_size: 1
+    - name: end_en
+      bit_offset: 24
+      bit_size: 1
+    - name: txf_en
+      bit_offset: 25
+      bit_size: 1
+    - name: rxf_en
+      bit_offset: 26
+      bit_size: 1
+    - name: sto_en
+      bit_offset: 27
+      bit_size: 1
+    - name: txu_en
+      bit_offset: 28
+      bit_size: 1
+    - name: fer_en
+      bit_offset: 29
       bit_size: 1
 
 fieldset/BusBusy:

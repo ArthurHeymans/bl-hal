@@ -160,25 +160,49 @@ fn main() {
         } else if p.kind == "spi" {
             let peri_ident = format_ident!("{}", p.name);
             let func_ident = format_ident!("{}", p.name);
+            let state_ident = format_ident!("{}_STATE", p.name);
+            let irq_name = p
+                .interrupts
+                .first()
+                .expect("SPI peripheral must have an interrupt")
+                .interrupt;
+            let irq_ident = format_ident!("{irq_name}");
             peri_impls.extend(quote! {
+                static #state_ident: crate::spi::State = crate::spi::State::new();
                 impl crate::spi::SealedInstance for peripherals::#peri_ident {
                     fn regs() -> crate::pac::spi::Spi {
                         crate::pac::#peri_ident
+                    }
+                    fn state() -> &'static crate::spi::State {
+                        &#state_ident
                     }
                     fn gpio_func() -> crate::pac::glb::vals::GpioFunc {
                         crate::pac::glb::vals::GpioFunc::#func_ident
                     }
                 }
-                impl crate::spi::Instance for peripherals::#peri_ident {}
+                impl crate::spi::Instance for peripherals::#peri_ident {
+                    type Interrupt = crate::interrupt::typelevel::#irq_ident;
+                }
             });
         } else if p.kind == "i2c" {
             let peri_ident = format_ident!("{}", p.name);
             let func_ident = format_ident!("{}", p.name);
             let gate_method = format_ident!("set_{}", p.name.to_ascii_lowercase());
+            let state_ident = format_ident!("{}_STATE", p.name);
+            let irq_name = p
+                .interrupts
+                .first()
+                .expect("I2C peripheral must have an interrupt")
+                .interrupt;
+            let irq_ident = format_ident!("{irq_name}");
             peri_impls.extend(quote! {
+                static #state_ident: crate::i2c::State = crate::i2c::State::new();
                 impl crate::i2c::SealedInstance for peripherals::#peri_ident {
                     fn regs() -> crate::pac::i2c::I2c {
                         crate::pac::#peri_ident
+                    }
+                    fn state() -> &'static crate::i2c::State {
+                        &#state_ident
                     }
                     fn gpio_func() -> crate::pac::glb::vals::GpioFunc {
                         crate::pac::glb::vals::GpioFunc::#func_ident
@@ -189,7 +213,9 @@ fn main() {
                         });
                     }
                 }
-                impl crate::i2c::Instance for peripherals::#peri_ident {}
+                impl crate::i2c::Instance for peripherals::#peri_ident {
+                    type Interrupt = crate::interrupt::typelevel::#irq_ident;
+                }
             });
         }
     }

@@ -1,13 +1,22 @@
-//! SPI controller driver (blocking `embedded-hal` 1.0 `SpiBus`) for BL616/BL618 SPI v2.
+//! SPI controller driver (blocking `embedded-hal` 1.0 and async `embedded-hal-async` 1.0)
+//! for BL616/BL618 SPI v2.
 
-use embedded_hal::spi::{ErrorKind, ErrorType, Mode, Phase, Polarity, SpiBus};
+use core::future::poll_fn;
+use core::marker::PhantomData;
+use core::task::Poll;
+
+use embassy_sync::waitqueue::AtomicWaker;
+use embedded_hal::spi::{ErrorKind, ErrorType, Mode as SpiMode, Phase, Polarity, SpiBus};
 
 use crate::gpio::{self, PadDirection, Pin, Pull};
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
+use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
 use crate::pac::glb::vals::GpioFunc;
 use crate::{Peri, PeripheralType};
 
 const TIMEOUT_SPINS: u32 = 2_000_000;
+const SPI_FIFO_DEPTH: usize = 32;
 
 /// SPI bit transmission order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,7 +32,7 @@ pub struct Config {
     /// Target SCLK frequency in Hz (must be achievable with an 8-bit half-period divider from XCLK).
     pub frequency: u32,
     /// Clock polarity and phase (Mode 0..3).
-    pub mode: Mode,
+    pub mode: SpiMode,
     /// Bit order within each byte.
     pub bit_order: BitOrder,
 }
@@ -58,14 +67,41 @@ impl embedded_hal::spi::Error for Error {
     }
 }
 
+pub(crate) struct State {
+    waker: AtomicWaker,
+}
+
+impl State {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waker: AtomicWaker::new(),
+        }
+    }
+}
+
 pub(crate) trait SealedInstance {
     fn regs() -> pac::spi::Spi;
+    fn state() -> &'static State;
     fn gpio_func() -> GpioFunc;
 }
 
 /// Sealed trait implemented by SPI peripheral singletons (`SPI0`).
 #[allow(private_bounds)]
-pub trait Instance: PeripheralType + SealedInstance + 'static {}
+pub trait Instance: PeripheralType + SealedInstance + 'static {
+    type Interrupt: crate::interrupt::typelevel::Interrupt;
+}
+
+/// Interrupt handler for `Spi<T, Async>`, bound via [`crate::bind_interrupts!`].
+pub struct InterruptHandler<T: Instance> {
+    _phantom: PhantomData<T>,
+}
+
+impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
+    unsafe fn on_interrupt() {
+        mask_all_interrupts(T::regs());
+        T::state().waker.wake();
+    }
+}
 
 /// Marker trait for pins that can serve as SPI SCLK (`pin % 4 == 1`).
 pub trait SckPin: Pin {}
@@ -101,14 +137,229 @@ fn enable_spi_clock() {
     });
 }
 
-/// Blocking SPI master bus driver.
-pub struct Spi<'d, T: Instance> {
-    _peri: Peri<'d, T>,
+fn mask_all_interrupts(regs: pac::spi::Spi) {
+    regs.int_sts().modify(|w| {
+        w.set_end_mask(true);
+        w.set_txf_mask(true);
+        w.set_rxf_mask(true);
+        w.set_sto_mask(true);
+        w.set_txu_mask(true);
+        w.set_fer_mask(true);
+    });
 }
 
-impl<'d, T: Instance> Spi<'d, T> {
-    /// Create a full-duplex blocking SPI master driver.
+struct CancelGuard {
+    regs: pac::spi::Spi,
+    active: bool,
+}
+
+impl CancelGuard {
+    fn new(regs: pac::spi::Spi) -> Self {
+        Self { regs, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.active {
+            mask_all_interrupts(self.regs);
+            self.regs.fifo_config_0().modify(|w| {
+                w.set_tx_fifo_clr(true);
+                w.set_rx_fifo_clr(true);
+            });
+        }
+    }
+}
+
+/// SPI master bus driver, parameterized by [`Blocking`] or [`Async`] mode.
+pub struct Spi<'d, T: Instance, M: Mode = Blocking> {
+    _peri: Peri<'d, T>,
+    _mode: PhantomData<M>,
+}
+
+impl<'d, T: Instance> Spi<'d, T, Blocking> {
+    /// Create a full-duplex blocking SPI master driver (no interrupt binding required).
     pub fn new_blocking<SCK: SckPin, MOSI: MosiPin, MISO: MisoPin>(
+        peri: Peri<'d, T>,
+        sck: Peri<'d, SCK>,
+        mosi: Peri<'d, MOSI>,
+        miso: Peri<'d, MISO>,
+        config: Config,
+    ) -> Result<Self, ConfigError> {
+        Self::new_inner(peri, sck, mosi, miso, config)
+    }
+}
+
+impl<'d, T: Instance> Spi<'d, T, Async> {
+    /// Create a full-duplex interrupt-driven async SPI master driver.
+    pub fn new<SCK: SckPin, MOSI: MosiPin, MISO: MisoPin>(
+        peri: Peri<'d, T>,
+        sck: Peri<'d, SCK>,
+        mosi: Peri<'d, MOSI>,
+        miso: Peri<'d, MISO>,
+        _irq: impl Binding<T::Interrupt, InterruptHandler<T>>,
+        config: Config,
+    ) -> Result<Self, ConfigError> {
+        let spi = Self::new_inner(peri, sck, mosi, miso, config)?;
+        crate::rt::enable_irq(T::Interrupt::IRQ);
+        Ok(spi)
+    }
+
+    async fn run_transfer_async(
+        &mut self,
+        len: usize,
+        mut next_tx: impl FnMut(usize) -> u8,
+        mut on_rx: impl FnMut(usize, u8),
+    ) -> Result<(), Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        let regs = T::regs();
+        let state = T::state();
+        let mut guard = CancelGuard::new(regs);
+        let mut tx_sent = 0usize;
+        let mut rx_recv = 0usize;
+
+        while rx_recv < len {
+            // Fill TX FIFO without exceeding RX FIFO depth.
+            while tx_sent < len
+                && (tx_sent - rx_recv) < SPI_FIFO_DEPTH
+                && regs.fifo_config_1().read().tx_fifo_cnt() > 0
+            {
+                regs.fifo_wdata().write_value(u32::from(next_tx(tx_sent)));
+                tx_sent += 1;
+            }
+
+            // Drain any received bytes.
+            while rx_recv < len && regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+                let byte = regs.fifo_rdata().read() as u8;
+                on_rx(rx_recv, byte);
+                rx_recv += 1;
+            }
+
+            if rx_recv < len {
+                poll_fn(|cx| {
+                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+                        mask_all_interrupts(regs);
+                        return Poll::Ready(());
+                    }
+                    state.waker.register(cx.waker());
+                    critical_section::with(|_| {
+                        regs.int_sts().modify(|w| w.set_rxf_mask(false));
+                    });
+                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+                        mask_all_interrupts(regs);
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending
+                })
+                .await;
+            }
+        }
+
+        self.flush().await?;
+        guard.disarm();
+        Ok(())
+    }
+
+    /// Async SPI read (clocks out `0xFF` bytes).
+    pub async fn read(&mut self, words: &mut [u8]) -> Result<(), Error> {
+        self.run_transfer_async(words.len(), |_| 0xFF, |i, b| words[i] = b)
+            .await
+    }
+
+    /// Async SPI write (discards received bytes).
+    pub async fn write(&mut self, words: &[u8]) -> Result<(), Error> {
+        self.run_transfer_async(words.len(), |i| words[i], |_, _| {})
+            .await
+    }
+
+    /// Async full-duplex SPI transfer.
+    pub async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Error> {
+        let len = read.len().max(write.len());
+        self.run_transfer_async(
+            len,
+            |i| write.get(i).copied().unwrap_or(0xFF),
+            |i, b| {
+                if let Some(slot) = read.get_mut(i) {
+                    *slot = b;
+                }
+            },
+        )
+        .await
+    }
+
+    /// Async in-place full-duplex SPI transfer.
+    pub async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Error> {
+        // Keep TX/RX in lockstep per chunk <= FIFO depth so we never overwrite unread TX bytes.
+        let len = words.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let regs = T::regs();
+        let state = T::state();
+        let mut guard = CancelGuard::new(regs);
+        let mut tx_sent = 0usize;
+        let mut rx_recv = 0usize;
+
+        while rx_recv < len {
+            while tx_sent < len
+                && (tx_sent - rx_recv) < SPI_FIFO_DEPTH
+                && regs.fifo_config_1().read().tx_fifo_cnt() > 0
+            {
+                regs.fifo_wdata().write_value(u32::from(words[tx_sent]));
+                tx_sent += 1;
+            }
+            while rx_recv < len && regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+                words[rx_recv] = regs.fifo_rdata().read() as u8;
+                rx_recv += 1;
+            }
+            if rx_recv < len {
+                poll_fn(|cx| {
+                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+                        mask_all_interrupts(regs);
+                        return Poll::Ready(());
+                    }
+                    state.waker.register(cx.waker());
+                    critical_section::with(|_| {
+                        regs.int_sts().modify(|w| w.set_rxf_mask(false));
+                    });
+                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+                        mask_all_interrupts(regs);
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending
+                })
+                .await;
+            }
+        }
+
+        self.flush().await?;
+        guard.disarm();
+        Ok(())
+    }
+
+    /// Wait until the SPI bus is idle.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        let regs = T::regs();
+        let mut spins = 0u32;
+        while regs.bus_busy().read().busy() {
+            spins += 1;
+            if spins >= TIMEOUT_SPINS {
+                return Err(Error::Timeout);
+            }
+            embassy_futures::yield_now().await;
+        }
+        Ok(())
+    }
+}
+
+impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
+    fn new_inner<SCK: SckPin, MOSI: MosiPin, MISO: MisoPin>(
         peri: Peri<'d, T>,
         sck: Peri<'d, SCK>,
         mosi: Peri<'d, MOSI>,
@@ -157,9 +408,30 @@ impl<'d, T: Instance> Spi<'d, T> {
             w.set_rx_fifo_th(0);
         });
 
+        regs.int_sts().write(|w| {
+            w.set_end_mask(true);
+            w.set_txf_mask(true);
+            w.set_rxf_mask(true);
+            w.set_sto_mask(true);
+            w.set_txu_mask(true);
+            w.set_fer_mask(true);
+            w.set_end_clr(true);
+            w.set_sto_clr(true);
+            w.set_txu_clr(true);
+            w.set_end_en(true);
+            w.set_txf_en(true);
+            w.set_rxf_en(true);
+            w.set_sto_en(true);
+            w.set_txu_en(true);
+            w.set_fer_en(true);
+        });
+
         regs.config().modify(|w| w.set_m_en(true));
 
-        Ok(Self { _peri: peri })
+        Ok(Self {
+            _peri: peri,
+            _mode: PhantomData,
+        })
     }
 
     fn exchange_byte(&mut self, tx: u8) -> Result<u8, Error> {
@@ -185,7 +457,7 @@ impl<'d, T: Instance> Spi<'d, T> {
         Ok(regs.fifo_rdata().read() as u8)
     }
 
-    fn run_transfer(
+    fn run_transfer_blocking(
         &mut self,
         len: usize,
         mut step: impl FnMut(&mut Self, usize) -> Result<(), Error>,
@@ -196,32 +468,29 @@ impl<'d, T: Instance> Spi<'d, T> {
         for i in 0..len {
             step(self, i)?;
         }
-        self.flush()
+        self.blocking_flush()
     }
-}
 
-impl<T: Instance> ErrorType for Spi<'_, T> {
-    type Error = Error;
-}
-
-impl<T: Instance> SpiBus<u8> for Spi<'_, T> {
-    fn read(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
-        self.run_transfer(words.len(), |spi, i| {
+    /// Blocking SPI read.
+    pub fn blocking_read(&mut self, words: &mut [u8]) -> Result<(), Error> {
+        self.run_transfer_blocking(words.len(), |spi, i| {
             words[i] = spi.exchange_byte(0xFF)?;
             Ok(())
         })
     }
 
-    fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
-        self.run_transfer(words.len(), |spi, i| {
+    /// Blocking SPI write.
+    pub fn blocking_write(&mut self, words: &[u8]) -> Result<(), Error> {
+        self.run_transfer_blocking(words.len(), |spi, i| {
             let _ = spi.exchange_byte(words[i])?;
             Ok(())
         })
     }
 
-    fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Self::Error> {
+    /// Blocking full-duplex SPI transfer.
+    pub fn blocking_transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Error> {
         let len = read.len().max(write.len());
-        self.run_transfer(len, |spi, i| {
+        self.run_transfer_blocking(len, |spi, i| {
             let tx = write.get(i).copied().unwrap_or(0xFF);
             let rx = spi.exchange_byte(tx)?;
             if let Some(slot) = read.get_mut(i) {
@@ -231,14 +500,16 @@ impl<T: Instance> SpiBus<u8> for Spi<'_, T> {
         })
     }
 
-    fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
-        self.run_transfer(words.len(), |spi, i| {
+    /// Blocking in-place full-duplex SPI transfer.
+    pub fn blocking_transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Error> {
+        self.run_transfer_blocking(words.len(), |spi, i| {
             words[i] = spi.exchange_byte(words[i])?;
             Ok(())
         })
     }
 
-    fn flush(&mut self) -> Result<(), Self::Error> {
+    /// Blocking wait until the SPI bus is idle.
+    pub fn blocking_flush(&mut self) -> Result<(), Error> {
         let regs = T::regs();
         let mut spins = 0u32;
         while regs.bus_busy().read().busy() {
@@ -249,5 +520,53 @@ impl<T: Instance> SpiBus<u8> for Spi<'_, T> {
             core::hint::spin_loop();
         }
         Ok(())
+    }
+}
+
+impl<T: Instance, M: Mode> ErrorType for Spi<'_, T, M> {
+    type Error = Error;
+}
+
+impl<T: Instance, M: Mode> SpiBus<u8> for Spi<'_, T, M> {
+    fn read(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        self.blocking_read(words)
+    }
+
+    fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
+        self.blocking_write(words)
+    }
+
+    fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Self::Error> {
+        self.blocking_transfer(read, write)
+    }
+
+    fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        self.blocking_transfer_in_place(words)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.blocking_flush()
+    }
+}
+
+impl<T: Instance> embedded_hal_async::spi::SpiBus<u8> for Spi<'_, T, Async> {
+    async fn read(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        Spi::read(self, words).await
+    }
+
+    async fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
+        Spi::write(self, words).await
+    }
+
+    async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Self::Error> {
+        Spi::transfer(self, read, write).await
+    }
+
+    async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        Spi::transfer_in_place(self, words).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        Spi::flush(self).await
     }
 }

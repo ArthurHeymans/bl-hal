@@ -232,13 +232,13 @@ pub mod regs {
             self.0 = (self.0 & !(0x1f << 8usize)) | (((val.to_bits() as u32) & 0x1f) << 8usize);
         }
         #[inline(always)]
-        pub const fn int_mode_set(&self) -> u8 {
+        pub const fn int_mode_set(&self) -> super::vals::GpioIntMode {
             let val = (self.0 >> 16usize) & 0x0f;
-            val as u8
+            super::vals::GpioIntMode::from_bits(val as u8)
         }
         #[inline(always)]
-        pub fn set_int_mode_set(&mut self, val: u8) {
-            self.0 = (self.0 & !(0x0f << 16usize)) | (((val as u32) & 0x0f) << 16usize);
+        pub fn set_int_mode_set(&mut self, val: super::vals::GpioIntMode) {
+            self.0 = (self.0 & !(0x0f << 16usize)) | (((val.to_bits() as u32) & 0x0f) << 16usize);
         }
         #[inline(always)]
         pub const fn int_clr(&self) -> bool {
@@ -647,6 +647,48 @@ pub mod vals {
         #[inline(always)]
         fn from(val: GpioFunc) -> u8 {
             GpioFunc::to_bits(val)
+        }
+    }
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum GpioIntMode {
+        SYNC_FALLING_EDGE = 0x0,
+        SYNC_RISING_EDGE = 0x01,
+        SYNC_LOW_LEVEL = 0x02,
+        SYNC_HIGH_LEVEL = 0x03,
+        SYNC_BOTH_EDGES = 0x04,
+        _RESERVED_5 = 0x05,
+        _RESERVED_6 = 0x06,
+        _RESERVED_7 = 0x07,
+        ASYNC_FALLING_EDGE = 0x08,
+        ASYNC_RISING_EDGE = 0x09,
+        ASYNC_LOW_LEVEL = 0x0a,
+        ASYNC_HIGH_LEVEL = 0x0b,
+        _RESERVED_c = 0x0c,
+        _RESERVED_d = 0x0d,
+        _RESERVED_e = 0x0e,
+        _RESERVED_f = 0x0f,
+    }
+    impl GpioIntMode {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> GpioIntMode {
+            unsafe { core::mem::transmute(val & 0x0f) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for GpioIntMode {
+        #[inline(always)]
+        fn from(val: u8) -> GpioIntMode {
+            GpioIntMode::from_bits(val)
+        }
+    }
+    impl From<GpioIntMode> for u8 {
+        #[inline(always)]
+        fn from(val: GpioIntMode) -> u8 {
+            GpioIntMode::to_bits(val)
         }
     }
     #[repr(u8)]

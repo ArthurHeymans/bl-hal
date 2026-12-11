@@ -218,6 +218,7 @@ fieldset/GpioCfg:
     - name: int_mode_set
       bit_offset: 16
       bit_size: 4
+      enum: GpioIntMode
     - name: int_clr
       bit_offset: 20
       bit_size: 1
@@ -322,3 +323,25 @@ enum/GpioMode:
       value: 2
     - name: BUFFERED_SET_CLEAR
       value: 3
+
+enum/GpioIntMode:
+  bit_size: 4
+  variants:
+    - name: SYNC_FALLING_EDGE
+      value: 0
+    - name: SYNC_RISING_EDGE
+      value: 1
+    - name: SYNC_LOW_LEVEL
+      value: 2
+    - name: SYNC_HIGH_LEVEL
+      value: 3
+    - name: SYNC_BOTH_EDGES
+      value: 4
+    - name: ASYNC_FALLING_EDGE
+      value: 8
+    - name: ASYNC_RISING_EDGE
+      value: 9
+    - name: ASYNC_LOW_LEVEL
+      value: 10
+    - name: ASYNC_HIGH_LEVEL
+      value: 11

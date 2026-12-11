@@ -1,10 +1,18 @@
-//! I2C controller driver (blocking `embedded-hal` 1.0 `I2c`) for BL616/BL618 I2C v2.
+//! I2C controller driver (blocking `embedded-hal` 1.0 and async `embedded-hal-async` 1.0)
+//! for BL616/BL618 I2C v2.
 
+use core::future::poll_fn;
+use core::marker::PhantomData;
+use core::task::Poll;
+
+use embassy_sync::waitqueue::AtomicWaker;
 use embedded_hal::i2c::{
     ErrorKind, ErrorType, I2c as I2cTrait, NoAcknowledgeSource, Operation, SevenBitAddress,
 };
 
 use crate::gpio::{self, PadDirection, Pin, Pull};
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
+use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
 use crate::pac::glb::vals::GpioFunc;
 use crate::{Peri, PeripheralType};
@@ -55,15 +63,45 @@ impl embedded_hal::i2c::Error for Error {
     }
 }
 
+pub(crate) struct State {
+    waker: AtomicWaker,
+}
+
+impl State {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waker: AtomicWaker::new(),
+        }
+    }
+}
+
 pub(crate) trait SealedInstance {
     fn regs() -> pac::i2c::I2c;
+    fn state() -> &'static State;
     fn gpio_func() -> GpioFunc;
     fn enable_gate();
 }
 
 /// Sealed trait implemented by I2C peripheral singletons (`I2C0`, `I2C1`).
 #[allow(private_bounds)]
-pub trait Instance: PeripheralType + SealedInstance + 'static {}
+pub trait Instance: PeripheralType + SealedInstance + 'static {
+    type Interrupt: crate::interrupt::typelevel::Interrupt;
+}
+
+/// Interrupt handler for `I2c<T, Async>`, bound via [`crate::bind_interrupts!`].
+pub struct InterruptHandler<T: Instance> {
+    _phantom: PhantomData<T>,
+}
+
+impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
+    unsafe fn on_interrupt() {
+        let regs = T::regs();
+        // Mask all IRQ sources without clearing latched status bits so the
+        // woken task can inspect end/nack/arb/fer.
+        mask_all_interrupts(regs);
+        T::state().waker.wake();
+    }
+}
 
 /// Marker trait for pins that can serve as I2C SCL (`pin % 2 == 0`).
 pub trait SclPin: Pin {}
@@ -138,6 +176,25 @@ fn ensure_shared_i2c_clock() {
     });
 }
 
+fn mask_all_interrupts(regs: pac::i2c::I2c) {
+    regs.int_sts().modify(|w| {
+        w.set_end_mask(true);
+        w.set_txf_mask(true);
+        w.set_rxf_mask(true);
+        w.set_nack_mask(true);
+        w.set_arb_mask(true);
+        w.set_fer_mask(true);
+    });
+}
+
+fn clear_interrupts(regs: pac::i2c::I2c) {
+    regs.int_sts().modify(|w| {
+        w.set_end_clr(true);
+        w.set_nack_clr(true);
+        w.set_arb_clr(true);
+    });
+}
+
 struct Deadline {
     #[cfg(feature = "time-driver-mtime")]
     end_ticks: u64,
@@ -207,10 +264,7 @@ fn plan_transaction(operations: &[Operation<'_>]) -> Result<TransactionPlan, Err
     for op in operations {
         match op {
             Operation::Write(buf) => {
-                if buf.is_empty() {
-                    return Err(Error::UnsupportedTransaction);
-                }
-                if seen_read {
+                if buf.is_empty() || seen_read {
                     return Err(Error::UnsupportedTransaction);
                 }
                 for &b in *buf {
@@ -248,14 +302,324 @@ fn plan_transaction(operations: &[Operation<'_>]) -> Result<TransactionPlan, Err
     }
 }
 
-/// Blocking I2C master driver.
-pub struct I2c<'d, T: Instance> {
-    _peri: Peri<'d, T>,
+/// Ensures an abandoned async I2C future masks interrupts and recovers the bus.
+struct CancelGuard {
+    regs: pac::i2c::I2c,
+    active: bool,
 }
 
-impl<'d, T: Instance> I2c<'d, T> {
-    /// Create a blocking I2C master driver.
+impl CancelGuard {
+    fn new(regs: pac::i2c::I2c) -> Self {
+        Self { regs, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.active {
+            mask_all_interrupts(self.regs);
+            stop_and_recover(self.regs);
+        }
+    }
+}
+
+fn stop_and_recover(regs: pac::i2c::I2c) {
+    // Give the controller a short window to finish emitting STOP before disabling m_en.
+    let mut deadline = Deadline::ms(10);
+    while !regs.int_sts().read().end() && !deadline.expired() {
+        core::hint::spin_loop();
+    }
+    regs.config().modify(|w| w.set_m_en(false));
+    if regs.bus_busy().read().busy() {
+        regs.bus_busy().modify(|w| w.set_clr(true));
+    }
+    clear_interrupts(regs);
+}
+
+fn prepare_packet(
+    regs: pac::i2c::I2c,
+    addr: u8,
+    is_read: bool,
+    len: usize,
+    sub_addr: Option<(u32, u8)>,
+) {
+    regs.config().modify(|w| w.set_m_en(false));
+    regs.fifo_config_0().modify(|w| {
+        w.set_tx_fifo_clr(true);
+        w.set_rx_fifo_clr(true);
+    });
+    clear_interrupts(regs);
+    if let Some((sub, sub_len)) = sub_addr {
+        regs.sub_addr().write_value(sub);
+        regs.config().modify(|w| {
+            w.set_pkt_dir(is_read);
+            w.set_slv_addr(u16::from(addr));
+            w.set_pkt_len((len - 1) as u8);
+            w.set_sub_addr_en(true);
+            w.set_sub_addr_bc(sub_len - 1);
+        });
+    } else {
+        regs.config().modify(|w| {
+            w.set_pkt_dir(is_read);
+            w.set_slv_addr(u16::from(addr));
+            w.set_pkt_len((len - 1) as u8);
+            w.set_sub_addr_en(false);
+        });
+    }
+}
+
+fn check_errors(regs: pac::i2c::I2c) -> Result<(), Error> {
+    let sts = regs.int_sts().read();
+    if sts.arb() {
+        stop_and_recover(regs);
+        return Err(Error::ArbitrationLoss);
+    }
+    if sts.nack() {
+        stop_and_recover(regs);
+        return Err(Error::Nack);
+    }
+    if sts.fer() {
+        stop_and_recover(regs);
+        return Err(Error::FifoError);
+    }
+    Ok(())
+}
+
+/// I2C master driver, parameterized by [`Blocking`] or [`Async`] mode.
+pub struct I2c<'d, T: Instance, M: Mode = Blocking> {
+    _peri: Peri<'d, T>,
+    _mode: PhantomData<M>,
+}
+
+impl<'d, T: Instance> I2c<'d, T, Blocking> {
+    /// Create a blocking I2C master driver (no interrupt binding required).
     pub fn new_blocking<SCL: SclPin, SDA: SdaPin>(
+        peri: Peri<'d, T>,
+        scl: Peri<'d, SCL>,
+        sda: Peri<'d, SDA>,
+        config: Config,
+    ) -> Result<Self, ConfigError> {
+        Self::new_inner(peri, scl, sda, config)
+    }
+}
+
+impl<'d, T: Instance> I2c<'d, T, Async> {
+    /// Create an interrupt-driven async I2C master driver.
+    pub fn new<SCL: SclPin, SDA: SdaPin>(
+        peri: Peri<'d, T>,
+        scl: Peri<'d, SCL>,
+        sda: Peri<'d, SDA>,
+        _irq: impl Binding<T::Interrupt, InterruptHandler<T>>,
+        config: Config,
+    ) -> Result<Self, ConfigError> {
+        let i2c = Self::new_inner(peri, scl, sda, config)?;
+        crate::rt::enable_irq(T::Interrupt::IRQ);
+        Ok(i2c)
+    }
+
+    async fn wait_event(
+        regs: pac::i2c::I2c,
+        state: &'static State,
+        wake_txf: bool,
+        wake_rxf: bool,
+        ready: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        poll_fn(|cx| {
+            if let Err(e) = check_errors(regs) {
+                mask_all_interrupts(regs);
+                return Poll::Ready(Err(e));
+            }
+            if ready() {
+                mask_all_interrupts(regs);
+                return Poll::Ready(Ok(()));
+            }
+            state.waker.register(cx.waker());
+            critical_section::with(|_| {
+                regs.int_sts().modify(|w| {
+                    w.set_end_mask(false);
+                    w.set_nack_mask(false);
+                    w.set_arb_mask(false);
+                    w.set_fer_mask(false);
+                    w.set_txf_mask(!wake_txf);
+                    w.set_rxf_mask(!wake_rxf);
+                });
+            });
+            if let Err(e) = check_errors(regs) {
+                mask_all_interrupts(regs);
+                return Poll::Ready(Err(e));
+            }
+            if ready() {
+                mask_all_interrupts(regs);
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    async fn wait_end_async(regs: pac::i2c::I2c, state: &'static State) -> Result<(), Error> {
+        Self::wait_event(regs, state, false, false, || regs.int_sts().read().end()).await?;
+        regs.config().modify(|w| w.set_m_en(false));
+        clear_interrupts(regs);
+        Ok(())
+    }
+
+    async fn push_tx_word_async(
+        regs: pac::i2c::I2c,
+        state: &'static State,
+        word: u32,
+        started: &mut bool,
+    ) -> Result<(), Error> {
+        Self::wait_event(regs, state, true, false, || {
+            regs.fifo_config_1().read().tx_fifo_cnt() > 0
+        })
+        .await?;
+        regs.fifo_wdata().write_value(word);
+        if !*started {
+            regs.config().modify(|w| w.set_m_en(true));
+            *started = true;
+        }
+        Ok(())
+    }
+
+    async fn execute_write_async(
+        regs: pac::i2c::I2c,
+        state: &'static State,
+        addr: u8,
+        total_len: usize,
+        operations: &[Operation<'_>],
+    ) -> Result<(), Error> {
+        let mut guard = CancelGuard::new(regs);
+        prepare_packet(regs, addr, false, total_len, None);
+        let mut started = false;
+        let mut word = 0u32;
+        let mut byte_in_word = 0usize;
+
+        for op in operations {
+            if let Operation::Write(bytes) = op {
+                for &b in *bytes {
+                    word |= u32::from(b) << (byte_in_word * 8);
+                    byte_in_word += 1;
+                    if byte_in_word == 4 {
+                        Self::push_tx_word_async(regs, state, word, &mut started).await?;
+                        word = 0;
+                        byte_in_word = 0;
+                    }
+                }
+            }
+        }
+        if byte_in_word > 0 {
+            Self::push_tx_word_async(regs, state, word, &mut started).await?;
+        }
+        Self::wait_end_async(regs, state).await?;
+        guard.disarm();
+        Ok(())
+    }
+
+    async fn execute_read_async(
+        regs: pac::i2c::I2c,
+        state: &'static State,
+        addr: u8,
+        total_len: usize,
+        sub_addr: Option<(u32, u8)>,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Error> {
+        let mut guard = CancelGuard::new(regs);
+        prepare_packet(regs, addr, true, total_len, sub_addr);
+        regs.config().modify(|w| w.set_m_en(true));
+
+        let mut word = 0u32;
+        let mut remaining_in_word = 0usize;
+
+        for op in operations {
+            if let Operation::Read(buf) = op {
+                for slot in buf.iter_mut() {
+                    if remaining_in_word == 0 {
+                        Self::wait_event(regs, state, false, true, || {
+                            regs.fifo_config_1().read().rx_fifo_cnt() > 0
+                        })
+                        .await?;
+                        word = regs.fifo_rdata().read();
+                        remaining_in_word = 4;
+                    }
+                    *slot = word as u8;
+                    word >>= 8;
+                    remaining_in_word -= 1;
+                }
+            }
+        }
+        Self::wait_end_async(regs, state).await?;
+        guard.disarm();
+        Ok(())
+    }
+
+    /// Execute an async I2C transaction.
+    pub async fn transaction(
+        &mut self,
+        address: SevenBitAddress,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Error> {
+        let plan = plan_transaction(operations)?;
+        let regs = T::regs();
+        let state = T::state();
+        match plan {
+            TransactionPlan::Write { total_len } => {
+                Self::execute_write_async(regs, state, address, total_len, operations).await
+            }
+            TransactionPlan::Read { total_len } => {
+                Self::execute_read_async(regs, state, address, total_len, None, operations).await
+            }
+            TransactionPlan::WriteRead {
+                sub_addr,
+                sub_len,
+                read_len,
+            } => {
+                Self::execute_read_async(
+                    regs,
+                    state,
+                    address,
+                    read_len,
+                    Some((sub_addr, sub_len)),
+                    operations,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Async I2C write.
+    pub async fn write(&mut self, address: SevenBitAddress, write: &[u8]) -> Result<(), Error> {
+        self.transaction(address, &mut [Operation::Write(write)])
+            .await
+    }
+
+    /// Async I2C read.
+    pub async fn read(&mut self, address: SevenBitAddress, read: &mut [u8]) -> Result<(), Error> {
+        self.transaction(address, &mut [Operation::Read(read)])
+            .await
+    }
+
+    /// Async I2C write-then-read (uses hardware sub-address repeated START for 1..=4 write bytes).
+    pub async fn write_read(
+        &mut self,
+        address: SevenBitAddress,
+        write: &[u8],
+        read: &mut [u8],
+    ) -> Result<(), Error> {
+        self.transaction(
+            address,
+            &mut [Operation::Write(write), Operation::Read(read)],
+        )
+        .await
+    }
+}
+
+impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
+    fn new_inner<SCL: SclPin, SDA: SdaPin>(
         peri: Peri<'d, T>,
         scl: Peri<'d, SCL>,
         sda: Peri<'d, SDA>,
@@ -309,6 +673,11 @@ impl<'d, T: Instance> I2c<'d, T> {
             w.set_ph_3(timing.d3);
         });
 
+        regs.fifo_config_1().write(|w| {
+            w.set_tx_fifo_th(false);
+            w.set_rx_fifo_th(false);
+        });
+
         // Enable status flags (bits 24..29), mask hardware IRQs (bits 8..13), clear latched flags.
         regs.int_sts().write(|w| {
             w.set_end_mask(true);
@@ -328,133 +697,40 @@ impl<'d, T: Instance> I2c<'d, T> {
             w.set_fer_en(true);
         });
 
-        Ok(Self { _peri: peri })
+        Ok(Self {
+            _peri: peri,
+            _mode: PhantomData,
+        })
     }
 
-    fn clear_interrupts(regs: pac::i2c::I2c) {
-        regs.int_sts().modify(|w| {
-            w.set_end_clr(true);
-            w.set_nack_clr(true);
-            w.set_arb_clr(true);
-        });
-    }
-
-    fn stop_and_recover(regs: pac::i2c::I2c) {
-        // Give the controller a short window to finish emitting STOP before disabling m_en.
-        let mut deadline = Deadline::ms(10);
-        while !regs.int_sts().read().end() && !deadline.expired() {
-            core::hint::spin_loop();
-        }
-        regs.config().modify(|w| w.set_m_en(false));
-        if regs.bus_busy().read().busy() {
-            regs.bus_busy().modify(|w| w.set_clr(true));
-        }
-        Self::clear_interrupts(regs);
-    }
-
-    fn prepare_packet(
-        regs: pac::i2c::I2c,
-        addr: u8,
-        is_read: bool,
-        len: usize,
-        sub_addr: Option<(u32, u8)>,
-    ) {
-        regs.config().modify(|w| w.set_m_en(false));
-        regs.fifo_config_0().modify(|w| {
-            w.set_tx_fifo_clr(true);
-            w.set_rx_fifo_clr(true);
-        });
-        Self::clear_interrupts(regs);
-        if let Some((sub, sub_len)) = sub_addr {
-            regs.sub_addr().write_value(sub);
-            regs.config().modify(|w| {
-                w.set_pkt_dir(is_read);
-                w.set_slv_addr(u16::from(addr));
-                w.set_pkt_len((len - 1) as u8);
-                w.set_sub_addr_en(true);
-                w.set_sub_addr_bc(sub_len - 1);
-            });
-        } else {
-            regs.config().modify(|w| {
-                w.set_pkt_dir(is_read);
-                w.set_slv_addr(u16::from(addr));
-                w.set_pkt_len((len - 1) as u8);
-                w.set_sub_addr_en(false);
-            });
-        }
-    }
-
-    fn check_errors(regs: pac::i2c::I2c) -> Result<(), Error> {
-        let sts = regs.int_sts().read();
-        if sts.arb() {
-            Self::stop_and_recover(regs);
-            return Err(Error::ArbitrationLoss);
-        }
-        if sts.nack() {
-            Self::stop_and_recover(regs);
-            return Err(Error::Nack);
-        }
-        if sts.fer() {
-            Self::stop_and_recover(regs);
-            return Err(Error::FifoError);
-        }
-        Ok(())
-    }
-
-    fn wait_end(regs: pac::i2c::I2c) -> Result<(), Error> {
+    fn wait_end_blocking(regs: pac::i2c::I2c) -> Result<(), Error> {
         let mut deadline = Deadline::ms(100);
         loop {
-            Self::check_errors(regs)?;
+            check_errors(regs)?;
             if regs.int_sts().read().end() {
                 break;
             }
             if deadline.expired() {
-                Self::stop_and_recover(regs);
+                stop_and_recover(regs);
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
         }
         regs.config().modify(|w| w.set_m_en(false));
-        Self::clear_interrupts(regs);
+        clear_interrupts(regs);
         Ok(())
     }
 
-    fn execute_write(
+    fn push_tx_word_blocking(
         regs: pac::i2c::I2c,
-        addr: u8,
-        total_len: usize,
-        operations: &[Operation<'_>],
+        word: u32,
+        started: &mut bool,
     ) -> Result<(), Error> {
-        Self::prepare_packet(regs, addr, false, total_len, None);
-        let mut started = false;
-        let mut word = 0u32;
-        let mut byte_in_word = 0usize;
-
-        for op in operations {
-            if let Operation::Write(bytes) = op {
-                for &b in *bytes {
-                    word |= u32::from(b) << (byte_in_word * 8);
-                    byte_in_word += 1;
-                    if byte_in_word == 4 {
-                        Self::push_tx_word(regs, word, &mut started)?;
-                        word = 0;
-                        byte_in_word = 0;
-                    }
-                }
-            }
-        }
-        if byte_in_word > 0 {
-            Self::push_tx_word(regs, word, &mut started)?;
-        }
-        Self::wait_end(regs)
-    }
-
-    fn push_tx_word(regs: pac::i2c::I2c, word: u32, started: &mut bool) -> Result<(), Error> {
         let mut deadline = Deadline::ms(100);
         while regs.fifo_config_1().read().tx_fifo_cnt() == 0 {
-            Self::check_errors(regs)?;
+            check_errors(regs)?;
             if deadline.expired() {
-                Self::stop_and_recover(regs);
+                stop_and_recover(regs);
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
@@ -467,14 +743,44 @@ impl<'d, T: Instance> I2c<'d, T> {
         Ok(())
     }
 
-    fn execute_read(
+    fn execute_write_blocking(
+        regs: pac::i2c::I2c,
+        addr: u8,
+        total_len: usize,
+        operations: &[Operation<'_>],
+    ) -> Result<(), Error> {
+        prepare_packet(regs, addr, false, total_len, None);
+        let mut started = false;
+        let mut word = 0u32;
+        let mut byte_in_word = 0usize;
+
+        for op in operations {
+            if let Operation::Write(bytes) = op {
+                for &b in *bytes {
+                    word |= u32::from(b) << (byte_in_word * 8);
+                    byte_in_word += 1;
+                    if byte_in_word == 4 {
+                        Self::push_tx_word_blocking(regs, word, &mut started)?;
+                        word = 0;
+                        byte_in_word = 0;
+                    }
+                }
+            }
+        }
+        if byte_in_word > 0 {
+            Self::push_tx_word_blocking(regs, word, &mut started)?;
+        }
+        Self::wait_end_blocking(regs)
+    }
+
+    fn execute_read_blocking(
         regs: pac::i2c::I2c,
         addr: u8,
         total_len: usize,
         sub_addr: Option<(u32, u8)>,
         operations: &mut [Operation<'_>],
     ) -> Result<(), Error> {
-        Self::prepare_packet(regs, addr, true, total_len, sub_addr);
+        prepare_packet(regs, addr, true, total_len, sub_addr);
         regs.config().modify(|w| w.set_m_en(true));
 
         let mut word = 0u32;
@@ -486,9 +792,9 @@ impl<'d, T: Instance> I2c<'d, T> {
                     if remaining_in_word == 0 {
                         let mut deadline = Deadline::ms(100);
                         while regs.fifo_config_1().read().rx_fifo_cnt() == 0 {
-                            Self::check_errors(regs)?;
+                            check_errors(regs)?;
                             if deadline.expired() {
-                                Self::stop_and_recover(regs);
+                                stop_and_recover(regs);
                                 return Err(Error::Timeout);
                             }
                             core::hint::spin_loop();
@@ -502,34 +808,29 @@ impl<'d, T: Instance> I2c<'d, T> {
                 }
             }
         }
-        Self::wait_end(regs)
+        Self::wait_end_blocking(regs)
     }
-}
 
-impl<T: Instance> ErrorType for I2c<'_, T> {
-    type Error = Error;
-}
-
-impl<T: Instance> I2cTrait<SevenBitAddress> for I2c<'_, T> {
-    fn transaction(
+    /// Execute a blocking I2C transaction.
+    pub fn blocking_transaction(
         &mut self,
         address: SevenBitAddress,
         operations: &mut [Operation<'_>],
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Error> {
         let plan = plan_transaction(operations)?;
         let regs = T::regs();
         match plan {
             TransactionPlan::Write { total_len } => {
-                Self::execute_write(regs, address, total_len, operations)
+                Self::execute_write_blocking(regs, address, total_len, operations)
             }
             TransactionPlan::Read { total_len } => {
-                Self::execute_read(regs, address, total_len, None, operations)
+                Self::execute_read_blocking(regs, address, total_len, None, operations)
             }
             TransactionPlan::WriteRead {
                 sub_addr,
                 sub_len,
                 read_len,
-            } => Self::execute_read(
+            } => Self::execute_read_blocking(
                 regs,
                 address,
                 read_len,
@@ -537,5 +838,56 @@ impl<T: Instance> I2cTrait<SevenBitAddress> for I2c<'_, T> {
                 operations,
             ),
         }
+    }
+
+    /// Blocking I2C write.
+    pub fn blocking_write(&mut self, address: SevenBitAddress, write: &[u8]) -> Result<(), Error> {
+        self.blocking_transaction(address, &mut [Operation::Write(write)])
+    }
+
+    /// Blocking I2C read.
+    pub fn blocking_read(
+        &mut self,
+        address: SevenBitAddress,
+        read: &mut [u8],
+    ) -> Result<(), Error> {
+        self.blocking_transaction(address, &mut [Operation::Read(read)])
+    }
+
+    /// Blocking I2C write-then-read.
+    pub fn blocking_write_read(
+        &mut self,
+        address: SevenBitAddress,
+        write: &[u8],
+        read: &mut [u8],
+    ) -> Result<(), Error> {
+        self.blocking_transaction(
+            address,
+            &mut [Operation::Write(write), Operation::Read(read)],
+        )
+    }
+}
+
+impl<T: Instance, M: Mode> ErrorType for I2c<'_, T, M> {
+    type Error = Error;
+}
+
+impl<T: Instance, M: Mode> I2cTrait<SevenBitAddress> for I2c<'_, T, M> {
+    fn transaction(
+        &mut self,
+        address: SevenBitAddress,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        self.blocking_transaction(address, operations)
+    }
+}
+
+impl<T: Instance> embedded_hal_async::i2c::I2c<SevenBitAddress> for I2c<'_, T, Async> {
+    async fn transaction(
+        &mut self,
+        address: SevenBitAddress,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        I2c::transaction(self, address, operations).await
     }
 }
