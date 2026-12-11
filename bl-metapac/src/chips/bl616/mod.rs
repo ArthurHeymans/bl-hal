@@ -1,0 +1,79 @@
+#![allow(non_camel_case_types)]
+#![allow(unused)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Interrupt {
+    MSOFT = 3,
+    MTIME = 7,
+    MEXT = 11,
+    CLIC_SOFT_PEND = 12,
+    BMX_MCU_BUS_ERR = 16,
+    BMX_MCU_TO = 17,
+    DBI = 18,
+    SDU_SOFT_RST = 19,
+    AUDIO = 20,
+    RF_TOP_INT0 = 21,
+    RF_TOP_INT1 = 22,
+    SDIO = 23,
+    WIFI_TBTT_SLEEP = 24,
+    SEC_ENG_ID1 = 25,
+    SEC_ENG_ID0 = 26,
+    SEC_ENG_ID1_CDET = 27,
+    SEC_ENG_ID0_CDET = 28,
+    SF_CTRL_ID1 = 29,
+    SF_CTRL_ID0 = 30,
+    DMA0_ALL = 31,
+    DVP2BUS_INT0 = 32,
+    SDH = 33,
+    DVP2BUS_INT1 = 34,
+    WIFI_TBTT_WAKEUP = 35,
+    IRRX = 36,
+    USB = 37,
+    AUPDM = 38,
+    MJPEG = 39,
+    EMAC = 40,
+    GPADC_DMA = 41,
+    EFUSE = 42,
+    SPI0 = 43,
+    UART0 = 44,
+    UART1 = 45,
+    GPIO_DMA = 47,
+    I2C0 = 48,
+    PWM = 49,
+    TIMER0_CH0 = 52,
+    TIMER0_CH1 = 53,
+    TIMER0_WDT = 54,
+    I2C1 = 55,
+    I2S = 56,
+    GPIO_INT0 = 60,
+    DM = 61,
+    BT = 62,
+    M154_REQ_ACK = 63,
+    M154_INT = 64,
+    M154_AES = 65,
+    PDS_WAKEUP = 66,
+    HBN_OUT0 = 67,
+    HBN_OUT1 = 68,
+    BOD = 69,
+    WIFI = 70,
+    BZ_PHY_INT = 71,
+    BLE = 72,
+    MAC_INT_TIMER = 73,
+    MAC_INT_MISC = 74,
+    MAC_INT_RX_TRIGGER = 75,
+    MAC_INT_TX_TRIGGER = 76,
+    MAC_INT_GEN = 77,
+    MAC_INT_PROT_TRIGGER = 78,
+    WIFI_IPC = 79,
+}
+pub use crate::registers::glb_v2 as glb;
+pub use crate::registers::hbn_v2 as hbn;
+pub use crate::registers::mcu_misc_v2 as mcu_misc;
+pub use crate::registers::uart_v2 as uart;
+pub const GLB: glb::Glb = unsafe { glb::Glb::from_ptr(0x20000000 as *mut ()) };
+pub const HBN: hbn::Hbn = unsafe { hbn::Hbn::from_ptr(0x2000f000 as *mut ()) };
+pub const MCU_MISC: mcu_misc::McuMisc = unsafe {
+    mcu_misc::McuMisc::from_ptr(0x20009000 as *mut ())
+};
+pub const UART0: uart::Uart = unsafe { uart::Uart::from_ptr(0x2000a000 as *mut ()) };
+pub const UART1: uart::Uart = unsafe { uart::Uart::from_ptr(0x2000a100 as *mut ()) };

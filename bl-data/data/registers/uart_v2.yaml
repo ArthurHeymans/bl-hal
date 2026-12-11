@@ -1,0 +1,236 @@
+block/Uart:
+  description: Universal Asynchronous Receiver/Transmitter (UART v2).
+  items:
+    - name: tx_config
+      description: Transmit configuration.
+      byte_offset: 0x00
+      fieldset: TxConfig
+    - name: rx_config
+      description: Receive configuration.
+      byte_offset: 0x04
+      fieldset: RxConfig
+    - name: bit_prd
+      description: Bit period in UART clock cycles minus one.
+      byte_offset: 0x08
+      fieldset: BitPrd
+    - name: data_config
+      description: Bit order configuration.
+      byte_offset: 0x0c
+      fieldset: DataConfig
+    - name: int_sts
+      description: Interrupt status.
+      byte_offset: 0x20
+      access: Read
+      fieldset: IntFlags
+    - name: int_mask
+      description: Interrupt mask (1 = masked).
+      byte_offset: 0x24
+      fieldset: IntFlags
+    - name: int_clear
+      description: Interrupt clear (write 1 to clear).
+      byte_offset: 0x28
+      access: Write
+      fieldset: IntFlags
+    - name: int_en
+      description: Interrupt enable.
+      byte_offset: 0x2c
+      fieldset: IntFlags
+    - name: status
+      description: Bus busy status.
+      byte_offset: 0x30
+      access: Read
+      fieldset: Status
+    - name: fifo_config_0
+      description: FIFO control and error flags.
+      byte_offset: 0x80
+      fieldset: FifoConfig0
+    - name: fifo_config_1
+      description: FIFO counts and thresholds.
+      byte_offset: 0x84
+      fieldset: FifoConfig1
+    - name: fifo_wdata
+      description: TX FIFO write port.
+      byte_offset: 0x88
+      bit_size: 8
+      access: Write
+    - name: fifo_rdata
+      description: RX FIFO read port.
+      byte_offset: 0x8c
+      bit_size: 8
+      access: Read
+
+fieldset/TxConfig:
+  fields:
+    - name: en
+      bit_offset: 0
+      bit_size: 1
+    - name: cts_en
+      bit_offset: 1
+      bit_size: 1
+    - name: frm_en
+      description: Free-run mode enable.
+      bit_offset: 2
+      bit_size: 1
+    - name: lin_en
+      bit_offset: 3
+      bit_size: 1
+    - name: prt_en
+      bit_offset: 4
+      bit_size: 1
+    - name: prt_sel
+      bit_offset: 5
+      bit_size: 1
+    - name: ir_en
+      bit_offset: 6
+      bit_size: 1
+    - name: ir_inv
+      bit_offset: 7
+      bit_size: 1
+    - name: bit_cnt_d
+      description: Data bits minus one (7 = 8 bits).
+      bit_offset: 8
+      bit_size: 3
+    - name: bit_cnt_p
+      description: Stop bits (0=0.5, 1=1, 2=1.5, 3=2).
+      bit_offset: 11
+      bit_size: 2
+    - name: bit_cnt_b
+      bit_offset: 13
+      bit_size: 3
+    - name: len
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/RxConfig:
+  fields:
+    - name: en
+      bit_offset: 0
+      bit_size: 1
+    - name: abr_en
+      bit_offset: 1
+      bit_size: 1
+    - name: lin_en
+      bit_offset: 3
+      bit_size: 1
+    - name: prt_en
+      bit_offset: 4
+      bit_size: 1
+    - name: prt_sel
+      bit_offset: 5
+      bit_size: 1
+    - name: ir_en
+      bit_offset: 6
+      bit_size: 1
+    - name: ir_inv
+      bit_offset: 7
+      bit_size: 1
+    - name: bit_cnt_d
+      bit_offset: 8
+      bit_size: 3
+    - name: deg_en
+      bit_offset: 11
+      bit_size: 1
+    - name: deg_cnt
+      bit_offset: 12
+      bit_size: 4
+    - name: len
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/BitPrd:
+  fields:
+    - name: tx
+      bit_offset: 0
+      bit_size: 16
+    - name: rx
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/DataConfig:
+  fields:
+    - name: bit_inv
+      description: 0 = LSB first, 1 = MSB first.
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/IntFlags:
+  fields:
+    - name: tx_end
+      bit_offset: 0
+      bit_size: 1
+    - name: rx_end
+      bit_offset: 1
+      bit_size: 1
+    - name: tx_fer
+      description: TX FIFO ready.
+      bit_offset: 2
+      bit_size: 1
+    - name: rx_fer
+      description: RX FIFO ready.
+      bit_offset: 3
+      bit_size: 1
+    - name: rto
+      description: RX timeout.
+      bit_offset: 4
+      bit_size: 1
+    - name: pce
+      description: RX parity error.
+      bit_offset: 5
+      bit_size: 1
+    - name: tx_ovf
+      bit_offset: 6
+      bit_size: 1
+    - name: rx_ovf
+      bit_offset: 7
+      bit_size: 1
+
+fieldset/Status:
+  fields:
+    - name: tx_bus_busy
+      bit_offset: 0
+      bit_size: 1
+    - name: rx_bus_busy
+      bit_offset: 1
+      bit_size: 1
+
+fieldset/FifoConfig0:
+  fields:
+    - name: dma_tx_en
+      bit_offset: 0
+      bit_size: 1
+    - name: dma_rx_en
+      bit_offset: 1
+      bit_size: 1
+    - name: tx_fifo_clr
+      bit_offset: 2
+      bit_size: 1
+    - name: rx_fifo_clr
+      bit_offset: 3
+      bit_size: 1
+    - name: tx_fifo_overflow
+      bit_offset: 4
+      bit_size: 1
+    - name: tx_fifo_underflow
+      bit_offset: 5
+      bit_size: 1
+    - name: rx_fifo_overflow
+      bit_offset: 6
+      bit_size: 1
+    - name: rx_fifo_underflow
+      bit_offset: 7
+      bit_size: 1
+
+fieldset/FifoConfig1:
+  fields:
+    - name: tx_fifo_cnt
+      bit_offset: 0
+      bit_size: 6
+    - name: rx_fifo_cnt
+      bit_offset: 8
+      bit_size: 6
+    - name: tx_fifo_th
+      bit_offset: 16
+      bit_size: 5
+    - name: rx_fifo_th
+      bit_offset: 24
+      bit_size: 5

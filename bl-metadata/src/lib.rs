@@ -1,0 +1,66 @@
+#![no_std]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metadata {
+    pub name: &'static str,
+    pub family: &'static str,
+    pub core: Core,
+    pub memory: &'static [MemoryRegion],
+    pub interrupts: &'static [Interrupt],
+    pub peripherals: &'static [Peripheral],
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Core {
+    pub name: &'static str,
+    pub arch: &'static str,
+    pub xtal_hz: u32,
+    pub gpio_count: u8,
+    pub uart_mux_count: u8,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryKind {
+    Ram,
+    Flash,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRegion {
+    pub name: &'static str,
+    pub kind: MemoryKind,
+    pub address: u64,
+    pub size: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interrupt {
+    pub name: &'static str,
+    pub number: u16,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeripheralInterrupt {
+    pub signal: &'static str,
+    pub interrupt: &'static str,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peripheral {
+    pub name: &'static str,
+    pub address: u64,
+    pub kind: &'static str,
+    pub version: &'static str,
+    pub block: &'static str,
+    pub interrupts: &'static [PeripheralInterrupt],
+}
+pub const ALL_CHIPS: &[&str] = &["bl616", "bl618"];
+pub const ALL_FAMILIES: &[&str] = &["bl616"];
+pub const ALL_PERIPHERAL_NAMES: &[&str] = &["GLB", "HBN", "MCU_MISC", "UART0", "UART1"];
+pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
+    ("glb", &["v2"]),
+    ("hbn", &["v2"]),
+    ("mcu_misc", &["v2"]),
+    ("uart", &["v2"]),
+];
+pub mod chips {
+    pub mod bl616;
+    pub mod bl618;
+}
+#[cfg(feature = "bl616")]
+pub use chips::bl616::METADATA;
+#[cfg(feature = "bl618")]
+pub use chips::bl618::METADATA;

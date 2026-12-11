@@ -1,0 +1,343 @@
+use crate::*;
+pub const METADATA: Metadata = Metadata {
+    name: "BL618",
+    family: "bl616",
+    core: Core {
+        name: "e907",
+        arch: "riscv32",
+        xtal_hz: 40000000,
+        gpio_count: 35,
+        uart_mux_count: 12,
+    },
+    memory: &[
+        MemoryRegion {
+            name: "OCRAM",
+            kind: MemoryKind::Ram,
+            address: 0x62fc0400,
+            size: 0x4fc00,
+        },
+        MemoryRegion {
+            name: "WRAM",
+            kind: MemoryKind::Ram,
+            address: 0x63010000,
+            size: 0x28000,
+        },
+        MemoryRegion {
+            name: "XIP_FLASH",
+            kind: MemoryKind::Flash,
+            address: 0xa0000000,
+            size: 0x400000,
+        },
+    ],
+    interrupts: &[
+        Interrupt {
+            name: "MSOFT",
+            number: 3,
+        },
+        Interrupt {
+            name: "MTIME",
+            number: 7,
+        },
+        Interrupt {
+            name: "MEXT",
+            number: 11,
+        },
+        Interrupt {
+            name: "CLIC_SOFT_PEND",
+            number: 12,
+        },
+        Interrupt {
+            name: "BMX_MCU_BUS_ERR",
+            number: 16,
+        },
+        Interrupt {
+            name: "BMX_MCU_TO",
+            number: 17,
+        },
+        Interrupt {
+            name: "DBI",
+            number: 18,
+        },
+        Interrupt {
+            name: "SDU_SOFT_RST",
+            number: 19,
+        },
+        Interrupt {
+            name: "AUDIO",
+            number: 20,
+        },
+        Interrupt {
+            name: "RF_TOP_INT0",
+            number: 21,
+        },
+        Interrupt {
+            name: "RF_TOP_INT1",
+            number: 22,
+        },
+        Interrupt {
+            name: "SDIO",
+            number: 23,
+        },
+        Interrupt {
+            name: "WIFI_TBTT_SLEEP",
+            number: 24,
+        },
+        Interrupt {
+            name: "SEC_ENG_ID1",
+            number: 25,
+        },
+        Interrupt {
+            name: "SEC_ENG_ID0",
+            number: 26,
+        },
+        Interrupt {
+            name: "SEC_ENG_ID1_CDET",
+            number: 27,
+        },
+        Interrupt {
+            name: "SEC_ENG_ID0_CDET",
+            number: 28,
+        },
+        Interrupt {
+            name: "SF_CTRL_ID1",
+            number: 29,
+        },
+        Interrupt {
+            name: "SF_CTRL_ID0",
+            number: 30,
+        },
+        Interrupt {
+            name: "DMA0_ALL",
+            number: 31,
+        },
+        Interrupt {
+            name: "DVP2BUS_INT0",
+            number: 32,
+        },
+        Interrupt {
+            name: "SDH",
+            number: 33,
+        },
+        Interrupt {
+            name: "DVP2BUS_INT1",
+            number: 34,
+        },
+        Interrupt {
+            name: "WIFI_TBTT_WAKEUP",
+            number: 35,
+        },
+        Interrupt {
+            name: "IRRX",
+            number: 36,
+        },
+        Interrupt {
+            name: "USB",
+            number: 37,
+        },
+        Interrupt {
+            name: "AUPDM",
+            number: 38,
+        },
+        Interrupt {
+            name: "MJPEG",
+            number: 39,
+        },
+        Interrupt {
+            name: "EMAC",
+            number: 40,
+        },
+        Interrupt {
+            name: "GPADC_DMA",
+            number: 41,
+        },
+        Interrupt {
+            name: "EFUSE",
+            number: 42,
+        },
+        Interrupt {
+            name: "SPI0",
+            number: 43,
+        },
+        Interrupt {
+            name: "UART0",
+            number: 44,
+        },
+        Interrupt {
+            name: "UART1",
+            number: 45,
+        },
+        Interrupt {
+            name: "GPIO_DMA",
+            number: 47,
+        },
+        Interrupt {
+            name: "I2C0",
+            number: 48,
+        },
+        Interrupt {
+            name: "PWM",
+            number: 49,
+        },
+        Interrupt {
+            name: "TIMER0_CH0",
+            number: 52,
+        },
+        Interrupt {
+            name: "TIMER0_CH1",
+            number: 53,
+        },
+        Interrupt {
+            name: "TIMER0_WDT",
+            number: 54,
+        },
+        Interrupt {
+            name: "I2C1",
+            number: 55,
+        },
+        Interrupt {
+            name: "I2S",
+            number: 56,
+        },
+        Interrupt {
+            name: "GPIO_INT0",
+            number: 60,
+        },
+        Interrupt {
+            name: "DM",
+            number: 61,
+        },
+        Interrupt {
+            name: "BT",
+            number: 62,
+        },
+        Interrupt {
+            name: "M154_REQ_ACK",
+            number: 63,
+        },
+        Interrupt {
+            name: "M154_INT",
+            number: 64,
+        },
+        Interrupt {
+            name: "M154_AES",
+            number: 65,
+        },
+        Interrupt {
+            name: "PDS_WAKEUP",
+            number: 66,
+        },
+        Interrupt {
+            name: "HBN_OUT0",
+            number: 67,
+        },
+        Interrupt {
+            name: "HBN_OUT1",
+            number: 68,
+        },
+        Interrupt {
+            name: "BOD",
+            number: 69,
+        },
+        Interrupt {
+            name: "WIFI",
+            number: 70,
+        },
+        Interrupt {
+            name: "BZ_PHY_INT",
+            number: 71,
+        },
+        Interrupt {
+            name: "BLE",
+            number: 72,
+        },
+        Interrupt {
+            name: "MAC_INT_TIMER",
+            number: 73,
+        },
+        Interrupt {
+            name: "MAC_INT_MISC",
+            number: 74,
+        },
+        Interrupt {
+            name: "MAC_INT_RX_TRIGGER",
+            number: 75,
+        },
+        Interrupt {
+            name: "MAC_INT_TX_TRIGGER",
+            number: 76,
+        },
+        Interrupt {
+            name: "MAC_INT_GEN",
+            number: 77,
+        },
+        Interrupt {
+            name: "MAC_INT_PROT_TRIGGER",
+            number: 78,
+        },
+        Interrupt {
+            name: "WIFI_IPC",
+            number: 79,
+        },
+    ],
+    peripherals: &[
+        Peripheral {
+            name: "GLB",
+            address: 0x20000000,
+            kind: "glb",
+            version: "v2",
+            block: "Glb",
+            interrupts: &[],
+        },
+        Peripheral {
+            name: "HBN",
+            address: 0x2000f000,
+            kind: "hbn",
+            version: "v2",
+            block: "Hbn",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "OUT0",
+                    interrupt: "HBN_OUT0",
+                },
+                PeripheralInterrupt {
+                    signal: "OUT1",
+                    interrupt: "HBN_OUT1",
+                },
+            ],
+        },
+        Peripheral {
+            name: "MCU_MISC",
+            address: 0x20009000,
+            kind: "mcu_misc",
+            version: "v2",
+            block: "McuMisc",
+            interrupts: &[],
+        },
+        Peripheral {
+            name: "UART0",
+            address: 0x2000a000,
+            kind: "uart",
+            version: "v2",
+            block: "Uart",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "UART0",
+                },
+            ],
+        },
+        Peripheral {
+            name: "UART1",
+            address: 0x2000a100,
+            kind: "uart",
+            version: "v2",
+            block: "Uart",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "UART1",
+                },
+            ],
+        },
+    ],
+};

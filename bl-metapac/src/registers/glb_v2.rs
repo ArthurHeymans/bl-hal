@@ -1,0 +1,571 @@
+#![allow(clippy::missing_safety_doc)]
+#![allow(clippy::identity_op)]
+#![allow(clippy::unnecessary_cast)]
+#![allow(clippy::erasing_op)]
+#![allow(clippy::len_without_is_empty)]
+#![allow(non_camel_case_types)]
+#![allow(non_snake_case)]
+#![allow(unused)]
+//!Peripheral access API (generated using chiptool v0.1.0 (305bd6e 2024-05-06))
+///Global configuration peripheral (GLB v2, BL616/BL618/BL808).
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct Glb {
+    ptr: *mut u8,
+}
+unsafe impl Send for Glb {}
+unsafe impl Sync for Glb {}
+impl Glb {
+    #[inline(always)]
+    pub const unsafe fn from_ptr(ptr: *mut ()) -> Self {
+        Self { ptr: ptr as _ }
+    }
+    #[inline(always)]
+    pub const fn as_ptr(&self) -> *mut () {
+        self.ptr as _
+    }
+    ///System clock configuration 0.
+    #[inline(always)]
+    pub const fn sys_cfg0(self) -> crate::common::Reg<regs::SysCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x90usize) as _) }
+    }
+    ///UART clock divider and gate configuration.
+    #[inline(always)]
+    pub const fn uart_cfg0(
+        self,
+    ) -> crate::common::Reg<regs::UartCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0150usize) as _) }
+    }
+    ///UART signal multiplexer group 0 (signals 0..7).
+    #[inline(always)]
+    pub const fn uart_cfg1(
+        self,
+    ) -> crate::common::Reg<regs::UartMux, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0154usize) as _) }
+    }
+    ///UART signal multiplexer group 1 (signals 8..11).
+    #[inline(always)]
+    pub const fn uart_cfg2(
+        self,
+    ) -> crate::common::Reg<regs::UartMux, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0158usize) as _) }
+    }
+    ///Clock generation gate 0.
+    #[inline(always)]
+    pub const fn cgen_cfg0(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0580usize) as _) }
+    }
+    ///Clock generation gate 1.
+    #[inline(always)]
+    pub const fn cgen_cfg1(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0584usize) as _) }
+    }
+    ///Clock generation gate 2.
+    #[inline(always)]
+    pub const fn cgen_cfg2(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0588usize) as _) }
+    }
+    ///Clock generation gate 3.
+    #[inline(always)]
+    pub const fn cgen_cfg3(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x058cusize) as _) }
+    }
+    ///Per-pad GPIO configuration registers.
+    #[inline(always)]
+    pub const fn gpio_cfg(
+        self,
+        n: usize,
+    ) -> crate::common::Reg<regs::GpioCfg, crate::common::RW> {
+        assert!(n < 46usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x08c4usize + n * 4usize) as _)
+        }
+    }
+    ///GPIO input value banks.
+    #[inline(always)]
+    pub const fn gpio_input(
+        self,
+        n: usize,
+    ) -> crate::common::Reg<u32, crate::common::R> {
+        assert!(n < 2usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x0ac4usize + n * 4usize) as _)
+        }
+    }
+    ///GPIO output value banks.
+    #[inline(always)]
+    pub const fn gpio_output(
+        self,
+        n: usize,
+    ) -> crate::common::Reg<u32, crate::common::RW> {
+        assert!(n < 2usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x0ae4usize + n * 4usize) as _)
+        }
+    }
+    ///GPIO atomic set banks.
+    #[inline(always)]
+    pub const fn gpio_set(self, n: usize) -> crate::common::Reg<u32, crate::common::W> {
+        assert!(n < 2usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x0aecusize + n * 4usize) as _)
+        }
+    }
+    ///GPIO atomic clear banks.
+    #[inline(always)]
+    pub const fn gpio_clear(
+        self,
+        n: usize,
+    ) -> crate::common::Reg<u32, crate::common::W> {
+        assert!(n < 2usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x0af4usize + n * 4usize) as _)
+        }
+    }
+}
+pub mod regs {
+    ///Per-pad GPIO configuration.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct GpioCfg(pub u32);
+    impl GpioCfg {
+        ///Input enable.
+        #[inline(always)]
+        pub const fn ie(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        ///Input enable.
+        #[inline(always)]
+        pub fn set_ie(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        ///Schmitt trigger enable.
+        #[inline(always)]
+        pub const fn smt(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        ///Schmitt trigger enable.
+        #[inline(always)]
+        pub fn set_smt(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        ///Drive strength (0..3).
+        #[inline(always)]
+        pub const fn drv(&self) -> u8 {
+            let val = (self.0 >> 2usize) & 0x03;
+            val as u8
+        }
+        ///Drive strength (0..3).
+        #[inline(always)]
+        pub fn set_drv(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x03 << 2usize)) | (((val as u32) & 0x03) << 2usize);
+        }
+        ///Pull-up enable.
+        #[inline(always)]
+        pub const fn pu(&self) -> bool {
+            let val = (self.0 >> 4usize) & 0x01;
+            val != 0
+        }
+        ///Pull-up enable.
+        #[inline(always)]
+        pub fn set_pu(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+        ///Pull-down enable.
+        #[inline(always)]
+        pub const fn pd(&self) -> bool {
+            let val = (self.0 >> 5usize) & 0x01;
+            val != 0
+        }
+        ///Pull-down enable.
+        #[inline(always)]
+        pub fn set_pd(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u32) & 0x01) << 5usize);
+        }
+        ///Output enable.
+        #[inline(always)]
+        pub const fn oe(&self) -> bool {
+            let val = (self.0 >> 6usize) & 0x01;
+            val != 0
+        }
+        ///Output enable.
+        #[inline(always)]
+        pub fn set_oe(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 6usize)) | (((val as u32) & 0x01) << 6usize);
+        }
+        ///Alternate function selector.
+        #[inline(always)]
+        pub const fn func_sel(&self) -> super::vals::GpioFunc {
+            let val = (self.0 >> 8usize) & 0x1f;
+            super::vals::GpioFunc::from_bits(val as u8)
+        }
+        ///Alternate function selector.
+        #[inline(always)]
+        pub fn set_func_sel(&mut self, val: super::vals::GpioFunc) {
+            self.0 = (self.0 & !(0x1f << 8usize))
+                | (((val.to_bits() as u32) & 0x1f) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn int_mode_set(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_int_mode_set(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 16usize)) | (((val as u32) & 0x0f) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn int_clr(&self) -> bool {
+            let val = (self.0 >> 20usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_int_clr(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 20usize)) | (((val as u32) & 0x01) << 20usize);
+        }
+        #[inline(always)]
+        pub const fn int_stat(&self) -> bool {
+            let val = (self.0 >> 21usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_int_stat(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
+        }
+        #[inline(always)]
+        pub const fn int_mask(&self) -> bool {
+            let val = (self.0 >> 22usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_int_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 22usize)) | (((val as u32) & 0x01) << 22usize);
+        }
+        ///Direct output level.
+        #[inline(always)]
+        pub const fn o(&self) -> bool {
+            let val = (self.0 >> 24usize) & 0x01;
+            val != 0
+        }
+        ///Direct output level.
+        #[inline(always)]
+        pub fn set_o(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 24usize)) | (((val as u32) & 0x01) << 24usize);
+        }
+        ///Set output high.
+        #[inline(always)]
+        pub const fn set(&self) -> bool {
+            let val = (self.0 >> 25usize) & 0x01;
+            val != 0
+        }
+        ///Set output high.
+        #[inline(always)]
+        pub fn set_set(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 25usize)) | (((val as u32) & 0x01) << 25usize);
+        }
+        ///Clear output low.
+        #[inline(always)]
+        pub const fn clr(&self) -> bool {
+            let val = (self.0 >> 26usize) & 0x01;
+            val != 0
+        }
+        ///Clear output low.
+        #[inline(always)]
+        pub fn set_clr(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 26usize)) | (((val as u32) & 0x01) << 26usize);
+        }
+        ///Sampled input level.
+        #[inline(always)]
+        pub const fn i(&self) -> bool {
+            let val = (self.0 >> 28usize) & 0x01;
+            val != 0
+        }
+        ///Sampled input level.
+        #[inline(always)]
+        pub fn set_i(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 28usize)) | (((val as u32) & 0x01) << 28usize);
+        }
+        ///GPIO output control mode.
+        #[inline(always)]
+        pub const fn mode(&self) -> super::vals::GpioMode {
+            let val = (self.0 >> 30usize) & 0x03;
+            super::vals::GpioMode::from_bits(val as u8)
+        }
+        ///GPIO output control mode.
+        #[inline(always)]
+        pub fn set_mode(&mut self, val: super::vals::GpioMode) {
+            self.0 = (self.0 & !(0x03 << 30usize))
+                | (((val.to_bits() as u32) & 0x03) << 30usize);
+        }
+    }
+    impl Default for GpioCfg {
+        #[inline(always)]
+        fn default() -> GpioCfg {
+            GpioCfg(0)
+        }
+    }
+    ///System clock configuration 0.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct SysCfg0(pub u32);
+    impl SysCfg0 {
+        #[inline(always)]
+        pub const fn pll_en(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_pll_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn fclk_en(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_fclk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn hclk_en(&self) -> bool {
+            let val = (self.0 >> 2usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_hclk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
+        }
+        #[inline(always)]
+        pub const fn bclk_en(&self) -> bool {
+            let val = (self.0 >> 3usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_bclk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 3usize)) | (((val as u32) & 0x01) << 3usize);
+        }
+        #[inline(always)]
+        pub const fn hbn_root_clk_sel(&self) -> u8 {
+            let val = (self.0 >> 6usize) & 0x03;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_hbn_root_clk_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x03 << 6usize)) | (((val as u32) & 0x03) << 6usize);
+        }
+        #[inline(always)]
+        pub const fn hclk_div(&self) -> u8 {
+            let val = (self.0 >> 8usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_hclk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 8usize)) | (((val as u32) & 0xff) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn bclk_div(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_bclk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 16usize)) | (((val as u32) & 0xff) << 16usize);
+        }
+    }
+    impl Default for SysCfg0 {
+        #[inline(always)]
+        fn default() -> SysCfg0 {
+            SysCfg0(0)
+        }
+    }
+    ///UART clock divider and gate.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct UartCfg0(pub u32);
+    impl UartCfg0 {
+        #[inline(always)]
+        pub const fn clk_div(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 0usize)) | (((val as u32) & 0x07) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn clk_en(&self) -> bool {
+            let val = (self.0 >> 4usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+    }
+    impl Default for UartCfg0 {
+        #[inline(always)]
+        fn default() -> UartCfg0 {
+            UartCfg0(0)
+        }
+    }
+    ///UART signal multiplexer (8 x 4-bit signal slots).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct UartMux(pub u32);
+    impl UartMux {
+        #[inline(always)]
+        pub const fn sig(&self, n: usize) -> super::vals::UartSignal {
+            assert!(n < 8usize);
+            let offs = 0usize + n * 4usize;
+            let val = (self.0 >> offs) & 0x0f;
+            super::vals::UartSignal::from_bits(val as u8)
+        }
+        #[inline(always)]
+        pub fn set_sig(&mut self, n: usize, val: super::vals::UartSignal) {
+            assert!(n < 8usize);
+            let offs = 0usize + n * 4usize;
+            self.0 = (self.0 & !(0x0f << offs))
+                | (((val.to_bits() as u32) & 0x0f) << offs);
+        }
+    }
+    impl Default for UartMux {
+        #[inline(always)]
+        fn default() -> UartMux {
+            UartMux(0)
+        }
+    }
+}
+pub mod vals {
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum GpioFunc {
+        SDH = 0x0,
+        SPI0 = 0x01,
+        FLASH = 0x02,
+        I2S = 0x03,
+        PDM = 0x04,
+        I2C0 = 0x05,
+        I2C1 = 0x06,
+        UART = 0x07,
+        EMAC = 0x08,
+        CAM = 0x09,
+        ANALOG = 0x0a,
+        GPIO = 0x0b,
+        _RESERVED_c = 0x0c,
+        _RESERVED_d = 0x0d,
+        _RESERVED_e = 0x0e,
+        _RESERVED_f = 0x0f,
+        PWM0 = 0x10,
+        PWM1 = 0x11,
+        SPI1 = 0x12,
+        _RESERVED_13 = 0x13,
+        _RESERVED_14 = 0x14,
+        _RESERVED_15 = 0x15,
+        DBI_B = 0x16,
+        DBI_C = 0x17,
+        _RESERVED_18 = 0x18,
+        _RESERVED_19 = 0x19,
+        _RESERVED_1a = 0x1a,
+        _RESERVED_1b = 0x1b,
+        _RESERVED_1c = 0x1c,
+        _RESERVED_1d = 0x1d,
+        _RESERVED_1e = 0x1e,
+        CLOCK_OUT = 0x1f,
+    }
+    impl GpioFunc {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> GpioFunc {
+            unsafe { core::mem::transmute(val & 0x1f) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for GpioFunc {
+        #[inline(always)]
+        fn from(val: u8) -> GpioFunc {
+            GpioFunc::from_bits(val)
+        }
+    }
+    impl From<GpioFunc> for u8 {
+        #[inline(always)]
+        fn from(val: GpioFunc) -> u8 {
+            GpioFunc::to_bits(val)
+        }
+    }
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum GpioMode {
+        NORMAL = 0x0,
+        SET_CLEAR = 0x01,
+        PROGRAMMABLE = 0x02,
+        BUFFERED_SET_CLEAR = 0x03,
+    }
+    impl GpioMode {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> GpioMode {
+            unsafe { core::mem::transmute(val & 0x03) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for GpioMode {
+        #[inline(always)]
+        fn from(val: u8) -> GpioMode {
+            GpioMode::from_bits(val)
+        }
+    }
+    impl From<GpioMode> for u8 {
+        #[inline(always)]
+        fn from(val: GpioMode) -> u8 {
+            GpioMode::to_bits(val)
+        }
+    }
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum UartSignal {
+        RTS0 = 0x0,
+        CTS0 = 0x01,
+        TXD0 = 0x02,
+        RXD0 = 0x03,
+        RTS1 = 0x04,
+        CTS1 = 0x05,
+        TXD1 = 0x06,
+        RXD1 = 0x07,
+        _RESERVED_8 = 0x08,
+        _RESERVED_9 = 0x09,
+        _RESERVED_a = 0x0a,
+        _RESERVED_b = 0x0b,
+        _RESERVED_c = 0x0c,
+        _RESERVED_d = 0x0d,
+        _RESERVED_e = 0x0e,
+        _RESERVED_f = 0x0f,
+    }
+    impl UartSignal {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> UartSignal {
+            unsafe { core::mem::transmute(val & 0x0f) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for UartSignal {
+        #[inline(always)]
+        fn from(val: u8) -> UartSignal {
+            UartSignal::from_bits(val)
+        }
+    }
+    impl From<UartSignal> for u8 {
+        #[inline(always)]
+        fn from(val: UartSignal) -> u8 {
+            UartSignal::to_bits(val)
+        }
+    }
+}

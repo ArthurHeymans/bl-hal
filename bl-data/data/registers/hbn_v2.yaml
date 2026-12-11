@@ -1,0 +1,65 @@
+block/Hbn:
+  description: Hibernation control peripheral (HBN v2, BL616/BL618/BL808).
+  items:
+    - name: ctl
+      description: Miscellaneous hibernation control.
+      byte_offset: 0x00
+    - name: time_l
+      description: Low 32 bits of hibernate time.
+      byte_offset: 0x04
+    - name: time_h
+      description: High 32 bits of hibernate time.
+      byte_offset: 0x08
+    - name: rtc_time_l
+      description: Low 32 bits of RTC counter.
+      byte_offset: 0x0c
+      access: Read
+    - name: rtc_time_h
+      description: High 32 bits of RTC counter.
+      byte_offset: 0x10
+      access: Read
+    - name: glb
+      description: Global clock source selection in HBN domain.
+      byte_offset: 0x30
+      fieldset: HbnGlb
+
+fieldset/HbnGlb:
+  description: HBN global clock configuration.
+  fields:
+    - name: root_clk_sel1
+      description: XCLK source (0 = RC32M, 1 = XTAL).
+      bit_offset: 0
+      bit_size: 1
+      enum: RootClkSel1
+    - name: root_clk_sel2
+      description: MCU root clock source (0 = XCLK, 1 = PLL).
+      bit_offset: 1
+      bit_size: 1
+      enum: RootClkSel2
+    - name: uart_clk_sel
+      description: Low bit of UART clock source selector.
+      bit_offset: 2
+      bit_size: 1
+    - name: f32k_sel
+      bit_offset: 3
+      bit_size: 2
+    - name: uart_clk_sel2
+      description: High bit of UART clock source selector.
+      bit_offset: 15
+      bit_size: 1
+
+enum/RootClkSel1:
+  bit_size: 1
+  variants:
+    - name: RC32M
+      value: 0
+    - name: XTAL
+      value: 1
+
+enum/RootClkSel2:
+  bit_size: 1
+  variants:
+    - name: XCLK
+      value: 0
+    - name: PLL
+      value: 1

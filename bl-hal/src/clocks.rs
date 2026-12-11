@@ -1,0 +1,73 @@
+//! Clock configuration and live frequency queries for BL616/BL618.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::pac;
+use crate::pac::hbn::vals::RootClkSel1;
+
+static XCLK_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
+static UART_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
+
+/// Clock configuration passed to [`crate::init`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// External crystal frequency in Hz (40 MHz on standard BL616/BL618 boards).
+    pub xtal_hz: u32,
+    /// UART clock divider minus one (0..=7, actual divide is `uart_div + 1`).
+    pub uart_div: u8,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            xtal_hz: crate::XTAL_HZ,
+            uart_div: 0,
+        }
+    }
+}
+
+/// Active clock frequencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clocks {
+    pub xclk_hz: u32,
+    pub uart_hz: u32,
+}
+
+/// Read the live XCLK selection from HBN and route UART clocks from XCLK.
+pub(crate) fn init(config: Config) -> Clocks {
+    assert!(config.uart_div <= 7, "UART divider must be in 0..=7");
+
+    let xclk_hz = match pac::HBN.glb().read().root_clk_sel1() {
+        RootClkSel1::RC32M => 32_000_000,
+        RootClkSel1::XTAL => config.xtal_hz,
+    };
+
+    // Select XCLK as the UART clock source (uart_clk_sel = 1, uart_clk_sel2 = 0)
+    // and enable the UART clock gate inside a critical section.
+    critical_section::with(|_| {
+        pac::GLB.uart_cfg0().modify(|w| w.set_clk_en(false));
+        pac::HBN.glb().modify(|w| {
+            w.set_uart_clk_sel(true);
+            w.set_uart_clk_sel2(false);
+        });
+        pac::GLB.uart_cfg0().modify(|w| {
+            w.set_clk_div(config.uart_div);
+            w.set_clk_en(true);
+        });
+    });
+
+    let uart_hz = xclk_hz / (u32::from(config.uart_div) + 1);
+    XCLK_HZ.store(xclk_hz, Ordering::Relaxed);
+    UART_HZ.store(uart_hz, Ordering::Relaxed);
+
+    Clocks { xclk_hz, uart_hz }
+}
+
+/// Current active clock frequencies.
+#[inline]
+pub fn clocks() -> Clocks {
+    Clocks {
+        xclk_hz: XCLK_HZ.load(Ordering::Relaxed),
+        uart_hz: UART_HZ.load(Ordering::Relaxed),
+    }
+}

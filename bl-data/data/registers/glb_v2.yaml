@@ -1,0 +1,249 @@
+block/Glb:
+  description: Global configuration peripheral (GLB v2, BL616/BL618/BL808).
+  items:
+    - name: sys_cfg0
+      description: System clock configuration 0.
+      byte_offset: 0x090
+      fieldset: SysCfg0
+    - name: uart_cfg0
+      description: UART clock divider and gate configuration.
+      byte_offset: 0x150
+      fieldset: UartCfg0
+    - name: uart_cfg1
+      description: UART signal multiplexer group 0 (signals 0..7).
+      byte_offset: 0x154
+      fieldset: UartMux
+    - name: uart_cfg2
+      description: UART signal multiplexer group 1 (signals 8..11).
+      byte_offset: 0x158
+      fieldset: UartMux
+    - name: cgen_cfg0
+      description: Clock generation gate 0.
+      byte_offset: 0x580
+    - name: cgen_cfg1
+      description: Clock generation gate 1.
+      byte_offset: 0x584
+    - name: cgen_cfg2
+      description: Clock generation gate 2.
+      byte_offset: 0x588
+    - name: cgen_cfg3
+      description: Clock generation gate 3.
+      byte_offset: 0x58c
+    - name: gpio_cfg
+      description: Per-pad GPIO configuration registers.
+      byte_offset: 0x8c4
+      array:
+        len: 46
+        stride: 4
+      fieldset: GpioCfg
+    - name: gpio_input
+      description: GPIO input value banks.
+      byte_offset: 0xac4
+      access: Read
+      array:
+        len: 2
+        stride: 4
+    - name: gpio_output
+      description: GPIO output value banks.
+      byte_offset: 0xae4
+      array:
+        len: 2
+        stride: 4
+    - name: gpio_set
+      description: GPIO atomic set banks.
+      byte_offset: 0xaec
+      access: Write
+      array:
+        len: 2
+        stride: 4
+    - name: gpio_clear
+      description: GPIO atomic clear banks.
+      byte_offset: 0xaf4
+      access: Write
+      array:
+        len: 2
+        stride: 4
+
+fieldset/SysCfg0:
+  description: System clock configuration 0.
+  fields:
+    - name: pll_en
+      bit_offset: 0
+      bit_size: 1
+    - name: fclk_en
+      bit_offset: 1
+      bit_size: 1
+    - name: hclk_en
+      bit_offset: 2
+      bit_size: 1
+    - name: bclk_en
+      bit_offset: 3
+      bit_size: 1
+    - name: hbn_root_clk_sel
+      bit_offset: 6
+      bit_size: 2
+    - name: hclk_div
+      bit_offset: 8
+      bit_size: 8
+    - name: bclk_div
+      bit_offset: 16
+      bit_size: 8
+
+fieldset/UartCfg0:
+  description: UART clock divider and gate.
+  fields:
+    - name: clk_div
+      bit_offset: 0
+      bit_size: 3
+    - name: clk_en
+      bit_offset: 4
+      bit_size: 1
+
+fieldset/UartMux:
+  description: UART signal multiplexer (8 x 4-bit signal slots).
+  fields:
+    - name: sig
+      bit_offset: 0
+      bit_size: 4
+      array:
+        len: 8
+        stride: 4
+      enum: UartSignal
+
+fieldset/GpioCfg:
+  description: Per-pad GPIO configuration.
+  fields:
+    - name: ie
+      description: Input enable.
+      bit_offset: 0
+      bit_size: 1
+    - name: smt
+      description: Schmitt trigger enable.
+      bit_offset: 1
+      bit_size: 1
+    - name: drv
+      description: Drive strength (0..3).
+      bit_offset: 2
+      bit_size: 2
+    - name: pu
+      description: Pull-up enable.
+      bit_offset: 4
+      bit_size: 1
+    - name: pd
+      description: Pull-down enable.
+      bit_offset: 5
+      bit_size: 1
+    - name: oe
+      description: Output enable.
+      bit_offset: 6
+      bit_size: 1
+    - name: func_sel
+      description: Alternate function selector.
+      bit_offset: 8
+      bit_size: 5
+      enum: GpioFunc
+    - name: int_mode_set
+      bit_offset: 16
+      bit_size: 4
+    - name: int_clr
+      bit_offset: 20
+      bit_size: 1
+    - name: int_stat
+      bit_offset: 21
+      bit_size: 1
+    - name: int_mask
+      bit_offset: 22
+      bit_size: 1
+    - name: o
+      description: Direct output level.
+      bit_offset: 24
+      bit_size: 1
+    - name: set
+      description: Set output high.
+      bit_offset: 25
+      bit_size: 1
+    - name: clr
+      description: Clear output low.
+      bit_offset: 26
+      bit_size: 1
+    - name: i
+      description: Sampled input level.
+      bit_offset: 28
+      bit_size: 1
+    - name: mode
+      description: GPIO output control mode.
+      bit_offset: 30
+      bit_size: 2
+      enum: GpioMode
+
+enum/UartSignal:
+  bit_size: 4
+  variants:
+    - name: RTS0
+      value: 0
+    - name: CTS0
+      value: 1
+    - name: TXD0
+      value: 2
+    - name: RXD0
+      value: 3
+    - name: RTS1
+      value: 4
+    - name: CTS1
+      value: 5
+    - name: TXD1
+      value: 6
+    - name: RXD1
+      value: 7
+
+enum/GpioFunc:
+  bit_size: 5
+  variants:
+    - name: SDH
+      value: 0
+    - name: SPI0
+      value: 1
+    - name: FLASH
+      value: 2
+    - name: I2S
+      value: 3
+    - name: PDM
+      value: 4
+    - name: I2C0
+      value: 5
+    - name: I2C1
+      value: 6
+    - name: UART
+      value: 7
+    - name: EMAC
+      value: 8
+    - name: CAM
+      value: 9
+    - name: ANALOG
+      value: 10
+    - name: GPIO
+      value: 11
+    - name: PWM0
+      value: 16
+    - name: PWM1
+      value: 17
+    - name: SPI1
+      value: 18
+    - name: DBI_B
+      value: 22
+    - name: DBI_C
+      value: 23
+    - name: CLOCK_OUT
+      value: 31
+
+enum/GpioMode:
+  bit_size: 2
+  variants:
+    - name: NORMAL
+      value: 0
+    - name: SET_CLEAR
+      value: 1
+    - name: PROGRAMMABLE
+      value: 2
+    - name: BUFFERED_SET_CLEAR
+      value: 3

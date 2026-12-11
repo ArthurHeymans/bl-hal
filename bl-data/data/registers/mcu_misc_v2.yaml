@@ -1,0 +1,27 @@
+block/McuMisc:
+  description: MCU miscellaneous control peripheral (BL616/BL618).
+  items:
+    - name: e907_rtc
+      description: E907 machine timer (MTIME) clock configuration.
+      byte_offset: 0x14
+      fieldset: E907Rtc
+
+fieldset/E907Rtc:
+  description: E907 machine timer clock divider and enable.
+  fields:
+    - name: div
+      description: Clock divider minus one (0..1023 -> divide by 1..1024).
+      bit_offset: 0
+      bit_size: 10
+    - name: src_mcu_clk
+      description: Clock source (0 = XCLK, 1 = MCU clock).
+      bit_offset: 29
+      bit_size: 1
+    - name: rst
+      description: Reset machine timer counter.
+      bit_offset: 30
+      bit_size: 1
+    - name: en
+      description: Enable machine timer clock.
+      bit_offset: 31
+      bit_size: 1

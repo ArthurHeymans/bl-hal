@@ -1,0 +1,14 @@
+# BL616/BL618 memory regions.
+# OCRAM keeps the 0x400-byte hole used by vendor RAM boot images.
+- name: OCRAM
+  kind: ram
+  address: 0x62fc0400
+  size: 0x4fc00
+- name: WRAM
+  kind: ram
+  address: 0x63010000
+  size: 0x28000
+- name: XIP_FLASH
+  kind: flash
+  address: 0xa0000000
+  size: 0x400000

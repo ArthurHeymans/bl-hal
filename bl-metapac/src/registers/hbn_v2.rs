@@ -1,0 +1,183 @@
+#![allow(clippy::missing_safety_doc)]
+#![allow(clippy::identity_op)]
+#![allow(clippy::unnecessary_cast)]
+#![allow(clippy::erasing_op)]
+#![allow(clippy::len_without_is_empty)]
+#![allow(non_camel_case_types)]
+#![allow(non_snake_case)]
+#![allow(unused)]
+//!Peripheral access API (generated using chiptool v0.1.0 (305bd6e 2024-05-06))
+///Hibernation control peripheral (HBN v2, BL616/BL618/BL808).
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct Hbn {
+    ptr: *mut u8,
+}
+unsafe impl Send for Hbn {}
+unsafe impl Sync for Hbn {}
+impl Hbn {
+    #[inline(always)]
+    pub const unsafe fn from_ptr(ptr: *mut ()) -> Self {
+        Self { ptr: ptr as _ }
+    }
+    #[inline(always)]
+    pub const fn as_ptr(&self) -> *mut () {
+        self.ptr as _
+    }
+    ///Miscellaneous hibernation control.
+    #[inline(always)]
+    pub const fn ctl(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0usize) as _) }
+    }
+    ///Low 32 bits of hibernate time.
+    #[inline(always)]
+    pub const fn time_l(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x04usize) as _) }
+    }
+    ///High 32 bits of hibernate time.
+    #[inline(always)]
+    pub const fn time_h(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x08usize) as _) }
+    }
+    ///Low 32 bits of RTC counter.
+    #[inline(always)]
+    pub const fn rtc_time_l(self) -> crate::common::Reg<u32, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0cusize) as _) }
+    }
+    ///High 32 bits of RTC counter.
+    #[inline(always)]
+    pub const fn rtc_time_h(self) -> crate::common::Reg<u32, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x10usize) as _) }
+    }
+    ///Global clock source selection in HBN domain.
+    #[inline(always)]
+    pub const fn glb(self) -> crate::common::Reg<regs::HbnGlb, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x30usize) as _) }
+    }
+}
+pub mod regs {
+    ///HBN global clock configuration.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct HbnGlb(pub u32);
+    impl HbnGlb {
+        ///XCLK source (0 = RC32M, 1 = XTAL).
+        #[inline(always)]
+        pub const fn root_clk_sel1(&self) -> super::vals::RootClkSel1 {
+            let val = (self.0 >> 0usize) & 0x01;
+            super::vals::RootClkSel1::from_bits(val as u8)
+        }
+        ///XCLK source (0 = RC32M, 1 = XTAL).
+        #[inline(always)]
+        pub fn set_root_clk_sel1(&mut self, val: super::vals::RootClkSel1) {
+            self.0 = (self.0 & !(0x01 << 0usize))
+                | (((val.to_bits() as u32) & 0x01) << 0usize);
+        }
+        ///MCU root clock source (0 = XCLK, 1 = PLL).
+        #[inline(always)]
+        pub const fn root_clk_sel2(&self) -> super::vals::RootClkSel2 {
+            let val = (self.0 >> 1usize) & 0x01;
+            super::vals::RootClkSel2::from_bits(val as u8)
+        }
+        ///MCU root clock source (0 = XCLK, 1 = PLL).
+        #[inline(always)]
+        pub fn set_root_clk_sel2(&mut self, val: super::vals::RootClkSel2) {
+            self.0 = (self.0 & !(0x01 << 1usize))
+                | (((val.to_bits() as u32) & 0x01) << 1usize);
+        }
+        ///Low bit of UART clock source selector.
+        #[inline(always)]
+        pub const fn uart_clk_sel(&self) -> bool {
+            let val = (self.0 >> 2usize) & 0x01;
+            val != 0
+        }
+        ///Low bit of UART clock source selector.
+        #[inline(always)]
+        pub fn set_uart_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
+        }
+        #[inline(always)]
+        pub const fn f32k_sel(&self) -> u8 {
+            let val = (self.0 >> 3usize) & 0x03;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_f32k_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x03 << 3usize)) | (((val as u32) & 0x03) << 3usize);
+        }
+        ///High bit of UART clock source selector.
+        #[inline(always)]
+        pub const fn uart_clk_sel2(&self) -> bool {
+            let val = (self.0 >> 15usize) & 0x01;
+            val != 0
+        }
+        ///High bit of UART clock source selector.
+        #[inline(always)]
+        pub fn set_uart_clk_sel2(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 15usize)) | (((val as u32) & 0x01) << 15usize);
+        }
+    }
+    impl Default for HbnGlb {
+        #[inline(always)]
+        fn default() -> HbnGlb {
+            HbnGlb(0)
+        }
+    }
+}
+pub mod vals {
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum RootClkSel1 {
+        RC32M = 0x0,
+        XTAL = 0x01,
+    }
+    impl RootClkSel1 {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> RootClkSel1 {
+            unsafe { core::mem::transmute(val & 0x01) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for RootClkSel1 {
+        #[inline(always)]
+        fn from(val: u8) -> RootClkSel1 {
+            RootClkSel1::from_bits(val)
+        }
+    }
+    impl From<RootClkSel1> for u8 {
+        #[inline(always)]
+        fn from(val: RootClkSel1) -> u8 {
+            RootClkSel1::to_bits(val)
+        }
+    }
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum RootClkSel2 {
+        XCLK = 0x0,
+        PLL = 0x01,
+    }
+    impl RootClkSel2 {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> RootClkSel2 {
+            unsafe { core::mem::transmute(val & 0x01) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for RootClkSel2 {
+        #[inline(always)]
+        fn from(val: u8) -> RootClkSel2 {
+            RootClkSel2::from_bits(val)
+        }
+    }
+    impl From<RootClkSel2> for u8 {
+        #[inline(always)]
+        fn from(val: RootClkSel2) -> u8 {
+            RootClkSel2::to_bits(val)
+        }
+    }
+}

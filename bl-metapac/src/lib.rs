@@ -1,0 +1,20 @@
+#![no_std]
+#![allow(non_camel_case_types)]
+#![allow(unused)]
+pub mod common;
+pub mod registers {
+    pub mod glb_v2;
+    pub mod hbn_v2;
+    pub mod mcu_misc_v2;
+    pub mod uart_v2;
+}
+pub mod chips {
+    #[cfg(feature = "bl616")]
+    pub mod bl616;
+    #[cfg(feature = "bl618")]
+    pub mod bl618;
+}
+#[cfg(feature = "bl616")]
+pub use chips::bl616::*;
+#[cfg(feature = "bl618")]
+pub use chips::bl618::*;
