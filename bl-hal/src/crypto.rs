@@ -337,6 +337,11 @@ pub enum AesKey<'a> {
     Aes256(&'a [u8; 32]),
 }
 
+enum AesOutput<'a> {
+    All(&'a mut [u8]),
+    FinalBlock(&'a mut [u8; 16]),
+}
+
 /// Hardware AES accelerator (`SEC_ENG` AES0) supporting ECB, CBC, and CTR modes.
 pub struct Aes<'d> {
     _marker: PhantomData<&'d mut SEC_ENG>,
@@ -364,9 +369,9 @@ impl Aes<'_> {
         key: AesKey<'_>,
         iv: Option<&[u8; 16]>,
         input: &[u8],
-        output: &mut [u8],
+        mut output: AesOutput<'_>,
     ) -> Result<(), Error> {
-        if input.len() != output.len() || !input.len().is_multiple_of(16) {
+        if matches!(&output, AesOutput::All(buf) if input.len() != buf.len()) || !input.len().is_multiple_of(16) {
             return Err(Error::InvalidLength);
         }
         if input.is_empty() {
@@ -446,9 +451,16 @@ impl Aes<'_> {
             regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(false));
             fence_after_dma();
 
-            let (words, _) = output[offset..offset + chunk_len].as_chunks_mut::<4>();
-            for (i, word) in words.iter_mut().enumerate() {
-                *word = unsafe { out_dma.cast::<u32>().add(i).read_volatile() }.to_ne_bytes();
+            // CBC-MAC only needs the last ciphertext block. Leave all
+            // intermediate results on the engine side of the uncached bus.
+            let end = offset + chunk_len;
+            let (start, dst): (usize, &mut [u8]) = match &mut output {
+                AesOutput::All(buf) => (0, &mut buf[offset..end]),
+                AesOutput::FinalBlock(block) if end == input.len() => (chunk_len - 16, &mut block[..]),
+                AesOutput::FinalBlock(_) => (0, &mut []),
+            };
+            for (i, word) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *word = unsafe { out_dma.cast::<u32>().add(start / 4 + i).read_volatile() }.to_ne_bytes();
             }
 
             offset += chunk_len;
@@ -470,7 +482,7 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(0, false, key, None, input, output)
+        self.run(0, false, key, None, input, AesOutput::All(output))
     }
 
     /// AES-ECB decrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -480,7 +492,7 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(0, true, key, None, input, output)
+        self.run(0, true, key, None, input, AesOutput::All(output))
     }
 
     /// AES-CBC encrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -491,7 +503,7 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(2, false, key, Some(iv), input, output)
+        self.run(2, false, key, Some(iv), input, AesOutput::All(output))
     }
 
     /// AES-CBC decrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -502,7 +514,7 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(2, true, key, Some(iv), input, output)
+        self.run(2, true, key, Some(iv), input, AesOutput::All(output))
     }
 
     /// AES-CTR encrypt/decrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -513,7 +525,7 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(1, false, key, Some(iv), input, output)
+        self.run(1, false, key, Some(iv), input, AesOutput::All(output))
     }
 
     /// Compute the 8-byte RFC 3610 CBC-MAC tag (`M=8, L=2`, IEEE 802.11i CCMP) using `SEC_ENG`
@@ -537,30 +549,24 @@ impl Aes<'_> {
         hdr_blks[16..18].copy_from_slice(&(aad.len() as u16).to_be_bytes());
         hdr_blks[18..18 + aad.len()].copy_from_slice(aad);
 
-        let mut cbc_out = [0u8; 256];
-        let mut iv = [0u8; 16];
-        self.encrypt_cbc(AesKey::Aes128(key), &iv, &hdr_blks, &mut cbc_out[..48])?;
-        iv.copy_from_slice(&cbc_out[32..48]);
-
-        let mut offset = 0usize;
-        let mut chunk_in = [0u8; 256];
-        while offset < plaintext.len() {
-            let take = (plaintext.len() - offset).min(256);
-            let padded = (take + 15) & !15;
-            chunk_in[..take].copy_from_slice(&plaintext[offset..offset + take]);
-            chunk_in[take..padded].fill(0);
-            self.encrypt_cbc(
-                AesKey::Aes128(key),
-                &iv,
-                &chunk_in[..padded],
-                &mut cbc_out[..padded],
-            )?;
-            iv.copy_from_slice(&cbc_out[padded - 16..padded]);
-            offset += take;
+        let mut mac = [0u8; 16];
+        let mut absorb = |bytes: &[u8]| {
+            let iv = mac;
+            self.run(2, false, AesKey::Aes128(key), Some(&iv), bytes, AesOutput::FinalBlock(&mut mac))
+        };
+        let header_len = (18 + aad.len()).next_multiple_of(16);
+        absorb(&hdr_blks[..header_len])?;
+        let (blocks, tail) = plaintext.as_chunks::<16>();
+        if !blocks.is_empty() {
+            absorb(blocks.as_flattened())?;
         }
-
+        if !tail.is_empty() {
+            let mut last = [0;16];
+            last[..tail.len()].copy_from_slice(tail);
+            absorb(&last)?;
+        }
         let mut tag = [0u8; 8];
-        tag.copy_from_slice(&iv[0..8]);
+        tag.copy_from_slice(&mac[0..8]);
         Ok(tag)
     }
 

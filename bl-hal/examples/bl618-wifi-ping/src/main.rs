@@ -192,6 +192,13 @@ async fn wifi_main(spawner: Spawner) {
             .ccm_decrypt_128(&key, &nonce, &aad, &mut buf, &tag)
             .expect("hw ccm dec");
         let dec_us = t1.elapsed().as_micros();
+        // Independent OpenSSL AES-128-CCM tags. The second case crosses two
+        // DMA boundaries, ends in a partial block and uses one AAD block.
+        let ok = ok && buf == [0xa5; 1472] && tag == 0xf61ed03a25464888u64.to_be_bytes();
+        let mut short_nonce = nonce;
+        short_nonce[0] = 0x12;
+        let short = parts.aes.ccm_encrypt_128(&key, &short_nonce, &aad[..8], &mut buf[..513]);
+        let ok = ok && short == Ok(0xf1d7ae3208e1c4b9u64.to_be_bytes());
         line.clear();
         let _ = writeln!(
             line,
