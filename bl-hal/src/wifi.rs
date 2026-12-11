@@ -4,6 +4,8 @@
 //! initialization, channel tuning (`1..=13`, 20 MHz), and passive 802.11 Beacon / Probe Response
 //! scanning with zero C blobs.
 
+use core::cell::UnsafeCell;
+use core::mem::offset_of;
 use core::sync::atomic::{Ordering, compiler_fence};
 
 use crate::Peri;
@@ -21,6 +23,8 @@ pub enum Error {
     CalibrationFailed,
     /// NXMAC failed to transition state within timeout.
     MacTimeout,
+    /// `.wifi_ram` DMA buffer was not linked into BL616 WRAM (`0x6301_0000..0x6303_8000` / `0x2301_0000..0x2303_8000`).
+    InvalidDmaMemory,
 }
 
 /// Discovered 802.11 access point from a Beacon or Probe Response frame.
@@ -32,10 +36,16 @@ pub struct ApInfo {
     pub ssid: [u8; 32],
     /// Length of valid SSID bytes (`0..=32`).
     pub ssid_len: u8,
-    /// 2.4 GHz channel (`1..=13`).
+    /// 2.4 GHz channel (`1..=13`, parsed from DS Parameter Set IE when present).
     pub channel: u8,
     /// Measured signal strength in dBm (`rx_vec_1.rssi1`).
     pub rssi_dbm: i8,
+}
+
+impl Default for ApInfo {
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 impl ApInfo {
@@ -65,6 +75,86 @@ pub struct ScanStats {
 
 const RX_BUF1_LEN: usize = 16 * 1024;
 const RX_BUF2_LEN: usize = 1024;
+const RXDESC_SIZE: u32 = 0x9C;
+const RX_HD_OFFSET: usize = 0x14;
+const RX_HD_PATTERN: u32 = 0xBAAD_F00D;
+const WRAM_UNCACHED_START: u32 = 0x2301_0000;
+const WRAM_UNCACHED_END: u32 = 0x2303_8000;
+
+/// RivieraWaves NXMAC RX header descriptor (`struct rx_hd`, 68 bytes at `rxdesc + 0x14`).
+#[repr(C)]
+struct RxHd {
+    upatternrx: u32,
+    next: u32,
+    first_pbd_ptr: u32,
+    rxdesc: u32,
+    datastartptr: u32,
+    dataendptr: u32,
+    headerctrlinfo: u32,
+    frmlen: u16,
+    ampdu_stat_info: u16,
+    tsflo: u32,
+    tsfhi: u32,
+    rx_vec_1: [u8; 16],
+    rx_vec_2: [u8; 8],
+    statinfo: u32,
+}
+
+/// RivieraWaves NXMAC RX payload buffer descriptor (`struct rx_pbd`, 20 bytes).
+#[repr(C)]
+struct RxPbd {
+    upattern: u32,
+    next: u32,
+    datastartptr: u32,
+    dataendptr: u32,
+    bufstatinfo: u16,
+    reserved: u16,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<RxHd>() == 68);
+    assert!(offset_of!(RxHd, upatternrx) == 0x00);
+    assert!(offset_of!(RxHd, first_pbd_ptr) == 0x08);
+    assert!(offset_of!(RxHd, frmlen) == 0x1C);
+    assert!(offset_of!(RxHd, rx_vec_1) == 0x28);
+    assert!(offset_of!(RxHd, statinfo) == 0x40);
+
+    assert!(core::mem::size_of::<RxPbd>() == 20);
+    assert!(offset_of!(RxPbd, next) == 0x04);
+    assert!(offset_of!(RxPbd, datastartptr) == 0x08);
+    assert!(offset_of!(RxPbd, dataendptr) == 0x0C);
+    assert!(offset_of!(RxPbd, bufstatinfo) == 0x10);
+};
+
+#[repr(C, align(32))]
+struct WifiDmaMem {
+    rx_buf1: [u8; RX_BUF1_LEN],
+    rx_buf2: [u8; RX_BUF2_LEN],
+}
+
+struct WifiDmaCell(UnsafeCell<WifiDmaMem>);
+unsafe impl Sync for WifiDmaCell {}
+
+#[unsafe(link_section = ".wifi_ram")]
+static WIFI_DMA: WifiDmaCell = WifiDmaCell(UnsafeCell::new(WifiDmaMem {
+    rx_buf1: [0; RX_BUF1_LEN],
+    rx_buf2: [0; RX_BUF2_LEN],
+}));
+
+#[inline]
+fn wram_uncached_addr(ptr: *mut u8, len: usize) -> Result<u32, Error> {
+    let raw = ptr as usize as u32;
+    let uncached = if (raw & 0xF000_0000) == 0x6000_0000 {
+        raw & !0x4000_0000
+    } else {
+        raw
+    };
+    let end = uncached.checked_add(len as u32).ok_or(Error::InvalidDmaMemory)?;
+    if (uncached & 3) != 0 || uncached < WRAM_UNCACHED_START || end > WRAM_UNCACHED_END {
+        return Err(Error::InvalidDmaMemory);
+    }
+    Ok(uncached)
+}
 
 #[inline]
 fn fence_after_dma() {
@@ -89,6 +179,10 @@ fn mtime_now_us() -> u64 {
 }
 
 /// Pure-Rust BL616/BL618 2.4 GHz Wi-Fi driver (Phase 1: passive 802.11 monitor / beacon scan).
+///
+/// Note: BL616 shares the 2.4 GHz RF front-end and coex arbiter between Wi-Fi and 802.15.4/BLE.
+/// Creating `Wifi` configures the shared RF/coex path for Wi-Fi and resets BLE/802.15.4 bits in
+/// `GLB_SWRST_CFG0`; drop `Wifi` before using `m154::Radio`.
 pub struct Wifi<'d> {
     _peri: Peri<'d, WIFI>,
     rx1_start: u32,
@@ -100,7 +194,15 @@ pub struct Wifi<'d> {
 impl<'d> Wifi<'d> {
     /// Power on the 2.4 GHz RF front-end, run VCO calibration, load Wi-Fi PHY + AGC microcode,
     /// and initialize the NXMAC controller in passive monitor mode on channel 1.
+    ///
+    /// Requires the linker script to place `.wifi_ram` inside BL616 WRAM (`> WRAM`).
     pub fn new(peri: Peri<'d, WIFI>) -> Result<Self, Error> {
+        let dma_base = WIFI_DMA.0.get();
+        let rx1_start = wram_uncached_addr(unsafe { (*dma_base).rx_buf1.as_mut_ptr() }, RX_BUF1_LEN)?;
+        let rx1_end = rx1_start + RX_BUF1_LEN as u32;
+        let rx2_start = wram_uncached_addr(unsafe { (*dma_base).rx_buf2.as_mut_ptr() }, RX_BUF2_LEN)?;
+        let rx2_end = rx2_start + RX_BUF2_LEN as u32;
+
         // 1. Ungate Wi-Fi AHB clock (GLB_CGEN_CFG2 bit 4) and release Wi-Fi reset (GLB_SWRST_CFG0 bit 4).
         rf::mmio_rmw(0x2000_0588, !0x10, 0x10);
         rf::mmio_rmw(0x2000_0540, !0x10, 0x10);
@@ -125,15 +227,19 @@ impl<'d> Wifi<'d> {
             rf::mmio_rmw(addr, pres, set);
         }
 
-        // 3. RivieraWaves NXMAC init + hardware circular RX ring buffers (in uncached WRAM
-        //    at 0x2301_0000, which is directly accessible by the Wi-Fi MAC DMA master).
-        let rx1_start: u32 = 0x2301_0000;
-        let rx1_end: u32 = rx1_start + RX_BUF1_LEN as u32;
-        let rx2_start: u32 = 0x2301_4000;
-        let rx2_end: u32 = rx2_start + RX_BUF2_LEN as u32;
+        // 3. Zero WRAM RX rings and initialize RivieraWaves NXMAC (before phy_init so dma_sw_rst
+        //    does not wipe 0x24B0_0700 / 0x24B0_0310 written by phy_init/bba_init).
         unsafe {
-            core::ptr::write_bytes(core::ptr::with_exposed_provenance_mut::<u8>(rx1_start as usize), 0, RX_BUF1_LEN);
-            core::ptr::write_bytes(core::ptr::with_exposed_provenance_mut::<u8>(rx2_start as usize), 0, RX_BUF2_LEN);
+            core::ptr::write_bytes(
+                core::ptr::with_exposed_provenance_mut::<u8>(rx1_start as usize),
+                0,
+                RX_BUF1_LEN,
+            );
+            core::ptr::write_bytes(
+                core::ptr::with_exposed_provenance_mut::<u8>(rx2_start as usize),
+                0,
+                RX_BUF2_LEN,
+            );
         }
 
         machw_init_monitor(rx1_start, rx1_end, rx2_start, rx2_end)?;
@@ -152,13 +258,18 @@ impl<'d> Wifi<'d> {
         Ok(wifi)
     }
 
-    /// Tune the Wi-Fi PHY and RF LO to a 2.4 GHz 20 MHz channel (`1..=13`).
+    /// Tune the Wi-Fi PHY and RF LO to a 2.4 GHz 20 MHz channel (`1..=13`), discarding any
+    /// frames buffered in the RX ring from the previous channel.
     pub fn set_channel(&mut self, ch: u8) -> Result<(), Error> {
         if !(1..=13).contains(&ch) {
             return Err(Error::InvalidChannel);
         }
         let freq_mhz = 2412u16 + 5 * u16::from(ch - 1);
         machw_set_state(0)?; // IDLE before retune
+        // Discard any frames buffered on the previous channel while MAC is idle.
+        let wr = pac::WIFI.rx_buf1_wr().read();
+        self.rx1_rd = wr;
+        pac::WIFI.rx_buf1_rd().write_value(wr);
         phy_hw_set_channel_20m(freq_mhz);
         machw_set_state(3)?; // ACTIVE
         self.channel = ch;
@@ -196,7 +307,7 @@ impl<'d> Wifi<'d> {
             // Hardware skips the tail if fewer than 156 bytes (sizeof(rxdesc)) remain before end.
             let mut rd_addr = self.rx1_rd & 0x7FFF_FFFF;
             let mut wrap_bit = self.rx1_rd & 0x8000_0000;
-            if self.rx1_end.saturating_sub(rd_addr) <= 0x9B {
+            if self.rx1_end.saturating_sub(rd_addr) < RXDESC_SIZE {
                 if self.rx1_start < rd_addr {
                     wrap_bit ^= 0x8000_0000;
                 }
@@ -204,70 +315,107 @@ impl<'d> Wifi<'d> {
                 self.rx1_rd = wrap_bit | rd_addr;
             }
 
-            let desc = rd_addr as usize;
-            let pattern = unsafe { core::ptr::with_exposed_provenance::<u32>(desc + 0x14).read_volatile() };
-            if pattern == 0xBAAD_F00D {
+            if (rd_addr & 3) != 0 || rd_addr < self.rx1_start || rd_addr > self.rx1_end - RXDESC_SIZE {
+                self.rx1_rd = wr;
+                pac::WIFI.rx_buf1_rd().write_value(self.rx1_rd);
+                continue;
+            }
+
+            let hd_ptr = core::ptr::with_exposed_provenance::<RxHd>(rd_addr as usize + RX_HD_OFFSET);
+            let pattern = unsafe { core::ptr::addr_of!((*hd_ptr).upatternrx).read_volatile() };
+            let next_rd_addr = if pattern == RX_HD_PATTERN {
                 stats.rx_frames = stats.rx_frames.saturating_add(1);
 
-                let first_pbd = unsafe {
-                    core::ptr::with_exposed_provenance::<u32>(desc + 0x1C).read_volatile()
-                } as usize;
-                let data_start = if first_pbd >= self.rx1_start as usize
-                    && first_pbd + 16 <= self.rx1_end as usize
-                {
-                    unsafe {
-                        core::ptr::with_exposed_provenance::<u32>(first_pbd + 8).read_volatile()
-                            as usize
-                    }
-                } else {
-                    0
-                };
-                let frmlen = unsafe {
-                    core::ptr::with_exposed_provenance::<u16>(desc + 0x30).read_volatile()
-                } as usize;
+                let first_pbd =
+                    unsafe { core::ptr::addr_of!((*hd_ptr).first_pbd_ptr).read_volatile() };
+                let frmlen =
+                    unsafe { core::ptr::addr_of!((*hd_ptr).frmlen).read_volatile() } as usize;
                 let rssi1 = unsafe {
-                    core::ptr::with_exposed_provenance::<i8>(desc + 0x41).read_volatile()
+                    core::ptr::addr_of!((*hd_ptr).rx_vec_1)
+                        .cast::<i8>()
+                        .add(5)
+                        .read_volatile()
                 };
 
-                if (36..=1600).contains(&frmlen)
-                    && data_start >= self.rx1_start as usize
-                    && data_start < self.rx1_end as usize
-                {
-                    let mut frame = [0u8; 256];
-                    let copy_len = frmlen.min(frame.len());
-                    let ring_start = self.rx1_start as usize;
-                    let ring_len = RX_BUF1_LEN;
-                    let mut pos = data_start - ring_start;
-                    for slot in &mut frame[..copy_len] {
-                        *slot = unsafe {
-                            core::ptr::with_exposed_provenance::<u8>(ring_start + pos)
-                                .read_volatile()
-                        };
-                        pos += 1;
-                        if pos >= ring_len {
-                            pos = 0;
-                        }
-                    }
+                // Walk the rx_pbd chain (port of rxl_go_to_last_rbd): copy payload segments
+                // without pulling ring headers across wrap boundaries, and compute the exact
+                // next read pointer from the last buffer's dataendptr.
+                let mut frame = [0u8; 256];
+                let mut copied = 0usize;
+                let target_len = frmlen.min(frame.len());
+                let mut pbd_addr = first_pbd;
+                let mut last_end: Option<u32> = None;
 
-                    if let Some(ap) = parse_beacon_or_probe_resp(&frame[..copy_len], channel, rssi1)
-                        && !out[..stats.aps_found].iter().any(|e| e.bssid == ap.bssid)
-                        && stats.aps_found < out.len()
+                for _ in 0..16 {
+                    if pbd_addr == 0
+                        || (pbd_addr & 3) != 0
+                        || pbd_addr < self.rx1_start
+                        || pbd_addr > self.rx1_end - 20
                     {
+                        break;
+                    }
+                    let pbd = core::ptr::with_exposed_provenance::<RxPbd>(pbd_addr as usize);
+                    let seg_start = unsafe { core::ptr::addr_of!((*pbd).datastartptr).read_volatile() };
+                    let seg_end = unsafe { core::ptr::addr_of!((*pbd).dataendptr).read_volatile() };
+                    let bufstat = unsafe { core::ptr::addr_of!((*pbd).bufstatinfo).read_volatile() };
+                    let next_pbd = unsafe { core::ptr::addr_of!((*pbd).next).read_volatile() };
+
+                    if seg_start >= self.rx1_start && seg_end >= seg_start && seg_end < self.rx1_end {
+                        last_end = Some(seg_end);
+                        let seg_len = (seg_end - seg_start + 1) as usize;
+                        let take = seg_len.min(target_len.saturating_sub(copied));
+                        for i in 0..take {
+                            frame[copied + i] = unsafe {
+                                core::ptr::with_exposed_provenance::<u8>(seg_start as usize + i)
+                                    .read_volatile()
+                            };
+                        }
+                        copied += take;
+                    }
+                    if (bufstat & 1) != 0 {
+                        break;
+                    }
+                    pbd_addr = next_pbd;
+                }
+
+                if copied >= 36
+                    && (36..=1600).contains(&frmlen)
+                    && let Some(ap) = parse_beacon_or_probe_resp(&frame[..copied], channel, rssi1)
+                {
+                    if let Some(existing) = out[..stats.aps_found].iter_mut().find(|e| e.bssid == ap.bssid) {
+                        if ap.rssi_dbm > existing.rssi_dbm {
+                            existing.rssi_dbm = ap.rssi_dbm;
+                        }
+                        if existing.ssid_len == 0 && ap.ssid_len > 0 {
+                            existing.ssid = ap.ssid;
+                            existing.ssid_len = ap.ssid_len;
+                        }
+                    } else if stats.aps_found < out.len() {
                         out[stats.aps_found] = ap;
                         stats.aps_found += 1;
                     }
                 }
-            }
 
-            // Advance software read pointer to hardware-provided `new_read` (offset 0x94), or catch up to `wr`.
-            let new_rd = unsafe { core::ptr::with_exposed_provenance::<u32>(desc + 0x94).read_volatile() };
-            let next_rd_addr = new_rd & 0x7FFF_FFFF;
-            if next_rd_addr >= self.rx1_start && next_rd_addr < self.rx1_end && new_rd != self.rx1_rd
-            {
-                self.rx1_rd = new_rd;
+                let mut next = match last_end {
+                    Some(end_byte) => (end_byte & !3).wrapping_add(4),
+                    None => rd_addr.wrapping_add(RXDESC_SIZE),
+                };
+                if next >= self.rx1_end || next < self.rx1_start {
+                    next = self.rx1_start;
+                }
+                next
             } else {
+                // Unrecognized descriptor: catch up directly to HW write pointer.
                 self.rx1_rd = wr;
+                pac::WIFI.rx_buf1_rd().write_value(self.rx1_rd);
+                continue;
+            };
+
+            // rxl_frame_release: toggle wrap bit when the new read address wraps below current.
+            if next_rd_addr < rd_addr {
+                wrap_bit ^= 0x8000_0000;
             }
+            self.rx1_rd = wrap_bit | next_rd_addr;
             pac::WIFI.rx_buf1_rd().write_value(self.rx1_rd);
         }
 
@@ -283,7 +431,7 @@ impl Drop for Wifi<'_> {
     }
 }
 
-fn parse_beacon_or_probe_resp(frame: &[u8], channel: u8, rssi_dbm: i8) -> Option<ApInfo> {
+fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) -> Option<ApInfo> {
     if frame.len() < 36 {
         return None;
     }
@@ -298,6 +446,7 @@ fn parse_beacon_or_probe_resp(frame: &[u8], channel: u8, rssi_dbm: i8) -> Option
     // Management header (24 bytes) + fixed parameters (12 bytes: timestamp 8 + interval 2 + cap 2)
     let mut ssid = [0u8; 32];
     let mut ssid_len = 0u8;
+    let mut channel = fallback_channel;
     let mut idx = 36usize;
     while idx + 2 <= frame.len() {
         let id = frame[idx];
@@ -305,11 +454,19 @@ fn parse_beacon_or_probe_resp(frame: &[u8], channel: u8, rssi_dbm: i8) -> Option
         if idx + 2 + len > frame.len() {
             break;
         }
-        if id == 0 {
-            let take = len.min(32);
-            ssid[..take].copy_from_slice(&frame[idx + 2..idx + 2 + take]);
-            ssid_len = take as u8;
-            break;
+        match id {
+            0 => {
+                let take = len.min(32);
+                ssid[..take].copy_from_slice(&frame[idx + 2..idx + 2 + take]);
+                ssid_len = take as u8;
+            }
+            3 if len == 1 => {
+                let ds_ch = frame[idx + 2];
+                if (1..=14).contains(&ds_ch) {
+                    channel = ds_ch;
+                }
+            }
+            _ => {}
         }
         idx += 2 + len;
     }
@@ -423,12 +580,6 @@ fn crm_clk_set_20m() {
 }
 
 const PHY_INIT_PRE_AGC: &[(usize, u32, u32)] = &[
-    // MDMCONF (0x24C0_0800): NTX-1 = 0 (bits 11:8), NRX = 1 (bits 7:4), BW = 20 MHz (bits 3:0)
-    (0x24C0_0800, 0xFFFF_F00F, 0x0000_0010),
-    // RXMODE / TXMODE (0x24C0_0820 / 0x24C0_0824) computed from HDMCONFIG = 0x5da24111:
-    // enables DSSS/CCK (bit 8), HT (bit 1), OFDM/VHT/HE, LDPC/STBC.
-    (0x24C0_0820, 0x0000_0000, 0x1031_0307),
-    (0x24C0_0824, 0x0000_0000, 0x0100_0107),
     (0x24C0_0870, 0xFEFF_FFFF, 0x0100_0000),
     (0x24C0_0324, 0xFFC0_FFFF, 0x002D_0000),
     (0x24C0_0848, 0x0000_0000, 0x1000_0000),
@@ -525,6 +676,43 @@ fn phy_init() {
     crm_init();
     crm_mdm_reset();
 
+    // Derive MDMCONF (0x24C0_0800), RXMODE (0x24C0_0820), TXMODE (0x24C0_0824) from HDMCONFIG
+    // (0x24C0_0000), matching phy_init in libbl616_phyrf.a.
+    let hdm = rf::mmio_read(0x24C0_0000);
+    let nrx_m1 = ((hdm >> 4) & 0xF).saturating_sub(1);
+    let ntx_m1 = ((hdm >> 8) & 0xF).saturating_sub(1);
+    let nss_m1 = ((hdm >> 12) & 0xF).saturating_sub(1);
+    let ldpc = (hdm >> 21) & 1;
+    let dsss_tx = (hdm >> 26) & 1;
+    let dsss_rx = (hdm >> 27) & 1;
+    let he = (hdm >> 30) & 1;
+    let bw_cap = (hdm >> 24) & 3;
+    let ht_en = u32::from(((hdm >> 22) & 1) != 0 || bw_cap != 0);
+
+    // MDMCONF: bits 11:8 = ntx-1, bits 7:4 = ntx-1 (phy_init writes ntx-1 to both), bits 3:0 = 0 (20M).
+    rf::mmio_rmw(0x24C0_0800, 0xFFFF_F00F, (ntx_m1 << 8) | (ntx_m1 << 4));
+
+    // RXMODE (0x24C0_0820): base 0x0205 | ntx_m1<<4 | nss_m1<<12 | dsss_rx<<8 | ht_en<<1 | ldpc<<21 | ldpc<<20 | (ldpc&he)<<28
+    let rxmode = 0x0000_0205
+        | (ntx_m1 << 4)
+        | (nss_m1 << 12)
+        | (dsss_rx << 8)
+        | (ht_en << 1)
+        | (ldpc << 21)
+        | (ldpc << 20)
+        | ((ldpc & he) << 28);
+    rf::mmio_write(0x24C0_0820, rxmode);
+
+    // TXMODE (0x24C0_0824): base 0x0005 | ntx_m1<<4 | nrx_m1<<20 | bw_cap<<24 | dsss_tx<<8 | ht_en<<1 | ldpc<<17
+    let txmode = 0x0000_0005
+        | (ntx_m1 << 4)
+        | (nrx_m1 << 20)
+        | (bw_cap << 24)
+        | (dsss_tx << 8)
+        | (ht_en << 1)
+        | (ldpc << 17);
+    rf::mmio_write(0x24C0_0824, txmode);
+
     for &(addr, pres, set) in PHY_INIT_PRE_AGC {
         rf::mmio_rmw(addr, pres, set);
     }
@@ -603,11 +791,7 @@ const PHY_SET_CH_20M_POST: &[(usize, u32, u32)] = &[
     (0x24C0_033C, 0x0000_0000, 0xFF02_0A17),
     (0x24C0_0340, 0x0000_0000, 0x0000_00FF),
     (0x24C0_C80C, 0x00FF_FFFF, 0xA800_0000),
-    (0x24C0_B340, 0x0000_0000, 0x0204_0507),
-    (0x24C0_B344, 0x0000_0000, 0x0000_0001),
-    (0x24C0_B348, 0x0000_0000, 0x0000_0000),
-    (0x24C0_B378, 0x80FF_FFFF, 0x0800_0000),
-    (0x24C0_B374, 0xFCFF_FFFF, 0x0000_0000),
+    (0x2000_1680, 0x0000_0000, 0x0000_0000),
     (0x2000_1684, 0x7FFF_FFFF, 0x8000_0000),
 ];
 
@@ -653,19 +837,19 @@ const HAL_MACHW_INIT_REGS: &[(usize, u32, u32)] = &[
     (0x24B0_00E4, 0xF003_FFFF, 0x0390_0000),
     (0x24B0_00EC, 0xC00F_FFFF, 0x01E0_0000),
     (0x24B0_00EC, 0xFFFF_FC00, 0x0000_001E),
-    (0x24B0_00F0, 0xFFFF_FFFC, 0x0000_0003),
+    (0x24B0_00F0, 0xFFFF_FFFC, 0x0000_0001), // 60 MHz MAC clock (>59 MHz branch in hal_machw_init)
     (0x24B0_0104, 0xFFFF_FC00, 0x0000_003C),
     (0x24B0_004C, 0xFFFF_F7FF, 0x0000_0000),
     (0x24B0_00D8, 0x0000_0000, 0x0002_0B08),
     (0x24B0_004C, 0xFBFF_F83F, 0x0400_07C0),
     (0x24B0_004C, 0xFBFF_FFFF, 0x0000_0000),
-    (0x24B0_0360, 0x0000_0000, 0x0000_0002),
     (0x24B0_0054, 0xFFFE_FFFF, 0x0001_0000),
     (0x24B0_0060, 0x0000_0000, 0x7FFF_FFDE),
     (0x24B0_0064, 0x0000_0000, 0xFF90_0064),
     (0x24B0_0150, 0x0000_0000, 0x0000_1000), // MAX_RX_LENGTH = 4096 bytes (g_macsw_config_MACSW_MAX_AMSDU_RX)
     (0x24B0_0224, 0x0000_0000, 0x0000_0000),
-    (0x24B0_00A0, 0x0000_0000, 0xFFFF_00FF),
+    (0x24B0_00A0, 0xFF00_0000, 0x00F6_1616), // TX power capability (phy_get_rf_gain_capab: max=0x16, min=-10)
+    (0x24B0_009C, 0xE3FF_FFFF, 0x0400_0000), // ntx + 1 = 1 chain in bits 28:26
     (0x24B0_004C, 0xFFFF_EFFF, 0x0000_1000),
     (0x24B0_004C, 0xFFFF_DFFF, 0x0000_2000),
     (0x24B0_0510, 0x0000_0000, 0x0000_1C25),
@@ -700,16 +884,21 @@ fn machw_set_state(target: u32) -> Result<(), Error> {
 fn machw_init_monitor(rx1_start: u32, rx1_end: u32, rx2_start: u32, rx2_end: u32) -> Result<(), Error> {
     let w = pac::WIFI;
 
-    // Platform DMA/MAC software reset
+    // Platform DMA/MAC software reset (self-clearing; poll until bit 0 clears).
     w.dma_sw_rst().write_value(1);
-    rf::delay_us(10);
+    let rst_start = mtime_now_us();
+    while (w.dma_sw_rst().read() & 0xFF) != 0 {
+        if mtime_now_us().wrapping_sub(rst_start) > 10_000 {
+            return Err(Error::MacTimeout);
+        }
+        core::hint::spin_loop();
+    }
 
     for &(addr, pres, set) in HAL_MACHW_INIT_REGS {
         rf::mmio_rmw(addr, pres, set);
     }
 
     // Program hardware circular RX ring buffers 1 & 2 (matching rxl_hwdesc_init + rxl_hwdesc_monitor).
-    rf::mmio_write(0x24B0_8080, 0x80F1_07C0);
     w.rx_buf1_start().write_value(rx1_start);
     w.rx_buf1_end().write_value(rx1_end - 4);
     w.rx_buf1_rd().write_value(rx1_start);
@@ -722,9 +911,10 @@ fn machw_init_monitor(rx1_start: u32, rx1_end: u32, rx2_start: u32, rx2_end: u32
     rf::mmio_write(0x24B0_010C, 0x000F_8025);
     rf::mmio_rmw(0x24B0_0324, 0xFFFF_FBFF, 0x0000_0400);
 
-    // Passive monitor mode: disable ACK/CTS/BAR auto-responses (matching hal_machw_enter_monitor_mode)
+    // Passive monitor mode: disable ACK/CTS/BAR auto-responses (0xE700 matching hal_machw_monitor_mode)
     // and accept all valid frames.
-    w.mac_cntrl_1().modify(|v| *v = (*v & 0xFFFE_3FFF) | 0x0000_E000);
+    w.mac_cntrl_1()
+        .modify(|v| *v = (*v & 0xFFFE_3FFF) | 0x0000_E700);
     w.rx_cntrl().write_value(0x7FFF_FFDE);
     w.gen_int_enable().write_value(0);
     w.txrx_int_enable().write_value(0);

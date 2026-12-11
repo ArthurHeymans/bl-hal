@@ -30,5 +30,9 @@ SECTIONS {
         ebss = .;
     } > OCRAM
 
+    .wifi_ram (NOLOAD) : ALIGN(32) {
+        *(.wifi_ram .wifi_ram.*)
+    } > WRAM
+
     /DISCARD/ : { *(.eh_frame .eh_frame.*) }
 }

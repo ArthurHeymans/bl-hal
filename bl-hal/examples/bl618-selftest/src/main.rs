@@ -414,7 +414,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let _ = console.flush().await;
     }
 
-    // 1l. Wi-Fi 2.4 GHz passive 802.11 beacon scan (pure Rust, zero C blobs) — run BEFORE M154!
+    // 1l. Wi-Fi 2.4 GHz passive 802.11 beacon scan (pure Rust, zero C blobs)
     {
         let wifi_res = bl_hal::wifi::Wifi::new(p.WIFI);
         match wifi_res {
