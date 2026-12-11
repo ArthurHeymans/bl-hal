@@ -127,11 +127,11 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
-    // 3. SPI0 master transfer on P11 (SCK), P13 (MOSI), P10 (MISO)
+    // 3. SPI0 master loopback: SCK=P13 (13%4==1), MOSI=P11 (11%4==3) -> MISO=P10 (10%4==2)
     let mut spi0 = Spi::new_blocking(
         p.SPI0,
-        p.P11.reborrow(),
         p.P13.reborrow(),
+        p.P11.reborrow(),
         p.P10.reborrow(),
         spi::Config::default(),
     )
@@ -142,8 +142,14 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     line.clear();
     let _ = writeln!(
         line,
-        "[3] SPI0 transfer (SCK=P11 MOSI=P13 MISO=P10): {:?} rx={:02x?}\r",
-        spi_res, rx_pat
+        "[3] SPI0 loopback (SCK=P13 MOSI=P11->MISO=P10): {:?} rx={:02x?} ({})\r",
+        spi_res,
+        rx_pat,
+        if spi_res.is_ok() && rx_pat == tx_pat {
+            "PASS"
+        } else {
+            "FAIL"
+        }
     );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;

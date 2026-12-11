@@ -68,9 +68,9 @@ pub(crate) trait SealedInstance {
 #[allow(private_bounds)]
 pub trait Instance: PeripheralType + SealedInstance + 'static {}
 
-/// Marker trait for pins that can serve as SPI SCLK (`pin % 4 == 3`).
+/// Marker trait for pins that can serve as SPI SCLK (`pin % 4 == 1`).
 pub trait SckPin: Pin {}
-/// Marker trait for pins that can serve as SPI MOSI (`pin % 4 == 1`).
+/// Marker trait for pins that can serve as SPI MOSI (`pin % 4 == 3`).
 pub trait MosiPin: Pin {}
 /// Marker trait for pins that can serve as SPI MISO (`pin % 4 == 2`).
 pub trait MisoPin: Pin {}

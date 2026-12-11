@@ -85,11 +85,13 @@ fn main() {
             } else {
                 quote! { impl crate::i2c::SdaPin for peripherals::#ident {} }
             };
+            // BL616/BL618 SPI0 modulo mapping (verified on BL618 silicon):
+            // 0 = CS/SS, 1 = SCLK, 2 = MISO, 3 = MOSI
             let spi_trait = match pin % 4 {
                 0 => quote! { impl crate::spi::CsPin for peripherals::#ident {} },
-                1 => quote! { impl crate::spi::MosiPin for peripherals::#ident {} },
+                1 => quote! { impl crate::spi::SckPin for peripherals::#ident {} },
                 2 => quote! { impl crate::spi::MisoPin for peripherals::#ident {} },
-                _ => quote! { impl crate::spi::SckPin for peripherals::#ident {} },
+                _ => quote! { impl crate::spi::MosiPin for peripherals::#ident {} },
             };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
