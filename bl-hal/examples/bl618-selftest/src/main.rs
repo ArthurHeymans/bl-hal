@@ -9,11 +9,12 @@ use bl_hal::exti::{self, ExtiInput};
 use bl_hal::gpio::{Input, Level, Output, Pull};
 use bl_hal::i2c::{self, I2c};
 use bl_hal::peripherals;
+use bl_hal::pwm::{self, Pwm};
 use bl_hal::spi::{self, Spi};
 use bl_hal::uart::{self, Config as UartConfig, Uart};
 use embassy_executor::Executor;
 use embassy_futures::join::join;
-use embassy_time::Timer;
+use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as _;
 use heapless::String;
 use panic_halt as _;
@@ -106,6 +107,49 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         )
         .await;
     let _ = console.flush().await;
+
+    // 1d. PWM0 1 kHz 25% duty test on P27 (CH3) & P28 (CH0) with pad-readback timing + LED fade
+    {
+        let mut pwm0 = Pwm::new(p.PWM0, pwm::Config { frequency: 1_000 }).unwrap();
+        let ch_p27 = pwm0.enable_pin(p.P27);
+        let ch_p28 = pwm0.enable_pin(p.P28);
+        let max_duty = pwm0.max_duty_cycle();
+        pwm0.set_duty(ch_p27, max_duty / 4); // 25% duty -> 250 us high / 1000 us period
+        pwm0.set_duty(ch_p28, max_duty / 4);
+
+        let read_p27 = || (bl_hal::pac::GLB.gpio_input(0).read() & (1 << 27)) != 0;
+        let deadline = Instant::now() + Duration::from_millis(20);
+        while read_p27() && Instant::now() < deadline {}
+        while !read_p27() && Instant::now() < deadline {}
+        let t0 = Instant::now();
+        while read_p27() && Instant::now() < deadline {}
+        let t1 = Instant::now();
+        while !read_p27() && Instant::now() < deadline {}
+        let t2 = Instant::now();
+
+        let high_us = t1.saturating_duration_since(t0).as_micros();
+        let period_us = t2.saturating_duration_since(t0).as_micros();
+        let pwm_pass = (950..=1050).contains(&period_us) && (220..=280).contains(&high_us);
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1d] PWM0 1kHz 25% on P27/P28: high={}us period={}us -> {}\r",
+            high_us,
+            period_us,
+            if pwm_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+
+        // Smooth LED breathe ramp on P27 & P28 (~1s total)
+        for step in (0..=50).chain((0..50).rev()) {
+            let duty = (u32::from(max_duty) * step / 50) as u16;
+            pwm0.set_duty(ch_p27, duty);
+            pwm0.set_duty(ch_p28, duty);
+            Timer::after_millis(10).await;
+        }
+    }
 
     // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
     let gpio_ok = {

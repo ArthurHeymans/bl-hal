@@ -238,6 +238,20 @@ fn main() {
                     type Interrupt = crate::interrupt::typelevel::#irq_ident;
                 }
             });
+        } else if p.kind == "pwm" {
+            let peri_ident = format_ident!("{}", p.name);
+            let func_ident = format_ident!("{}", p.name);
+            peri_impls.extend(quote! {
+                impl crate::pwm::SealedInstance for peripherals::#peri_ident {
+                    fn regs() -> crate::pac::pwm::Pwm {
+                        crate::pac::#peri_ident
+                    }
+                    fn gpio_func() -> crate::pac::glb::vals::GpioFunc {
+                        crate::pac::glb::vals::GpioFunc::#func_ident
+                    }
+                }
+                impl crate::pwm::Instance for peripherals::#peri_ident {}
+            });
         } else if p.kind == "dma" {
             for ch in 0..4u8 {
                 let ch_ident = format_ident!("{}_CH{ch}", p.name);

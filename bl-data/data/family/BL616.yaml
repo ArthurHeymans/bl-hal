@@ -75,3 +75,11 @@ peripherals:
     interrupts:
       - signal: ALL
         interrupt: DMA0_ALL
+  - name: PWM0
+    address: 0x2000a400
+    kind: pwm
+    version: v2
+    block: Pwm
+    interrupts:
+      - signal: GLOBAL
+        interrupt: PWM

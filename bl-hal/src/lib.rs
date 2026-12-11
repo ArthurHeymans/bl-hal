@@ -13,6 +13,7 @@ pub mod dma;
 pub mod exti;
 pub mod gpio;
 pub mod i2c;
+pub mod pwm;
 pub mod rt;
 pub mod spi;
 #[cfg(feature = "time-driver-mtime")]

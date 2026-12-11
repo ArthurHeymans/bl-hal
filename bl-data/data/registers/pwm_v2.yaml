@@ -1,0 +1,191 @@
+block/Pwm:
+  description: Pulse Width Modulation controller (PWM v2, BL616/BL618, 4 channels).
+  items:
+    - name: int_config
+      byte_offset: 0x00
+    - name: mc0_config0
+      byte_offset: 0x40
+      fieldset: McConfig0
+    - name: mc0_config1
+      byte_offset: 0x44
+      fieldset: McConfig1
+    - name: mc0_period
+      byte_offset: 0x48
+      fieldset: McPeriod
+    - name: mc0_dead_time
+      byte_offset: 0x4c
+    - name: mc0_ch_thre
+      byte_offset: 0x50
+      array:
+        len: 4
+        stride: 4
+      fieldset: ChThre
+    - name: mc0_int_sts
+      byte_offset: 0x60
+    - name: mc0_int_mask
+      byte_offset: 0x64
+    - name: mc0_int_clear
+      byte_offset: 0x68
+    - name: mc0_int_en
+      byte_offset: 0x6c
+
+fieldset/McConfig0:
+  fields:
+    - name: clk_div
+      bit_offset: 0
+      bit_size: 16
+    - name: stop_on_rept
+      bit_offset: 19
+      bit_size: 1
+    - name: adc_trg_src
+      bit_offset: 20
+      bit_size: 4
+    - name: sw_break_en
+      bit_offset: 24
+      bit_size: 1
+    - name: ext_break_en
+      bit_offset: 25
+      bit_size: 1
+    - name: ext_break_pl
+      bit_offset: 26
+      bit_size: 1
+    - name: stop_en
+      bit_offset: 27
+      bit_size: 1
+    - name: stop_mode
+      bit_offset: 28
+      bit_size: 1
+    - name: sts_stop
+      bit_offset: 29
+      bit_size: 1
+    - name: reg_clk_sel
+      bit_offset: 30
+      bit_size: 2
+      enum: ClkSel
+
+fieldset/McConfig1:
+  fields:
+    - name: ch0_pen
+      bit_offset: 0
+      bit_size: 1
+    - name: ch0_psi
+      bit_offset: 1
+      bit_size: 1
+    - name: ch0_nen
+      bit_offset: 2
+      bit_size: 1
+    - name: ch0_nsi
+      bit_offset: 3
+      bit_size: 1
+    - name: ch1_pen
+      bit_offset: 4
+      bit_size: 1
+    - name: ch1_psi
+      bit_offset: 5
+      bit_size: 1
+    - name: ch1_nen
+      bit_offset: 6
+      bit_size: 1
+    - name: ch1_nsi
+      bit_offset: 7
+      bit_size: 1
+    - name: ch2_pen
+      bit_offset: 8
+      bit_size: 1
+    - name: ch2_psi
+      bit_offset: 9
+      bit_size: 1
+    - name: ch2_nen
+      bit_offset: 10
+      bit_size: 1
+    - name: ch2_nsi
+      bit_offset: 11
+      bit_size: 1
+    - name: ch3_pen
+      bit_offset: 12
+      bit_size: 1
+    - name: ch3_psi
+      bit_offset: 13
+      bit_size: 1
+    - name: ch3_nen
+      bit_offset: 14
+      bit_size: 1
+    - name: ch3_nsi
+      bit_offset: 15
+      bit_size: 1
+    - name: ch0_ppl
+      bit_offset: 16
+      bit_size: 1
+    - name: ch0_npl
+      bit_offset: 17
+      bit_size: 1
+    - name: ch1_ppl
+      bit_offset: 18
+      bit_size: 1
+    - name: ch1_npl
+      bit_offset: 19
+      bit_size: 1
+    - name: ch2_ppl
+      bit_offset: 20
+      bit_size: 1
+    - name: ch2_npl
+      bit_offset: 21
+      bit_size: 1
+    - name: ch3_ppl
+      bit_offset: 22
+      bit_size: 1
+    - name: ch3_npl
+      bit_offset: 23
+      bit_size: 1
+    - name: ch0_pbs
+      bit_offset: 24
+      bit_size: 1
+    - name: ch0_nbs
+      bit_offset: 25
+      bit_size: 1
+    - name: ch1_pbs
+      bit_offset: 26
+      bit_size: 1
+    - name: ch1_nbs
+      bit_offset: 27
+      bit_size: 1
+    - name: ch2_pbs
+      bit_offset: 28
+      bit_size: 1
+    - name: ch2_nbs
+      bit_offset: 29
+      bit_size: 1
+    - name: ch3_pbs
+      bit_offset: 30
+      bit_size: 1
+    - name: ch3_nbs
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/McPeriod:
+  fields:
+    - name: period
+      bit_offset: 0
+      bit_size: 16
+    - name: int_period_cnt
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/ChThre:
+  fields:
+    - name: threl
+      bit_offset: 0
+      bit_size: 16
+    - name: threh
+      bit_offset: 16
+      bit_size: 16
+
+enum/ClkSel:
+  bit_size: 2
+  variants:
+    - name: XCLK
+      value: 0
+    - name: PBCLK
+      value: 1
+    - name: CLK32K
+      value: 2

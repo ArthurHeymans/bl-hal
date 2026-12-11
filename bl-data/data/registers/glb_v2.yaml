@@ -25,6 +25,10 @@ block/Glb:
       description: SPI clock divider, source, and gate configuration.
       byte_offset: 0x1b0
       fieldset: SpiCfg0
+    - name: pwm_cfg0
+      description: PWM I/O single-ended vs differential selection.
+      byte_offset: 0x1c0
+      fieldset: PwmCfg0
     - name: param_cfg0
       description: Peripheral parameter configuration (includes SPI0 master/slave select).
       byte_offset: 0x510
@@ -140,6 +144,14 @@ fieldset/SpiCfg0:
       bit_offset: 9
       bit_size: 1
 
+fieldset/PwmCfg0:
+  description: PWM I/O mode selection.
+  fields:
+    - name: pwm1_io_sel
+      description: 0 = single-ended positive outputs (CH0P..CH3P), 1 = differential.
+      bit_offset: 0
+      bit_size: 1
+
 fieldset/ParamCfg0:
   description: Peripheral parameter configuration.
   fields:
@@ -159,6 +171,9 @@ fieldset/CgenCfg1:
       bit_size: 1
     - name: i2c0
       bit_offset: 19
+      bit_size: 1
+    - name: pwm
+      bit_offset: 20
       bit_size: 1
     - name: i2c1
       bit_offset: 25

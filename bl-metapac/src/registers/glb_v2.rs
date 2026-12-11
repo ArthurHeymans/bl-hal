@@ -53,6 +53,11 @@ impl Glb {
     pub const fn spi_cfg0(self) -> crate::common::Reg<regs::SpiCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01b0usize) as _) }
     }
+    ///PWM I/O single-ended vs differential selection.
+    #[inline(always)]
+    pub const fn pwm_cfg0(self) -> crate::common::Reg<regs::PwmCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01c0usize) as _) }
+    }
     ///Peripheral parameter configuration (includes SPI0 master/slave select).
     #[inline(always)]
     pub const fn param_cfg0(self) -> crate::common::Reg<regs::ParamCfg0, crate::common::RW> {
@@ -141,6 +146,15 @@ pub mod regs {
         #[inline(always)]
         pub fn set_i2c0(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 19usize)) | (((val as u32) & 0x01) << 19usize);
+        }
+        #[inline(always)]
+        pub const fn pwm(&self) -> bool {
+            let val = (self.0 >> 20usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_pwm(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 20usize)) | (((val as u32) & 0x01) << 20usize);
         }
         #[inline(always)]
         pub const fn i2c1(&self) -> bool {
@@ -400,6 +414,29 @@ pub mod regs {
         #[inline(always)]
         fn default() -> ParamCfg0 {
             ParamCfg0(0)
+        }
+    }
+    ///PWM I/O mode selection.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct PwmCfg0(pub u32);
+    impl PwmCfg0 {
+        ///0 = single-ended positive outputs (CH0P..CH3P), 1 = differential.
+        #[inline(always)]
+        pub const fn pwm1_io_sel(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        ///0 = single-ended positive outputs (CH0P..CH3P), 1 = differential.
+        #[inline(always)]
+        pub fn set_pwm1_io_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+    }
+    impl Default for PwmCfg0 {
+        #[inline(always)]
+        fn default() -> PwmCfg0 {
+            PwmCfg0(0)
         }
     }
     ///SPI clock divider, source, and gate.

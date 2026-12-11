@@ -381,5 +381,16 @@ pub const METADATA: Metadata = Metadata {
                 interrupt: "DMA0_ALL",
             }],
         },
+        Peripheral {
+            name: "PWM0",
+            address: 0x2000a400,
+            kind: "pwm",
+            version: "v2",
+            block: "Pwm",
+            interrupts: &[PeripheralInterrupt {
+                signal: "GLOBAL",
+                interrupt: "PWM",
+            }],
+        },
     ],
 };
