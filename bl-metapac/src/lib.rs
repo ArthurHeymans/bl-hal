@@ -10,9 +10,11 @@ pub mod registers {
     pub mod hbn_v2;
     pub mod i2c_v2;
     pub mod mcu_misc_v2;
+    pub mod pds_v2;
     pub mod pwm_v2;
     pub mod spi_v2;
     pub mod uart_v2;
+    pub mod usb_v2;
 }
 pub mod chips {
     #[cfg(feature = "bl616")]

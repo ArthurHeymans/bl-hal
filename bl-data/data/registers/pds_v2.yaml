@@ -1,0 +1,51 @@
+block/Pds:
+  description: Power Down Sleep controller (PDS v2, BL616/BL618, USB PHY controls).
+  items:
+    - name: usb_ctl
+      byte_offset: 0x500
+      fieldset: UsbCtl
+    - name: usb_phy_ctrl
+      byte_offset: 0x504
+      fieldset: UsbPhyCtrl
+
+fieldset/UsbCtl:
+  fields:
+    - name: sw_rst_n
+      bit_offset: 0
+      bit_size: 1
+    - name: ext_susp_n
+      bit_offset: 1
+      bit_size: 1
+    - name: wakeup
+      bit_offset: 2
+      bit_size: 1
+    - name: l1_wakeup
+      bit_offset: 3
+      bit_size: 1
+    - name: drvbus_pol
+      bit_offset: 4
+      bit_size: 1
+    - name: iddig
+      bit_offset: 5
+      bit_size: 1
+
+fieldset/UsbPhyCtrl:
+  fields:
+    - name: ponrst
+      bit_offset: 0
+      bit_size: 1
+    - name: oscouten
+      bit_offset: 1
+      bit_size: 1
+    - name: xtlsel
+      bit_offset: 2
+      bit_size: 2
+    - name: outclksel
+      bit_offset: 4
+      bit_size: 1
+    - name: pllaliv
+      bit_offset: 5
+      bit_size: 1
+    - name: pu_usb20_psw
+      bit_offset: 6
+      bit_size: 1

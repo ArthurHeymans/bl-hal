@@ -1,0 +1,284 @@
+block/Usb:
+  description: USB 2.0 High-Speed OTG controller (FOTG210 / USB v2, BL616/BL618).
+  items:
+    - name: hcmisc
+      byte_offset: 0x040
+      fieldset: Hcmisc
+    - name: otg_csr
+      byte_offset: 0x080
+      fieldset: OtgCsr
+    - name: glb_isr
+      byte_offset: 0x0c0
+      access: Read
+      fieldset: GlbIsr
+    - name: glb_int
+      byte_offset: 0x0c4
+      fieldset: GlbInt
+    - name: dev_ctl
+      byte_offset: 0x100
+      fieldset: DevCtl
+    - name: dev_adr
+      byte_offset: 0x104
+      fieldset: DevAdr
+    - name: dev_smt
+      byte_offset: 0x110
+    - name: phy_tst
+      byte_offset: 0x114
+      fieldset: PhyTst
+    - name: dev_cxcfe
+      byte_offset: 0x120
+      fieldset: DevCxcfe
+    - name: dev_migr
+      byte_offset: 0x130
+      fieldset: DevMigr
+    - name: dev_misg0
+      byte_offset: 0x134
+    - name: dev_misg1
+      byte_offset: 0x138
+    - name: dev_misg2
+      byte_offset: 0x13c
+    - name: dev_igr
+      byte_offset: 0x140
+      access: Read
+      fieldset: DevIgr
+    - name: dev_isg0
+      byte_offset: 0x144
+    - name: dev_isg1
+      byte_offset: 0x148
+    - name: dev_isg2
+      byte_offset: 0x14c
+    - name: dev_rxz
+      byte_offset: 0x150
+    - name: dev_txz
+      byte_offset: 0x154
+    - name: dev_inmps
+      byte_offset: 0x160
+      array:
+        len: 4
+        stride: 4
+      fieldset: DevInmps
+    - name: dev_outmps
+      byte_offset: 0x180
+      array:
+        len: 4
+        stride: 4
+      fieldset: DevOutmps
+    - name: dev_epmap0
+      byte_offset: 0x1a0
+    - name: dev_fmap
+      byte_offset: 0x1a8
+    - name: dev_fcfg
+      byte_offset: 0x1ac
+    - name: dev_fibc
+      byte_offset: 0x1b0
+      array:
+        len: 4
+        stride: 4
+      fieldset: DevFibc
+    - name: vdma_cxfps1
+      byte_offset: 0x300
+      fieldset: VdmaPs1
+    - name: vdma_cxfps2
+      byte_offset: 0x304
+    - name: vdma_fps
+      byte_offset: 0x308
+      array:
+        len: 4
+        stride: 8
+      block: VdmaFifo
+    - name: dev_isg3
+      byte_offset: 0x328
+    - name: dev_misg3
+      byte_offset: 0x32c
+    - name: vdma_ctrl
+      byte_offset: 0x330
+      fieldset: VdmaCtrl
+
+block/VdmaFifo:
+  items:
+    - name: ps1
+      byte_offset: 0x00
+      fieldset: VdmaPs1
+    - name: ps2
+      byte_offset: 0x04
+
+fieldset/Hcmisc:
+  fields:
+    - name: wkp_det_en
+      bit_offset: 8
+      bit_size: 1
+    - name: conn_det_en
+      bit_offset: 9
+      bit_size: 1
+
+fieldset/OtgCsr:
+  fields:
+    - name: spd_typ
+      bit_offset: 22
+      bit_size: 2
+
+fieldset/GlbIsr:
+  fields:
+    - name: dev_int
+      bit_offset: 0
+      bit_size: 1
+    - name: otg_int
+      bit_offset: 1
+      bit_size: 1
+    - name: hc_int
+      bit_offset: 2
+      bit_size: 1
+
+fieldset/GlbInt:
+  fields:
+    - name: mdev_int
+      bit_offset: 0
+      bit_size: 1
+    - name: motg_int
+      bit_offset: 1
+      bit_size: 1
+    - name: mhc_int
+      bit_offset: 2
+      bit_size: 1
+
+fieldset/DevCtl:
+  fields:
+    - name: cap_rmwakup
+      bit_offset: 0
+      bit_size: 1
+    - name: glint_en
+      bit_offset: 2
+      bit_size: 1
+    - name: sfrst
+      bit_offset: 4
+      bit_size: 1
+    - name: chip_en
+      bit_offset: 5
+      bit_size: 1
+    - name: force_fs
+      bit_offset: 9
+      bit_size: 1
+
+fieldset/DevAdr:
+  fields:
+    - name: devadr
+      bit_offset: 0
+      bit_size: 7
+    - name: aft_conf
+      bit_offset: 7
+      bit_size: 1
+
+fieldset/PhyTst:
+  fields:
+    - name: unplug
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/DevCxcfe:
+  fields:
+    - name: cx_done
+      bit_offset: 0
+      bit_size: 1
+    - name: cx_stl
+      bit_offset: 2
+      bit_size: 1
+    - name: cx_clr
+      bit_offset: 3
+      bit_size: 1
+
+fieldset/DevMigr:
+  fields:
+    - name: mint_g0
+      bit_offset: 0
+      bit_size: 1
+    - name: mint_g1
+      bit_offset: 1
+      bit_size: 1
+    - name: mint_g2
+      bit_offset: 2
+      bit_size: 1
+    - name: mint_g3
+      bit_offset: 3
+      bit_size: 1
+    - name: mint_g4
+      bit_offset: 4
+      bit_size: 1
+
+fieldset/DevIgr:
+  fields:
+    - name: int_g0
+      bit_offset: 0
+      bit_size: 1
+    - name: int_g1
+      bit_offset: 1
+      bit_size: 1
+    - name: int_g2
+      bit_offset: 2
+      bit_size: 1
+    - name: int_g3
+      bit_offset: 3
+      bit_size: 1
+    - name: int_g4
+      bit_offset: 4
+      bit_size: 1
+
+fieldset/DevInmps:
+  fields:
+    - name: maxps
+      bit_offset: 0
+      bit_size: 11
+    - name: stl
+      bit_offset: 11
+      bit_size: 1
+    - name: rstg
+      bit_offset: 12
+      bit_size: 1
+    - name: tx_num_hbw
+      bit_offset: 13
+      bit_size: 2
+    - name: tx0byte
+      bit_offset: 15
+      bit_size: 1
+
+fieldset/DevOutmps:
+  fields:
+    - name: maxps
+      bit_offset: 0
+      bit_size: 11
+    - name: stl
+      bit_offset: 11
+      bit_size: 1
+    - name: rstg
+      bit_offset: 12
+      bit_size: 1
+
+fieldset/DevFibc:
+  fields:
+    - name: bc
+      bit_offset: 0
+      bit_size: 11
+    - name: ffrst
+      bit_offset: 12
+      bit_size: 1
+
+fieldset/VdmaPs1:
+  fields:
+    - name: start
+      bit_offset: 0
+      bit_size: 1
+    - name: vdma_type
+      description: 0 = FIFO to memory (OUT/read), 1 = memory to FIFO (IN/write).
+      bit_offset: 1
+      bit_size: 1
+    - name: io
+      bit_offset: 2
+      bit_size: 1
+    - name: len
+      bit_offset: 8
+      bit_size: 17
+
+fieldset/VdmaCtrl:
+  fields:
+    - name: en
+      bit_offset: 0
+      bit_size: 1

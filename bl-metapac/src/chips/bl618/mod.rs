@@ -73,9 +73,11 @@ pub use crate::registers::gpip_v2 as gpip;
 pub use crate::registers::hbn_v2 as hbn;
 pub use crate::registers::i2c_v2 as i2c;
 pub use crate::registers::mcu_misc_v2 as mcu_misc;
+pub use crate::registers::pds_v2 as pds;
 pub use crate::registers::pwm_v2 as pwm;
 pub use crate::registers::spi_v2 as spi;
 pub use crate::registers::uart_v2 as uart;
+pub use crate::registers::usb_v2 as usb;
 pub const GLB: glb::Glb = unsafe { glb::Glb::from_ptr(0x20000000 as *mut ()) };
 pub const HBN: hbn::Hbn = unsafe { hbn::Hbn::from_ptr(0x2000f000 as *mut ()) };
 pub const MCU_MISC: mcu_misc::McuMisc =
@@ -89,3 +91,5 @@ pub const DMA0: dma::Dma = unsafe { dma::Dma::from_ptr(0x2000c000 as *mut ()) };
 pub const PWM0: pwm::Pwm = unsafe { pwm::Pwm::from_ptr(0x2000a400 as *mut ()) };
 pub const GPADC: gpadc::Gpadc = unsafe { gpadc::Gpadc::from_ptr(0x2000f90c as *mut ()) };
 pub const GPIP: gpip::Gpip = unsafe { gpip::Gpip::from_ptr(0x20002000 as *mut ()) };
+pub const PDS: pds::Pds = unsafe { pds::Pds::from_ptr(0x2000e000 as *mut ()) };
+pub const USB: usb::Usb = unsafe { usb::Usb::from_ptr(0x20072000 as *mut ()) };

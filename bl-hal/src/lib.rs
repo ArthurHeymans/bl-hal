@@ -20,6 +20,7 @@ pub mod spi;
 #[cfg(feature = "time-driver-mtime")]
 pub mod time_driver;
 pub mod uart;
+pub mod usb;
 
 /// Operating modes for peripherals (blocking vs. interrupt-driven async).
 pub mod mode {

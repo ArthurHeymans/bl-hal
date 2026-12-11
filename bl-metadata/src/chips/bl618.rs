@@ -412,5 +412,24 @@ pub const METADATA: Metadata = Metadata {
             block: "Gpip",
             interrupts: &[],
         },
+        Peripheral {
+            name: "PDS",
+            address: 0x2000e000,
+            kind: "pds",
+            version: "v2",
+            block: "Pds",
+            interrupts: &[],
+        },
+        Peripheral {
+            name: "USB",
+            address: 0x20072000,
+            kind: "usb",
+            version: "v2",
+            block: "Usb",
+            interrupts: &[PeripheralInterrupt {
+                signal: "GLOBAL",
+                interrupt: "USB",
+            }],
+        },
     ],
 };

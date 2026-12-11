@@ -50,6 +50,10 @@ block/Glb:
     - name: cgen_cfg3
       description: Clock generation gate 3.
       byte_offset: 0x58c
+    - name: wifi_pll_cfg10
+      description: Wi-Fi PLL USB clock divider control.
+      byte_offset: 0x838
+      fieldset: WifiPllCfg10
     - name: gpio_cfg
       description: Per-pad GPIO configuration registers (GPIO0..34).
       byte_offset: 0x8c4
@@ -187,6 +191,9 @@ fieldset/CgenCfg1:
     - name: dma
       bit_offset: 12
       bit_size: 1
+    - name: usb
+      bit_offset: 13
+      bit_size: 1
     - name: spi
       bit_offset: 18
       bit_size: 1
@@ -198,6 +205,15 @@ fieldset/CgenCfg1:
       bit_size: 1
     - name: i2c1
       bit_offset: 25
+      bit_size: 1
+
+fieldset/WifiPllCfg10:
+  fields:
+    - name: usbpll_rstb
+      bit_offset: 28
+      bit_size: 1
+    - name: pu_usbpll_mmdiv
+      bit_offset: 29
       bit_size: 1
 
 fieldset/UartMux:

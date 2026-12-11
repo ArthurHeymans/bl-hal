@@ -64,7 +64,7 @@ fn main() {
             for ch in 0..4u8 {
                 singletons.push(format!("{}_CH{ch}", p.name));
             }
-        } else if !matches!(p.kind, "glb" | "hbn" | "mcu_misc" | "gpip") {
+        } else if !matches!(p.kind, "glb" | "hbn" | "mcu_misc" | "gpip" | "pds") {
             singletons.push(p.name.to_string());
         }
     }

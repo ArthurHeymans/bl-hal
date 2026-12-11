@@ -96,3 +96,16 @@ peripherals:
     kind: gpip
     version: v2
     block: Gpip
+  - name: PDS
+    address: 0x2000e000
+    kind: pds
+    version: v2
+    block: Pds
+  - name: USB
+    address: 0x20072000
+    kind: usb
+    version: v2
+    block: Usb
+    interrupts:
+      - signal: GLOBAL
+        interrupt: USB

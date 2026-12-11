@@ -88,6 +88,11 @@ impl Glb {
     pub const fn cgen_cfg3(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x058cusize) as _) }
     }
+    ///Wi-Fi PLL USB clock divider control.
+    #[inline(always)]
+    pub const fn wifi_pll_cfg10(self) -> crate::common::Reg<regs::WifiPllCfg10, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0838usize) as _) }
+    }
     ///Per-pad GPIO configuration registers (GPIO0..34).
     #[inline(always)]
     pub const fn gpio_cfg(self, n: usize) -> crate::common::Reg<regs::GpioCfg, crate::common::RW> {
@@ -183,6 +188,15 @@ pub mod regs {
         #[inline(always)]
         pub fn set_dma(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub const fn usb(&self) -> bool {
+            let val = (self.0 >> 13usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_usb(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
         }
         #[inline(always)]
         pub const fn spi(&self) -> bool {
@@ -688,6 +702,35 @@ pub mod regs {
         #[inline(always)]
         fn default() -> UartMuxHi {
             UartMuxHi(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct WifiPllCfg10(pub u32);
+    impl WifiPllCfg10 {
+        #[inline(always)]
+        pub const fn usbpll_rstb(&self) -> bool {
+            let val = (self.0 >> 28usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_usbpll_rstb(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 28usize)) | (((val as u32) & 0x01) << 28usize);
+        }
+        #[inline(always)]
+        pub const fn pu_usbpll_mmdiv(&self) -> bool {
+            let val = (self.0 >> 29usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_pu_usbpll_mmdiv(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 29usize)) | (((val as u32) & 0x01) << 29usize);
+        }
+    }
+    impl Default for WifiPllCfg10 {
+        #[inline(always)]
+        fn default() -> WifiPllCfg10 {
+            WifiPllCfg10(0)
         }
     }
 }
