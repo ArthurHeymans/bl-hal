@@ -35,6 +35,11 @@ impl TxStorage {
         len
     }
 
+    fn single(&mut self, wifi: &mut Wifi<'_>, n: usize) -> Result<(), Error> {
+        let len = wifi.prepare_data(&self.first[..n], &mut self.encrypted)?;
+        wifi.submit(&self.encrypted[..len], super::TxKind::Single)
+    }
+
     fn pair(&mut self, wifi: &mut Wifi<'_>, n: usize, eth: &[u8]) -> Result<(), Error> {
         let first = Self::subframe(&mut self.body, &self.first[..n]);
         let offset = first.next_multiple_of(4);
@@ -83,7 +88,7 @@ impl Wifi<'_> {
                 && self.associated
                 && self.ccmp.is_some()
             {
-                let _ = self.send_ethernet(&buf.first[..n]);
+                let _ = buf.single(self, n);
             }
             self.amsdu = Some(buf);
         }
@@ -105,7 +110,7 @@ impl Wifi<'_> {
                 let _ = buf.pair(self, n, eth);
                 true
             } else {
-                let _ = self.send_ethernet(&buf.first[..n]);
+                let _ = buf.single(self, n);
                 false
             }
         } else {

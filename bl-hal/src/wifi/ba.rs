@@ -312,15 +312,26 @@ pub enum Mode {
     },
 }
 
-pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
+/// Borrow complete tagged elements only. A truncated final element has no value.
+fn elements(mut ies: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    core::iter::from_fn(move || {
+        let [id, n, rest @ ..] = ies else { return None };
+        let (ie, tail) = rest.split_at_checked(*n as usize)?;
+        ies = tail;
+        Some((*id, ie))
+    })
+}
+
+fn wmm_parameters(ie: &[u8]) -> bool {
+    ie.len() == 24 && ie.starts_with(&[0, 0x50, 0xf2, 2, 1, 1])
+}
+
+pub(super) fn negotiated(ies: &[u8]) -> Mode {
     #[cfg(feature = "wifi-he")]
     let (mut he, mut operation) = (None, None);
     let (mut ht, mut wmm) = (false, false);
-    while let [id, n, rest @ ..] = ies {
-        let Some((ie, tail)) = rest.split_at_checked(*n as usize) else {
-            break;
-        };
-        match *id {
+    for (id, ie) in elements(ies) {
+        match id {
             #[cfg(feature = "wifi-he")]
             255 if ie.len() >= 22 && ie[0] == 35 && ie[18] & 3 != 3 && ie[20] & 3 != 3 => {
                 let max_mcs = if ie[18] & 3 == 0 {
@@ -339,10 +350,9 @@ pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
                 }
             }
             45 if ie.len() == 26 => ht = ie[3] & 128 != 0,
-            221 if ie.len() == 24 && ie.starts_with(&[0, 0x50, 0xf2, 2, 1, 1]) => wmm = true,
+            221 if wmm_parameters(ie) => wmm = true,
             _ => (),
         }
-        ies = tail;
     }
     if !ht || !wmm {
         return Mode::Legacy;
@@ -361,6 +371,46 @@ pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
 }
 
 impl Wifi<'_> {
+    /// Track BSS parameters from the association response and subsequent
+    /// beacons. Only AC_BE is used; do not program other ACs or MU-EDCA.
+    pub(super) fn update_bss(&mut self, ies: &[u8]) {
+        if self.mode == Mode::Legacy {
+            return;
+        }
+        for (id, ie) in elements(ies) {
+            match id {
+                221 if wmm_parameters(ie) => {
+                    for ac in ie[8..].as_chunks::<4>().0 {
+                        let aifsn = ac[0] & 15;
+                        let min = ac[1] & 15;
+                        let max = ac[1] >> 4;
+                        if ac[0] & 0x70 != 0 || aifsn < 2 || min > max {
+                            continue;
+                        }
+                        // AC1 always transmits a single MPDU per contention.
+                        // Keep TXOP zero, even when the AP permits bursts.
+                        let value = u32::from(aifsn) | (u32::from(ac[1]) << 4);
+                        if pac::WIFI.edca_ac1().read() != value {
+                            pac::WIFI.edca_ac1().write_value(value);
+                        }
+                        break;
+                    }
+                }
+                #[cfg(feature = "wifi-he")]
+                255 if ie.len() >= 7 && ie[0] == 36 => {
+                    if let Mode::He20 { ref mut color, .. } = self.mode {
+                        let announced = BssColor::decode(ie[4]);
+                        if *color != announced {
+                            announced.program();
+                            *color = announced;
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+
     /// Negotiated PHY family, independent of the rate used for a retry.
     pub fn mode(&self) -> Mode {
         self.mode

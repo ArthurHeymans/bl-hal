@@ -748,7 +748,7 @@ impl<'d> Wifi<'d> {
 
     /// Set the primary 802.11 TX rate used for Data frames (e.g., [`RATE_24M_OFDM`],
     /// [`RATE_54M_OFDM`], [`RATE_6M_OFDM`]). Unacked unicast Data frames automatically retry
-    /// once at [`RATE_6M_OFDM`].
+    /// once at [`RATE_6M_OFDM`]. Negotiated HT/HE uses adaptive MCS instead.
     pub fn set_data_rate(&mut self, rate_code: u32) {
         self.data_rate = rate_code;
     }
@@ -1171,11 +1171,6 @@ impl<'d> Wifi<'d> {
     /// Perform 802.11 Open System Authentication and Association with `ap`, returning the assigned
     /// Association ID (AID) on success.
     pub fn connect_open(&mut self, ap: &ApInfo, timeout_ms: u32) -> Result<u16, Error> {
-        #[cfg(feature = "wifi-net")]
-        {
-            self.ccmp = None;
-        }
-        self.associated = false;
         let aid = self.auth_and_assoc(ap, None, timeout_ms)?;
         self.associated = true;
         Ok(aid)
@@ -1187,7 +1182,6 @@ impl<'d> Wifi<'d> {
         rsn_ie: Option<&[u8]>,
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        #[cfg(feature = "wifi-ht")]
         self.reset_link();
         self.set_channel(ap.channel)?;
         self.set_bssid(ap.bssid);
@@ -1297,6 +1291,7 @@ impl<'d> Wifi<'d> {
                                 self.register_peer(aid, mode)?;
                             }
                             self.mode = mode;
+                            self.update_bss(&rx_buf[30..copied - 4]);
                         }
                         return Ok(aid);
                     }
@@ -1338,7 +1333,6 @@ impl<'d> Wifi<'d> {
     ) -> Result<u16, Error> {
         let result = self.join_wpa2(ap, passphrase, snonce, hw_sha, timeout_ms);
         // Even after successful association, any EAPOL step can fail.
-        #[cfg(feature = "wifi-ht")]
         if result.is_err() {
             self.reset_link();
         }
@@ -1359,8 +1353,7 @@ impl<'d> Wifi<'d> {
             eapol_key_mic, parse_gtk_kde, verify_eapol_key_mic,
         };
 
-        self.ccmp = None;
-        self.associated = false;
+        self.reset_link();
 
         // Precompute PMK (PBKDF2-HMAC-SHA1, 4096 rounds) before associating so AP EAPOL timeout
         // does not fire while computing PBKDF2.
@@ -1547,17 +1540,13 @@ impl<'d> Wifi<'d> {
         seq.to_le_bytes()
     }
 
-    fn prepare_data(
-        &mut self,
-        eth_frame: &[u8],
-        mpdu: &mut [u8; TX_BUF_LEN],
-    ) -> Result<usize, Error> {
+    fn prepare_data(&mut self, eth_frame: &[u8], mpdu: &mut [u8]) -> Result<usize, Error> {
         #[cfg(feature = "wifi-ht")]
         let qos = self.mode != Mode::Legacy;
         #[cfg(not(feature = "wifi-ht"))]
         let qos = false;
         let hdr_len = if qos { 26 } else { 24 };
-        if !(14..=TX_BUF_LEN - hdr_len - 10).contains(&eth_frame.len()) {
+        if !(14..=TX_BUF_LEN - hdr_len - 10).contains(&eth_frame.len()) || mpdu.len() < TX_BUF_LEN {
             return Err(Error::InvalidFrame);
         }
         let mut header = [0u8; 26];
@@ -1615,18 +1604,18 @@ impl<'d> Wifi<'d> {
         if acked && matches!(self.mode, Mode::He20 { .. }) && self.ccmp.is_some() {
             ba::HE_TX.fetch_add(1, Ordering::Relaxed);
         }
-        if !acked && tx.rate != RATE_6M_OFDM && tx.unicast {
+        // An A-MSDU needs an HT-capable receiver even when short.
+        let rate = match tx.kind {
+            TxKind::Single => RATE_6M_OFDM,
+            #[cfg(feature = "wifi-ht")]
+            TxKind::Aggregate => RATE_HT_MCS0,
+        };
+        if !acked && tx.rate != rate && tx.unicast {
             self.wait_idle()?;
             // DMA has returned ownership. Reuse the same ciphertext, sequence
             // and PN. Retry is masked out of the CCMP authenticated header.
             let flags = core::ptr::with_exposed_provenance_mut::<u8>(self.tx_buf_addr as usize + 1);
             unsafe { flags.write_volatile(flags.read_volatile() | 0x08) };
-            // An A-MSDU needs an HT-capable receiver even when short.
-            let rate = match tx.kind {
-                TxKind::Single => RATE_6M_OFDM,
-                #[cfg(feature = "wifi-ht")]
-                TxKind::Aggregate => RATE_HT_MCS0,
-            };
             let retry = self.kick(tx.len, true, rate, tx.kind);
             return Ok(self.wait_tx(retry.started)?.acked);
         }
@@ -1659,7 +1648,15 @@ impl<'d> Wifi<'d> {
         let fc1 = mpdu[1];
 
         // Track Beacons from our associated AP for beacon-loss detection.
-        if fc0 == 0x80 && self.bssid != [0; 6] && mpdu[16..22] == self.bssid {
+        if fc0 == 0x80
+            && self.bssid != [0; 6]
+            && mpdu[10..16] == self.bssid
+            && mpdu[16..22] == self.bssid
+        {
+            #[cfg(feature = "wifi-ht")]
+            if self.associated && mpdu_len >= 36 {
+                self.update_bss(&mpdu[36..mpdu_len]);
+            }
             self.last_rx_us = mtime_now_us();
             return None;
         }
