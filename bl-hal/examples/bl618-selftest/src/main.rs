@@ -40,7 +40,10 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
 
     let mut line = String::<128>::new();
     let xclk = bl_hal::clocks::clocks().xclk_hz;
-    let _ = writeln!(line, "=== bl-hal BL618 hardware selftest (XCLK {xclk} Hz) ===\r");
+    let _ = writeln!(
+        line,
+        "=== bl-hal BL618 hardware selftest (XCLK {xclk} Hz) ===\r"
+    );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 

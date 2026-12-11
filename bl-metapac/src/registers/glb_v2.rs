@@ -30,23 +30,17 @@ impl Glb {
     }
     ///UART clock divider and gate configuration.
     #[inline(always)]
-    pub const fn uart_cfg0(
-        self,
-    ) -> crate::common::Reg<regs::UartCfg0, crate::common::RW> {
+    pub const fn uart_cfg0(self) -> crate::common::Reg<regs::UartCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0150usize) as _) }
     }
     ///UART signal multiplexer group 0 (signals 0..7).
     #[inline(always)]
-    pub const fn uart_cfg1(
-        self,
-    ) -> crate::common::Reg<regs::UartMux, crate::common::RW> {
+    pub const fn uart_cfg1(self) -> crate::common::Reg<regs::UartMux, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0154usize) as _) }
     }
     ///UART signal multiplexer group 1 (signals 8..11).
     #[inline(always)]
-    pub const fn uart_cfg2(
-        self,
-    ) -> crate::common::Reg<regs::UartMuxHi, crate::common::RW> {
+    pub const fn uart_cfg2(self) -> crate::common::Reg<regs::UartMuxHi, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0158usize) as _) }
     }
     ///I2C clock divider, source, and gate configuration.
@@ -61,9 +55,7 @@ impl Glb {
     }
     ///Peripheral parameter configuration (includes SPI0 master/slave select).
     #[inline(always)]
-    pub const fn param_cfg0(
-        self,
-    ) -> crate::common::Reg<regs::ParamCfg0, crate::common::RW> {
+    pub const fn param_cfg0(self) -> crate::common::Reg<regs::ParamCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0510usize) as _) }
     }
     ///Clock generation gate 0.
@@ -73,9 +65,7 @@ impl Glb {
     }
     ///Clock generation gate 1.
     #[inline(always)]
-    pub const fn cgen_cfg1(
-        self,
-    ) -> crate::common::Reg<regs::CgenCfg1, crate::common::RW> {
+    pub const fn cgen_cfg1(self) -> crate::common::Reg<regs::CgenCfg1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0584usize) as _) }
     }
     ///Clock generation gate 2.
@@ -90,55 +80,33 @@ impl Glb {
     }
     ///Per-pad GPIO configuration registers (GPIO0..34).
     #[inline(always)]
-    pub const fn gpio_cfg(
-        self,
-        n: usize,
-    ) -> crate::common::Reg<regs::GpioCfg, crate::common::RW> {
+    pub const fn gpio_cfg(self, n: usize) -> crate::common::Reg<regs::GpioCfg, crate::common::RW> {
         assert!(n < 35usize);
-        unsafe {
-            crate::common::Reg::from_ptr(self.ptr.add(0x08c4usize + n * 4usize) as _)
-        }
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x08c4usize + n * 4usize) as _) }
     }
     ///GPIO input value banks.
     #[inline(always)]
-    pub const fn gpio_input(
-        self,
-        n: usize,
-    ) -> crate::common::Reg<u32, crate::common::R> {
+    pub const fn gpio_input(self, n: usize) -> crate::common::Reg<u32, crate::common::R> {
         assert!(n < 2usize);
-        unsafe {
-            crate::common::Reg::from_ptr(self.ptr.add(0x0ac4usize + n * 4usize) as _)
-        }
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0ac4usize + n * 4usize) as _) }
     }
     ///GPIO output value banks.
     #[inline(always)]
-    pub const fn gpio_output(
-        self,
-        n: usize,
-    ) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn gpio_output(self, n: usize) -> crate::common::Reg<u32, crate::common::RW> {
         assert!(n < 2usize);
-        unsafe {
-            crate::common::Reg::from_ptr(self.ptr.add(0x0ae4usize + n * 4usize) as _)
-        }
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0ae4usize + n * 4usize) as _) }
     }
     ///GPIO atomic set banks.
     #[inline(always)]
     pub const fn gpio_set(self, n: usize) -> crate::common::Reg<u32, crate::common::W> {
         assert!(n < 2usize);
-        unsafe {
-            crate::common::Reg::from_ptr(self.ptr.add(0x0aecusize + n * 4usize) as _)
-        }
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0aecusize + n * 4usize) as _) }
     }
     ///GPIO atomic clear banks.
     #[inline(always)]
-    pub const fn gpio_clear(
-        self,
-        n: usize,
-    ) -> crate::common::Reg<u32, crate::common::W> {
+    pub const fn gpio_clear(self, n: usize) -> crate::common::Reg<u32, crate::common::W> {
         assert!(n < 2usize);
-        unsafe {
-            crate::common::Reg::from_ptr(self.ptr.add(0x0af4usize + n * 4usize) as _)
-        }
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0af4usize + n * 4usize) as _) }
     }
 }
 pub mod regs {
@@ -261,8 +229,7 @@ pub mod regs {
         ///Alternate function selector.
         #[inline(always)]
         pub fn set_func_sel(&mut self, val: super::vals::GpioFunc) {
-            self.0 = (self.0 & !(0x1f << 8usize))
-                | (((val.to_bits() as u32) & 0x1f) << 8usize);
+            self.0 = (self.0 & !(0x1f << 8usize)) | (((val.to_bits() as u32) & 0x1f) << 8usize);
         }
         #[inline(always)]
         pub const fn int_mode_set(&self) -> u8 {
@@ -353,8 +320,7 @@ pub mod regs {
         ///GPIO output control mode.
         #[inline(always)]
         pub fn set_mode(&mut self, val: super::vals::GpioMode) {
-            self.0 = (self.0 & !(0x03 << 30usize))
-                | (((val.to_bits() as u32) & 0x03) << 30usize);
+            self.0 = (self.0 & !(0x03 << 30usize)) | (((val.to_bits() as u32) & 0x03) << 30usize);
         }
     }
     impl Default for GpioCfg {
@@ -589,8 +555,7 @@ pub mod regs {
         pub fn set_sig(&mut self, n: usize, val: super::vals::UartSignal) {
             assert!(n < 8usize);
             let offs = 0usize + n * 4usize;
-            self.0 = (self.0 & !(0x0f << offs))
-                | (((val.to_bits() as u32) & 0x0f) << offs);
+            self.0 = (self.0 & !(0x0f << offs)) | (((val.to_bits() as u32) & 0x0f) << offs);
         }
     }
     impl Default for UartMux {
@@ -615,8 +580,7 @@ pub mod regs {
         pub fn set_sig(&mut self, n: usize, val: super::vals::UartSignal) {
             assert!(n < 4usize);
             let offs = 0usize + n * 4usize;
-            self.0 = (self.0 & !(0x0f << offs))
-                | (((val.to_bits() as u32) & 0x0f) << offs);
+            self.0 = (self.0 & !(0x0f << offs)) | (((val.to_bits() as u32) & 0x0f) << offs);
         }
     }
     impl Default for UartMuxHi {

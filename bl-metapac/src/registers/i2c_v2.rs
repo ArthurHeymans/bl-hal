@@ -37,7 +37,7 @@ impl I2c {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x08usize) as _) }
     }
     #[inline(always)]
-    pub const fn bus_busy(self) -> crate::common::Reg<regs::BusBusy, crate::common::R> {
+    pub const fn bus_busy(self) -> crate::common::Reg<regs::BusBusy, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0cusize) as _) }
     }
     #[inline(always)]
@@ -53,15 +53,11 @@ impl I2c {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x18usize) as _) }
     }
     #[inline(always)]
-    pub const fn fifo_config_0(
-        self,
-    ) -> crate::common::Reg<regs::FifoConfig0, crate::common::RW> {
+    pub const fn fifo_config_0(self) -> crate::common::Reg<regs::FifoConfig0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x80usize) as _) }
     }
     #[inline(always)]
-    pub const fn fifo_config_1(
-        self,
-    ) -> crate::common::Reg<regs::FifoConfig1, crate::common::RW> {
+    pub const fn fifo_config_1(self) -> crate::common::Reg<regs::FifoConfig1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x84usize) as _) }
     }
     #[inline(always)]
@@ -86,6 +82,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_busy(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        ///Write 1 to force-clear stuck bus_busy state.
+        #[inline(always)]
+        pub const fn clr(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        ///Write 1 to force-clear stuck bus_busy state.
+        #[inline(always)]
+        pub fn set_clr(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
         }
     }
     impl Default for BusBusy {
@@ -168,8 +175,7 @@ pub mod regs {
         }
         #[inline(always)]
         pub fn set_slv_addr(&mut self, val: u16) {
-            self.0 = (self.0 & !(0x03ff << 8usize))
-                | (((val as u32) & 0x03ff) << 8usize);
+            self.0 = (self.0 & !(0x03ff << 8usize)) | (((val as u32) & 0x03ff) << 8usize);
         }
         #[inline(always)]
         pub const fn pkt_len(&self) -> u8 {
@@ -285,39 +291,39 @@ pub mod regs {
     impl FifoConfig1 {
         #[inline(always)]
         pub const fn tx_fifo_cnt(&self) -> u8 {
-            let val = (self.0 >> 0usize) & 0x07;
+            let val = (self.0 >> 0usize) & 0x03;
             val as u8
         }
         #[inline(always)]
         pub fn set_tx_fifo_cnt(&mut self, val: u8) {
-            self.0 = (self.0 & !(0x07 << 0usize)) | (((val as u32) & 0x07) << 0usize);
+            self.0 = (self.0 & !(0x03 << 0usize)) | (((val as u32) & 0x03) << 0usize);
         }
         #[inline(always)]
         pub const fn rx_fifo_cnt(&self) -> u8 {
-            let val = (self.0 >> 8usize) & 0x07;
+            let val = (self.0 >> 8usize) & 0x03;
             val as u8
         }
         #[inline(always)]
         pub fn set_rx_fifo_cnt(&mut self, val: u8) {
-            self.0 = (self.0 & !(0x07 << 8usize)) | (((val as u32) & 0x07) << 8usize);
+            self.0 = (self.0 & !(0x03 << 8usize)) | (((val as u32) & 0x03) << 8usize);
         }
         #[inline(always)]
-        pub const fn tx_fifo_th(&self) -> u8 {
-            let val = (self.0 >> 16usize) & 0x03;
-            val as u8
+        pub const fn tx_fifo_th(&self) -> bool {
+            let val = (self.0 >> 16usize) & 0x01;
+            val != 0
         }
         #[inline(always)]
-        pub fn set_tx_fifo_th(&mut self, val: u8) {
-            self.0 = (self.0 & !(0x03 << 16usize)) | (((val as u32) & 0x03) << 16usize);
+        pub fn set_tx_fifo_th(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 16usize)) | (((val as u32) & 0x01) << 16usize);
         }
         #[inline(always)]
-        pub const fn rx_fifo_th(&self) -> u8 {
-            let val = (self.0 >> 24usize) & 0x03;
-            val as u8
+        pub const fn rx_fifo_th(&self) -> bool {
+            let val = (self.0 >> 24usize) & 0x01;
+            val != 0
         }
         #[inline(always)]
-        pub fn set_rx_fifo_th(&mut self, val: u8) {
-            self.0 = (self.0 & !(0x03 << 24usize)) | (((val as u32) & 0x03) << 24usize);
+        pub fn set_rx_fifo_th(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 24usize)) | (((val as u32) & 0x01) << 24usize);
         }
     }
     impl Default for FifoConfig1 {

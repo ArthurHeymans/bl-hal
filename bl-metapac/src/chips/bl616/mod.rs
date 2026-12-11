@@ -68,15 +68,14 @@ pub enum Interrupt {
 }
 pub use crate::registers::glb_v2 as glb;
 pub use crate::registers::hbn_v2 as hbn;
-pub use crate::registers::mcu_misc_v2 as mcu_misc;
-pub use crate::registers::uart_v2 as uart;
-pub use crate::registers::spi_v2 as spi;
 pub use crate::registers::i2c_v2 as i2c;
+pub use crate::registers::mcu_misc_v2 as mcu_misc;
+pub use crate::registers::spi_v2 as spi;
+pub use crate::registers::uart_v2 as uart;
 pub const GLB: glb::Glb = unsafe { glb::Glb::from_ptr(0x20000000 as *mut ()) };
 pub const HBN: hbn::Hbn = unsafe { hbn::Hbn::from_ptr(0x2000f000 as *mut ()) };
-pub const MCU_MISC: mcu_misc::McuMisc = unsafe {
-    mcu_misc::McuMisc::from_ptr(0x20009000 as *mut ())
-};
+pub const MCU_MISC: mcu_misc::McuMisc =
+    unsafe { mcu_misc::McuMisc::from_ptr(0x20009000 as *mut ()) };
 pub const UART0: uart::Uart = unsafe { uart::Uart::from_ptr(0x2000a000 as *mut ()) };
 pub const UART1: uart::Uart = unsafe { uart::Uart::from_ptr(0x2000a100 as *mut ()) };
 pub const SPI0: spi::Spi = unsafe { spi::Spi::from_ptr(0x2000a200 as *mut ()) };

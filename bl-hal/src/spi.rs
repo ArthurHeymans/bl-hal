@@ -1,14 +1,13 @@
 //! SPI controller driver (blocking `embedded-hal` 1.0 `SpiBus`) for BL616/BL618 SPI v2.
 
-use core::marker::PhantomData;
-
 use embedded_hal::spi::{ErrorKind, ErrorType, Mode, Phase, Polarity, SpiBus};
 
-use crate::gpio::{self, Pin, Pull};
-use crate::mode::Blocking;
+use crate::gpio::{self, PadDirection, Pin, Pull};
 use crate::pac;
 use crate::pac::glb::vals::GpioFunc;
 use crate::{Peri, PeripheralType};
+
+const TIMEOUT_SPINS: u32 = 2_000_000;
 
 /// SPI bit transmission order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,7 +20,7 @@ pub enum BitOrder {
 /// SPI bus configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// Target SCLK frequency in Hz.
+    /// Target SCLK frequency in Hz (must be achievable with an 8-bit half-period divider from XCLK).
     pub frequency: u32,
     /// Clock polarity and phase (Mode 0..3).
     pub mode: Mode,
@@ -48,20 +47,20 @@ pub enum ConfigError {
 /// SPI runtime error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    Overrun,
+    Timeout,
 }
 
 impl embedded_hal::spi::Error for Error {
     fn kind(&self) -> ErrorKind {
         match self {
-            Self::Overrun => ErrorKind::Overrun,
+            Self::Timeout => ErrorKind::Other,
         }
     }
 }
 
 pub(crate) trait SealedInstance {
     fn regs() -> pac::spi::Spi;
-    fn enable_clock();
+    fn gpio_func() -> GpioFunc;
 }
 
 /// Sealed trait implemented by SPI peripheral singletons (`SPI0`).
@@ -74,16 +73,40 @@ pub trait SckPin: Pin {}
 pub trait MosiPin: Pin {}
 /// Marker trait for pins that can serve as SPI MISO (`pin % 4 == 2`).
 pub trait MisoPin: Pin {}
-/// Marker trait for pins that can serve as hardware SPI CS (`pin % 4 == 0`).
-pub trait CsPin: Pin {}
 
-/// Blocking SPI master bus driver.
-pub struct Spi<'d, T: Instance, M = Blocking> {
-    _peri: Peri<'d, T>,
-    _mode: PhantomData<M>,
+fn compute_divider(spi_clk_hz: u32, freq_hz: u32) -> Result<u8, ConfigError> {
+    if freq_hz == 0 || freq_hz > spi_clk_hz / 2 {
+        return Err(ConfigError::FrequencyOutOfRange);
+    }
+    // Matches bouffalo_sdk bflb_spi.c integer rounding formula.
+    let half = u64::from(spi_clk_hz) / 2;
+    let div = ((half * 10 / u64::from(freq_hz)) + 5) / 10;
+    let reg_div = div.saturating_sub(1);
+    u8::try_from(reg_div).map_err(|_| ConfigError::FrequencyOutOfRange)
 }
 
-impl<'d, T: Instance> Spi<'d, T, Blocking> {
+fn enable_spi_clock() {
+    critical_section::with(|_| {
+        if !pac::GLB.spi_cfg0().read().clk_en() {
+            pac::GLB.spi_cfg0().modify(|w| {
+                w.set_clk_sel(true); // XCLK
+                w.set_clk_div(0);
+            });
+            pac::GLB.spi_cfg0().modify(|w| w.set_clk_en(true));
+        }
+        pac::GLB
+            .param_cfg0()
+            .modify(|w| w.set_spi_0_master_mode(true));
+        pac::GLB.cgen_cfg1().modify(|w| w.set_spi(true));
+    });
+}
+
+/// Blocking SPI master bus driver.
+pub struct Spi<'d, T: Instance> {
+    _peri: Peri<'d, T>,
+}
+
+impl<'d, T: Instance> Spi<'d, T> {
     /// Create a full-duplex blocking SPI master driver.
     pub fn new_blocking<SCK: SckPin, MOSI: MosiPin, MISO: MisoPin>(
         peri: Peri<'d, T>,
@@ -92,46 +115,25 @@ impl<'d, T: Instance> Spi<'d, T, Blocking> {
         miso: Peri<'d, MISO>,
         config: Config,
     ) -> Result<Self, ConfigError> {
-        gpio::configure_alternate(sck.pin_number(), GpioFunc::SPI0, Pull::None, true, false);
-        gpio::configure_alternate(mosi.pin_number(), GpioFunc::SPI0, Pull::None, true, false);
-        gpio::configure_alternate(miso.pin_number(), GpioFunc::SPI0, Pull::None, true, false);
-        Self::init_hw(peri, config)
-    }
-
-    /// Create a TX-only blocking SPI master driver (no MISO pin).
-    pub fn new_blocking_txonly<SCK: SckPin, MOSI: MosiPin>(
-        peri: Peri<'d, T>,
-        sck: Peri<'d, SCK>,
-        mosi: Peri<'d, MOSI>,
-        config: Config,
-    ) -> Result<Self, ConfigError> {
-        gpio::configure_alternate(sck.pin_number(), GpioFunc::SPI0, Pull::None, true, false);
-        gpio::configure_alternate(mosi.pin_number(), GpioFunc::SPI0, Pull::None, true, false);
-        Self::init_hw(peri, config)
-    }
-
-    fn init_hw(peri: Peri<'d, T>, config: Config) -> Result<Self, ConfigError> {
-        if config.frequency == 0 {
-            return Err(ConfigError::FrequencyOutOfRange);
-        }
-
-        // Enable SPI clock from XCLK (div = 0 -> XCLK / 1) and select master mode in GLB.
-        T::enable_clock();
         let spi_clk_hz = crate::clocks::clocks().xclk_hz;
+        let div = compute_divider(spi_clk_hz, config.frequency)?;
 
-        // Matches bouffalo_sdk bflb_spi.c integer rounding formula.
-        let half = u64::from(spi_clk_hz) / 2;
-        let freq = u64::from(config.frequency);
-        let div = ((half * 10 / freq) + 5) / 10;
-        let div = div.saturating_sub(1).min(255) as u8;
+        let func = T::gpio_func();
+        gpio::configure_pad(sck.pin_number(), func, Pull::None, PadDirection::Alternate);
+        gpio::configure_pad(mosi.pin_number(), func, Pull::None, PadDirection::Alternate);
+        gpio::configure_pad(miso.pin_number(), func, Pull::None, PadDirection::Alternate);
+
+        enable_spi_clock();
 
         let regs = T::regs();
         regs.config().write(|w| {
             w.set_m_en(false);
             w.set_s_en(false);
             w.set_frame_size(0); // 8-bit frame
+            // Bouffalo SPI hardware: SCLK_PH = 1 captures on first edge (CPHA=0 / Mode 0 & 2),
+            // SCLK_PH = 0 captures on second edge (CPHA=1 / Mode 1 & 3).
             w.set_sclk_pol(config.mode.polarity == Polarity::IdleHigh);
-            w.set_sclk_ph(config.mode.phase == Phase::CaptureOnSecondTransition);
+            w.set_sclk_ph(config.mode.phase == Phase::CaptureOnFirstTransition);
             w.set_bit_inv(config.bit_order == BitOrder::LsbFirst);
             w.set_byte_inv(false);
             w.set_rxd_ignr_en(false);
@@ -155,98 +157,95 @@ impl<'d, T: Instance> Spi<'d, T, Blocking> {
             w.set_rx_fifo_th(0);
         });
 
-        Ok(Self {
-            _peri: peri,
-            _mode: PhantomData,
-        })
+        regs.config().modify(|w| w.set_m_en(true));
+
+        Ok(Self { _peri: peri })
     }
 
     fn exchange_byte(&mut self, tx: u8) -> Result<u8, Error> {
         let regs = T::regs();
+        let mut spins = 0u32;
         while regs.fifo_config_1().read().tx_fifo_cnt() == 0 {
+            spins += 1;
+            if spins >= TIMEOUT_SPINS {
+                return Err(Error::Timeout);
+            }
             core::hint::spin_loop();
         }
         regs.fifo_wdata().write_value(u32::from(tx));
+
+        spins = 0;
         while regs.fifo_config_1().read().rx_fifo_cnt() == 0 {
+            spins += 1;
+            if spins >= TIMEOUT_SPINS {
+                return Err(Error::Timeout);
+            }
             core::hint::spin_loop();
-        }
-        if regs.fifo_config_0().read().rx_fifo_overflow() {
-            regs.fifo_config_0().modify(|w| w.set_rx_fifo_clr(true));
-            return Err(Error::Overrun);
         }
         Ok(regs.fifo_rdata().read() as u8)
     }
+
+    fn run_transfer(
+        &mut self,
+        len: usize,
+        mut step: impl FnMut(&mut Self, usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        for i in 0..len {
+            step(self, i)?;
+        }
+        self.flush()
+    }
 }
 
-impl<T: Instance> ErrorType for Spi<'_, T, Blocking> {
+impl<T: Instance> ErrorType for Spi<'_, T> {
     type Error = Error;
 }
 
-impl<T: Instance> SpiBus<u8> for Spi<'_, T, Blocking> {
+impl<T: Instance> SpiBus<u8> for Spi<'_, T> {
     fn read(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
-        let regs = T::regs();
-        regs.config().modify(|w| w.set_m_en(true));
-        let res = (|| {
-            for slot in words.iter_mut() {
-                *slot = self.exchange_byte(0xFF)?;
-            }
+        self.run_transfer(words.len(), |spi, i| {
+            words[i] = spi.exchange_byte(0xFF)?;
             Ok(())
-        })();
-        self.flush()?;
-        regs.config().modify(|w| w.set_m_en(false));
-        res
+        })
     }
 
     fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
-        let regs = T::regs();
-        regs.config().modify(|w| w.set_m_en(true));
-        let res = (|| {
-            for &byte in words {
-                let _ = self.exchange_byte(byte)?;
-            }
+        self.run_transfer(words.len(), |spi, i| {
+            let _ = spi.exchange_byte(words[i])?;
             Ok(())
-        })();
-        self.flush()?;
-        regs.config().modify(|w| w.set_m_en(false));
-        res
+        })
     }
 
     fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Self::Error> {
-        let regs = T::regs();
-        regs.config().modify(|w| w.set_m_en(true));
         let len = read.len().max(write.len());
-        let res = (|| {
-            for i in 0..len {
-                let tx = write.get(i).copied().unwrap_or(0xFF);
-                let rx = self.exchange_byte(tx)?;
-                if let Some(slot) = read.get_mut(i) {
-                    *slot = rx;
-                }
+        self.run_transfer(len, |spi, i| {
+            let tx = write.get(i).copied().unwrap_or(0xFF);
+            let rx = spi.exchange_byte(tx)?;
+            if let Some(slot) = read.get_mut(i) {
+                *slot = rx;
             }
             Ok(())
-        })();
-        self.flush()?;
-        regs.config().modify(|w| w.set_m_en(false));
-        res
+        })
     }
 
     fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
-        let regs = T::regs();
-        regs.config().modify(|w| w.set_m_en(true));
-        let res = (|| {
-            for slot in words.iter_mut() {
-                *slot = self.exchange_byte(*slot)?;
-            }
+        self.run_transfer(words.len(), |spi, i| {
+            words[i] = spi.exchange_byte(words[i])?;
             Ok(())
-        })();
-        self.flush()?;
-        regs.config().modify(|w| w.set_m_en(false));
-        res
+        })
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         let regs = T::regs();
+        let mut spins = 0u32;
         while regs.bus_busy().read().busy() {
+            spins += 1;
+            if spins >= TIMEOUT_SPINS {
+                return Err(Error::Timeout);
+            }
             core::hint::spin_loop();
         }
         Ok(())

@@ -86,12 +86,12 @@ fn main() {
                 quote! { impl crate::i2c::SdaPin for peripherals::#ident {} }
             };
             // BL616/BL618 SPI0 modulo mapping (verified on BL618 silicon):
-            // 0 = CS/SS, 1 = SCLK, 2 = MISO, 3 = MOSI
+            // 1 = SCLK, 2 = MISO, 3 = MOSI
             let spi_trait = match pin % 4 {
-                0 => quote! { impl crate::spi::CsPin for peripherals::#ident {} },
                 1 => quote! { impl crate::spi::SckPin for peripherals::#ident {} },
                 2 => quote! { impl crate::spi::MisoPin for peripherals::#ident {} },
-                _ => quote! { impl crate::spi::MosiPin for peripherals::#ident {} },
+                3 => quote! { impl crate::spi::MosiPin for peripherals::#ident {} },
+                _ => TokenStream::new(),
             };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
@@ -122,8 +122,8 @@ fn main() {
         })
         .collect();
 
-    // Generate UART Instance impls directly from metadata.
-    let mut uart_impls = TokenStream::new();
+    // Generate UART / SPI / I2C Instance impls directly from metadata.
+    let mut peri_impls = TokenStream::new();
     for p in METADATA.peripherals {
         if p.kind == "uart" {
             let peri_ident = format_ident!("{}", p.name);
@@ -137,7 +137,7 @@ fn main() {
                 .expect("UART peripheral must have an interrupt")
                 .interrupt;
             let irq_ident = format_ident!("{irq_name}");
-            uart_impls.extend(quote! {
+            peri_impls.extend(quote! {
                 static #state_ident: crate::uart::State = crate::uart::State::new();
                 impl crate::uart::SealedInstance for peripherals::#peri_ident {
                     fn regs() -> crate::pac::uart::Uart {
@@ -159,22 +159,14 @@ fn main() {
             });
         } else if p.kind == "spi" {
             let peri_ident = format_ident!("{}", p.name);
-            uart_impls.extend(quote! {
+            let func_ident = format_ident!("{}", p.name);
+            peri_impls.extend(quote! {
                 impl crate::spi::SealedInstance for peripherals::#peri_ident {
                     fn regs() -> crate::pac::spi::Spi {
                         crate::pac::#peri_ident
                     }
-                    fn enable_clock() {
-                        critical_section::with(|_| {
-                            crate::pac::GLB.spi_cfg0().modify(|w| w.set_clk_en(false));
-                            crate::pac::GLB.spi_cfg0().modify(|w| {
-                                w.set_clk_sel(true); // XCLK
-                                w.set_clk_div(0);
-                            });
-                            crate::pac::GLB.spi_cfg0().modify(|w| w.set_clk_en(true));
-                            crate::pac::GLB.param_cfg0().modify(|w| w.set_spi_0_master_mode(true));
-                            crate::pac::GLB.cgen_cfg1().modify(|w| w.set_spi(true));
-                        });
+                    fn gpio_func() -> crate::pac::glb::vals::GpioFunc {
+                        crate::pac::glb::vals::GpioFunc::#func_ident
                     }
                 }
                 impl crate::spi::Instance for peripherals::#peri_ident {}
@@ -183,7 +175,7 @@ fn main() {
             let peri_ident = format_ident!("{}", p.name);
             let func_ident = format_ident!("{}", p.name);
             let gate_method = format_ident!("set_{}", p.name.to_ascii_lowercase());
-            uart_impls.extend(quote! {
+            peri_impls.extend(quote! {
                 impl crate::i2c::SealedInstance for peripherals::#peri_ident {
                     fn regs() -> crate::pac::i2c::I2c {
                         crate::pac::#peri_ident
@@ -191,14 +183,8 @@ fn main() {
                     fn gpio_func() -> crate::pac::glb::vals::GpioFunc {
                         crate::pac::glb::vals::GpioFunc::#func_ident
                     }
-                    fn enable_clock() {
+                    fn enable_gate() {
                         critical_section::with(|_| {
-                            crate::pac::GLB.i2c_cfg0().modify(|w| w.set_clk_en(false));
-                            crate::pac::GLB.i2c_cfg0().modify(|w| {
-                                w.set_clk_sel(true); // XCLK
-                                w.set_clk_div(0);
-                            });
-                            crate::pac::GLB.i2c_cfg0().modify(|w| w.set_clk_en(true));
                             crate::pac::GLB.cgen_cfg1().modify(|w| w.#gate_method(true));
                         });
                     }
@@ -245,6 +231,7 @@ fn main() {
 
     let generated = quote! {
         pub const XTAL_HZ: u32 = #xtal_hz;
+        #[cfg(all(feature = "rt", target_arch = "riscv32"))]
         pub(crate) const MAX_IRQ: usize = #max_irq_num;
 
         crate::peripherals_definition!(#(#singleton_idents),*);
@@ -252,7 +239,7 @@ fn main() {
 
         #pin_impls
         #mux_impls
-        #uart_impls
+        #peri_impls
 
         crate::interrupt_mod!(#(#irqs),*);
 

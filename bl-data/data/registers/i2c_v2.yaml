@@ -12,7 +12,6 @@ block/I2c:
       byte_offset: 0x08
     - name: bus_busy
       byte_offset: 0x0c
-      access: Read
       fieldset: BusBusy
     - name: prd_start
       byte_offset: 0x10
@@ -140,6 +139,10 @@ fieldset/BusBusy:
     - name: busy
       bit_offset: 0
       bit_size: 1
+    - name: clr
+      description: Write 1 to force-clear stuck bus_busy state.
+      bit_offset: 1
+      bit_size: 1
 
 fieldset/Prd:
   fields:
@@ -187,13 +190,13 @@ fieldset/FifoConfig1:
   fields:
     - name: tx_fifo_cnt
       bit_offset: 0
-      bit_size: 3
+      bit_size: 2
     - name: rx_fifo_cnt
       bit_offset: 8
-      bit_size: 3
+      bit_size: 2
     - name: tx_fifo_th
       bit_offset: 16
-      bit_size: 2
+      bit_size: 1
     - name: rx_fifo_th
       bit_offset: 24
-      bit_size: 2
+      bit_size: 1

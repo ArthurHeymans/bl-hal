@@ -2,8 +2,8 @@
 #![no_std]
 
 pub use bl_metapac as pac;
-pub(crate) use embassy_hal_internal::{peripherals_definition, peripherals_struct};
 pub use embassy_hal_internal::{Peri, PeripheralType};
+pub(crate) use embassy_hal_internal::{peripherals_definition, peripherals_struct};
 
 #[macro_use]
 mod macros;
@@ -50,14 +50,14 @@ pub fn init(config: Config) -> Peripherals {
     #[cfg(target_arch = "riscv32")]
     riscv::interrupt::disable();
 
-    let clocks = clocks::init(config.clocks);
+    let _clocks = clocks::init(config.clocks);
 
     unsafe {
         rt::init_clic();
     }
 
     #[cfg(feature = "time-driver-mtime")]
-    time_driver::init(clocks.xclk_hz);
+    time_driver::init(_clocks.xclk_hz);
 
     #[cfg(target_arch = "riscv32")]
     unsafe {

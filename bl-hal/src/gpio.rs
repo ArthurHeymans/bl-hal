@@ -44,21 +44,34 @@ pub trait UartMuxSlot: PeripheralType + SealedUartMuxSlot + Sized + 'static {
     }
 }
 
-/// Trait implemented by every GPIO pad singleton (`P0..P34`).
+/// Pad input/output enable mode for GLB v2 pad configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PadDirection {
+    Input,
+    Output,
+    /// Alternate peripheral function (peripheral drives OE; IE enabled per bouffalo_sdk).
+    Alternate,
+}
+
+/// Trait implemented by every bonded GPIO pad singleton (`P0..P34`).
 #[allow(private_bounds)]
 pub trait Pin: PeripheralType + SealedPin + Sized + 'static {
     /// The UART signal mux slot fixed to this pad (`pin % 12`).
     type UartMux: UartMuxSlot;
 
-    /// Numeric pad index (`0..GPIO_COUNT`).
+    /// Numeric pad index.
     #[inline]
     fn pin_number(&self) -> u8 {
         self.pin()
     }
 }
 
-/// Configure a pad for a peripheral alternate function.
-pub(crate) fn configure_alternate(pin: u8, func: GpioFunc, pull: Pull, input: bool, output: bool) {
+/// Configure a pad for GPIO or a peripheral alternate function.
+pub(crate) fn configure_pad(pin: u8, func: GpioFunc, pull: Pull, dir: PadDirection) {
+    let (input, output) = match dir {
+        PadDirection::Input | PadDirection::Alternate => (true, false),
+        PadDirection::Output => (false, true),
+    };
     critical_section::with(|_| {
         pac::GLB.gpio_cfg(usize::from(pin)).modify(|w| {
             w.set_func_sel(func);
@@ -82,7 +95,7 @@ pub struct Input<'d> {
 impl<'d> Input<'d> {
     pub fn new<P: Pin>(pin: Peri<'d, P>, pull: Pull) -> Self {
         let num = pin.pin_number();
-        configure_alternate(num, GpioFunc::GPIO, pull, true, false);
+        configure_pad(num, GpioFunc::GPIO, pull, PadDirection::Input);
         Self {
             pin: num,
             _lifetime: core::marker::PhantomData,
@@ -137,7 +150,7 @@ impl<'d> Output<'d> {
             _lifetime: core::marker::PhantomData,
         };
         out.set_level(initial);
-        configure_alternate(num, GpioFunc::GPIO, Pull::None, false, true);
+        configure_pad(num, GpioFunc::GPIO, Pull::None, PadDirection::Output);
         out
     }
 

@@ -6,7 +6,7 @@ use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 
-use crate::gpio::{self, Pin, Pull};
+use crate::gpio::{self, PadDirection, Pin, Pull};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
@@ -212,8 +212,8 @@ fn configure_hardware<T: Instance>(
 
     // Route TX/RX pins through GLB pad mux (peripheral drives OE in alternate mode)
     // and the UART signal matrix.
-    gpio::configure_alternate(tx_pin, GpioFunc::UART, Pull::Up, true, false);
-    gpio::configure_alternate(rx_pin, GpioFunc::UART, Pull::Up, true, false);
+    gpio::configure_pad(tx_pin, GpioFunc::UART, Pull::Up, PadDirection::Alternate);
+    gpio::configure_pad(rx_pin, GpioFunc::UART, Pull::Up, PadDirection::Alternate);
     route_uart_mux(usize::from(tx_pin % 12), T::tx_signal());
     route_uart_mux(usize::from(rx_pin % 12), T::rx_signal());
 
@@ -222,8 +222,10 @@ fn configure_hardware<T: Instance>(
     regs.rx_config().write(|w| w.set_en(false));
 
     // Mask all interrupts and clear FIFOs before enabling.
-    regs.int_mask().write_value(pac::uart::regs::IntFlags(u32::MAX));
-    regs.int_clear().write_value(pac::uart::regs::IntClear(u32::MAX));
+    regs.int_mask()
+        .write_value(pac::uart::regs::IntFlags(u32::MAX));
+    regs.int_clear()
+        .write_value(pac::uart::regs::IntClear(u32::MAX));
     regs.int_en().write(|w| {
         w.set_tx_frdy(true);
         w.set_rx_frdy(true);

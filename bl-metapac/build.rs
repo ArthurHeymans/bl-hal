@@ -9,7 +9,10 @@ fn main() {
     }
 
     let chip = env::vars()
-        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_BL").map(|s| format!("bl{}", s.to_ascii_lowercase())))
+        .filter_map(|(k, _)| {
+            k.strip_prefix("CARGO_FEATURE_BL")
+                .map(|s| format!("bl{}", s.to_ascii_lowercase()))
+        })
         .next()
         .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x");
 
