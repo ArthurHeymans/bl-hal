@@ -411,8 +411,12 @@ impl Aes<'_> {
             let chunk_len = (input.len() - offset).min(256);
             let blocks = (chunk_len / 16) as u16;
 
-            for (i, &b) in input[offset..offset + chunk_len].iter().enumerate() {
-                unsafe { in_dma.add(i).write_volatile(b) };
+            // Both DMA aliases retain AlignedBuf's 32-byte alignment. Each chunk
+            // is whole AES blocks (at most 256 bytes), but caller slices may
+            // be unaligned. Use word accesses only on the uncached DMA side.
+            let (words, _) = input[offset..offset + chunk_len].as_chunks::<4>();
+            for (i, word) in words.iter().enumerate() {
+                unsafe { in_dma.cast::<u32>().add(i).write_volatile(u32::from_ne_bytes(*word)) };
             }
             fence_before_dma();
 
@@ -442,8 +446,9 @@ impl Aes<'_> {
             regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(false));
             fence_after_dma();
 
-            for (i, slot) in output[offset..offset + chunk_len].iter_mut().enumerate() {
-                *slot = unsafe { out_dma.add(i).read_volatile() };
+            let (words, _) = output[offset..offset + chunk_len].as_chunks_mut::<4>();
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = unsafe { out_dma.cast::<u32>().add(i).read_volatile() }.to_ne_bytes();
             }
 
             offset += chunk_len;
