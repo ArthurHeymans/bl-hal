@@ -740,8 +740,21 @@ impl<'d> Wifi<'d> {
         res
     }
 
-    /// Program the station MAC address into `NXMAC_MAC_ADDR_LO/HI` (in IDLE state).
+    fn reset_link(&mut self) {
+        #[cfg(feature = "wifi-ht")]
+        self.reset_peer();
+        #[cfg(feature = "wifi-net")]
+        {
+            self.ccmp = None;
+        }
+        self.associated = false;
+    }
+
+    /// Program the station MAC address in IDLE. A change drops the association.
     pub fn set_mac_address(&mut self, mac: [u8; 6]) {
+        if self.mac != mac {
+            self.reset_link();
+        }
         self.with_mac_idle(|w| {
             w.mac = mac;
             let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
@@ -758,7 +771,6 @@ impl<'d> Wifi<'d> {
 
     /// Program the target BSSID into `NXMAC_BSSID_LO/HI` (in IDLE state).
     pub fn set_bssid(&mut self, bssid: [u8; 6]) {
-        #[cfg(feature = "wifi-ht")]
         if self.bssid != bssid {
             self.reset_link();
         }
@@ -776,6 +788,7 @@ impl<'d> Wifi<'d> {
     /// disable bits (`0x0700`), sets BSS type = infrastructure (`bit 0 = 1, bit 1 = 0`), sets
     /// STA RX filter (`0x3503_858C`), and programs 802.11 BE EDCA defaults on AC1.
     pub fn set_sta_mode(&mut self) {
+        self.reset_link();
         self.with_mac_idle(|w| {
             pac::WIFI.mac_cntrl_1().modify(|v| {
                 *v = (*v & !0x0000_0702) | 0x0000_0001;
@@ -796,13 +809,7 @@ impl<'d> Wifi<'d> {
     /// Switch NXMAC back into passive monitor mode (disables all hardware auto-responses,
     /// accepts all frames, and invalidates any active STA association).
     pub fn set_monitor_mode(&mut self) {
-        #[cfg(feature = "wifi-ht")]
         self.reset_link();
-        self.associated = false;
-        #[cfg(feature = "wifi-net")]
-        {
-            self.ccmp = None;
-        }
         self.with_mac_idle(|w| {
             pac::WIFI
                 .mac_cntrl_1()
@@ -821,7 +828,6 @@ impl<'d> Wifi<'d> {
         if !(1..=13).contains(&ch) {
             return Err(Error::InvalidChannel);
         }
-        #[cfg(feature = "wifi-ht")]
         if self.channel != ch {
             self.reset_link();
         }
@@ -899,10 +905,20 @@ impl<'d> Wifi<'d> {
 
         // Populate TX policy table (matching txl_frame_init 2.4 GHz defaults).
         let pol = core::ptr::with_exposed_provenance_mut::<TxPolicyTbl>(self.tx_pol_addr as usize);
+        // me_update_buffer_control_slow: antenna 0, HE-SIG-A color in 25:20.
+        let phy2 = 1u32;
+        #[cfg(feature = "wifi-he")]
+        let phy2 = match self.mode {
+            Mode::He20 {
+                color: BssColor::Enabled { color, .. },
+                ..
+            } if (rate_code >> 11) & 7 == 5 => phy2 | (u32::from(color) << 20),
+            _ => phy2,
+        };
         unsafe {
             core::ptr::addr_of_mut!((*pol).upatterntx).write_volatile(TX_POL_PATTERN);
             core::ptr::addr_of_mut!((*pol).phycntrlinfo1).write_volatile(0);
-            core::ptr::addr_of_mut!((*pol).phycntrlinfo2).write_volatile(1); // antenna-set mask (1 << ntx) - 1
+            core::ptr::addr_of_mut!((*pol).phycntrlinfo2).write_volatile(phy2);
             core::ptr::addr_of_mut!((*pol).maccntrlinfo1).write_volatile(0);
             core::ptr::addr_of_mut!((*pol).maccntrlinfo2).write_volatile(0xFFFF_0704);
             core::ptr::addr_of_mut!((*pol).ratecntrlinfo).write_volatile([rate_code, 0, 0, 0]);
@@ -1506,13 +1522,8 @@ impl<'d> Wifi<'d> {
 
         // Track AP Deauth (0xC0) or Disassoc (0xA0) addressed to us.
         if (fc0 == 0xC0 || fc0 == 0xA0) && mpdu[4..10] == self.mac && mpdu[10..16] == self.bssid {
-            #[cfg(feature = "wifi-ht")]
+            _before_action(self);
             self.reset_link();
-            self.associated = false;
-            #[cfg(feature = "wifi-net")]
-            {
-                self.ccmp = None;
-            }
             return None;
         }
 
@@ -2136,39 +2147,40 @@ fn phy_init() {
 
     // Derive MDMCONF (0x24C0_0800), RXMODE (0x24C0_0820), TXMODE (0x24C0_0824) from HDMCONFIG
     // (0x24C0_0000), matching phy_init in libbl616_phyrf.a.
-    let hdm = rf::mmio_read(0x24C0_0000);
+    let caps = pac::WIFI.hdm_config().read();
+    let hdm = caps.0;
     let nrx_m1 = ((hdm >> 4) & 0xF).saturating_sub(1);
     let ntx_m1 = ((hdm >> 8) & 0xF).saturating_sub(1);
     let nss_m1 = ((hdm >> 12) & 0xF).saturating_sub(1);
-    let ldpc = (hdm >> 21) & 1;
-    let dsss_tx = (hdm >> 26) & 1;
-    let dsss_rx = (hdm >> 27) & 1;
-    let he = (hdm >> 30) & 1;
+    let he = u32::from(caps.he());
+    let ldpc_tx = u32::from(caps.ldpc_tx());
+    let ldpc_rx = u32::from(caps.ldpc_rx());
+    let mu_rx = u32::from(caps.mu_mimo_rx());
     let bw_cap = (hdm >> 24) & 3;
     let ht_en = u32::from(((hdm >> 22) & 1) != 0 || bw_cap != 0);
 
     // MDMCONF: bits 11:8 = ntx-1, bits 7:4 = ntx-1 (phy_init writes ntx-1 to both), bits 3:0 = 0 (20M).
     rf::mmio_rmw(0x24C0_0800, 0xFFFF_F00F, (ntx_m1 << 8) | (ntx_m1 << 4));
 
-    // RXMODE (0x24C0_0820): base 0x0205 | ntx_m1<<4 | nss_m1<<12 | dsss_rx<<8 | ht_en<<1 | ldpc<<21 | ldpc<<20 | (ldpc&he)<<28
+    // RXMODE: gate HE MU reception on both HE and MU-MIMO RX support.
     let rxmode = 0x0000_0205
         | (ntx_m1 << 4)
         | (nss_m1 << 12)
-        | (dsss_rx << 8)
+        | (ldpc_rx << 8)
         | (ht_en << 1)
-        | (ldpc << 21)
-        | (ldpc << 20)
-        | ((ldpc & he) << 28);
+        | (he << 21)
+        | (he << 20)
+        | ((he & mu_rx) << 28);
     rf::mmio_write(0x24C0_0820, rxmode);
 
-    // TXMODE (0x24C0_0824): base 0x0005 | ntx_m1<<4 | nrx_m1<<20 | bw_cap<<24 | dsss_tx<<8 | ht_en<<1 | ldpc<<17
+    // TXMODE mirrors the PHY bandwidth, LDPC and HE capabilities.
     let txmode = 0x0000_0005
         | (ntx_m1 << 4)
         | (nrx_m1 << 20)
         | (bw_cap << 24)
-        | (dsss_tx << 8)
+        | (ldpc_tx << 8)
         | (ht_en << 1)
-        | (ldpc << 17);
+        | (he << 17);
     rf::mmio_write(0x24C0_0824, txmode);
 
     for &(addr, pres, set) in PHY_INIT_PRE_AGC {

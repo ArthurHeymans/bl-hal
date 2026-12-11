@@ -23,6 +23,12 @@ impl Wifi {
     pub const fn as_ptr(&self) -> *mut () {
         self.ptr as _
     }
+    #[inline(always)]
+    pub const fn mac_capabilities(
+        self,
+    ) -> crate::common::Reg<regs::MacCapabilities, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x04usize) as _) }
+    }
     ///Station MAC address low 32 bits (bytes 0..3, 0x24B0_0010, confirmed mm_hw_info_set).
     #[inline(always)]
     pub const fn mac_addr_lo(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -43,6 +49,12 @@ impl Wifi {
     pub const fn bssid_hi(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x24usize) as _) }
     }
+    #[inline(always)]
+    pub const fn bss_color(
+        self,
+    ) -> crate::common::Reg<regs::BssColor, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x34usize) as _) }
+    }
     ///MAC state control (bits 3..0 = current state, bits 7..4 = next state, 0=IDLE, 3=ACTIVE).
     #[inline(always)]
     pub const fn state_cntrl(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -53,9 +65,11 @@ impl Wifi {
     pub const fn mac_cntrl_1(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x4cusize) as _) }
     }
-    ///MAC control 2 (software reset triggers).
+    ///MAC control 2 (Block Ack enable and software reset triggers).
     #[inline(always)]
-    pub const fn mac_cntrl_2(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn mac_cntrl_2(
+        self,
+    ) -> crate::common::Reg<regs::MacControl2, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x54usize) as _) }
     }
     ///RX frame filter control (0x7FFF_FFDE for monitor/promiscuous).
@@ -67,6 +81,46 @@ impl Wifi {
     #[inline(always)]
     pub const fn rx_cntrl_2(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x64usize) as _) }
+    }
+    #[inline(always)]
+    pub const fn beacon_control(
+        self,
+    ) -> crate::common::Reg<regs::BeaconControl, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x68usize) as _) }
+    }
+    #[inline(always)]
+    pub const fn peer_data_lo(
+        self,
+        n: usize,
+    ) -> crate::common::Reg<u32, crate::common::RW> {
+        assert!(n < 4usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0xacusize + n * 4usize) as _)
+        }
+    }
+    #[inline(always)]
+    pub const fn peer_addr_lo(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xbcusize) as _) }
+    }
+    #[inline(always)]
+    pub const fn peer_addr_hi(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xc0usize) as _) }
+    }
+    #[inline(always)]
+    pub const fn peer_command(
+        self,
+    ) -> crate::common::Reg<regs::PeerCommand, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xc4usize) as _) }
+    }
+    #[inline(always)]
+    pub const fn peer_data_hi(
+        self,
+        n: usize,
+    ) -> crate::common::Reg<u32, crate::common::RW> {
+        assert!(n < 4usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0xc8usize + n * 4usize) as _)
+        }
     }
     ///Local TSF timer low 32 bits (microseconds).
     #[inline(always)]
@@ -207,5 +261,208 @@ impl Wifi {
     #[inline(always)]
     pub const fn rx_buf_cfg(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x81e8usize) as _) }
+    }
+    ///PHY hardware capabilities (HDMCONFIG at 0x24C0_0000).
+    #[inline(always)]
+    pub const fn hdm_config(
+        self,
+    ) -> crate::common::Reg<regs::HdmConfig, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0010_0000usize) as _) }
+    }
+    ///PHY receive user IDs (assigned, unassigned and broadcast).
+    #[inline(always)]
+    pub const fn phy_aid(self, n: usize) -> crate::common::Reg<u32, crate::common::RW> {
+        assert!(n < 3usize);
+        unsafe {
+            crate::common::Reg::from_ptr(
+                self.ptr.add(0x0010_08c0usize + n * 4usize) as _,
+            )
+        }
+    }
+}
+pub mod regs {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct BeaconControl(pub u32);
+    impl BeaconControl {
+        #[inline(always)]
+        pub const fn aid(&self) -> u16 {
+            let val = (self.0 >> 16usize) & 0xffff;
+            val as u16
+        }
+        #[inline(always)]
+        pub fn set_aid(&mut self, val: u16) {
+            self.0 = (self.0 & !(0xffff << 16usize))
+                | (((val as u32) & 0xffff) << 16usize);
+        }
+    }
+    impl Default for BeaconControl {
+        #[inline(always)]
+        fn default() -> BeaconControl {
+            BeaconControl(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct BssColor(pub u32);
+    impl BssColor {
+        #[inline(always)]
+        pub const fn color(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x3f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_color(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x3f << 0usize)) | (((val as u32) & 0x3f) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn enabled(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_enabled(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn partial(&self) -> bool {
+            let val = (self.0 >> 9usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_partial(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+    }
+    impl Default for BssColor {
+        #[inline(always)]
+        fn default() -> BssColor {
+            BssColor(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct HdmConfig(pub u32);
+    impl HdmConfig {
+        #[inline(always)]
+        pub const fn he(&self) -> bool {
+            let val = (self.0 >> 21usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_he(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
+        }
+        #[inline(always)]
+        pub const fn ldpc_tx(&self) -> bool {
+            let val = (self.0 >> 26usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ldpc_tx(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 26usize)) | (((val as u32) & 0x01) << 26usize);
+        }
+        #[inline(always)]
+        pub const fn ldpc_rx(&self) -> bool {
+            let val = (self.0 >> 27usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ldpc_rx(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 27usize)) | (((val as u32) & 0x01) << 27usize);
+        }
+        #[inline(always)]
+        pub const fn mu_mimo_rx(&self) -> bool {
+            let val = (self.0 >> 30usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_mu_mimo_rx(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 30usize)) | (((val as u32) & 0x01) << 30usize);
+        }
+    }
+    impl Default for HdmConfig {
+        #[inline(always)]
+        fn default() -> HdmConfig {
+            HdmConfig(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct MacCapabilities(pub u32);
+    impl MacCapabilities {
+        #[inline(always)]
+        pub const fn he(&self) -> bool {
+            let val = (self.0 >> 15usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_he(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 15usize)) | (((val as u32) & 0x01) << 15usize);
+        }
+    }
+    impl Default for MacCapabilities {
+        #[inline(always)]
+        fn default() -> MacCapabilities {
+            MacCapabilities(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct MacControl2(pub u32);
+    impl MacControl2 {
+        #[inline(always)]
+        pub const fn ba_enable(&self) -> bool {
+            let val = (self.0 >> 7usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ba_enable(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 7usize)) | (((val as u32) & 0x01) << 7usize);
+        }
+    }
+    impl Default for MacControl2 {
+        #[inline(always)]
+        fn default() -> MacControl2 {
+            MacControl2(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct PeerCommand(pub u32);
+    impl PeerCommand {
+        #[inline(always)]
+        pub const fn valid(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_valid(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn slot(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_slot(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 16usize)) | (((val as u32) & 0xff) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn write(&self) -> bool {
+            let val = (self.0 >> 30usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_write(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 30usize)) | (((val as u32) & 0x01) << 30usize);
+        }
+    }
+    impl Default for PeerCommand {
+        #[inline(always)]
+        fn default() -> PeerCommand {
+            PeerCommand(0)
+        }
     }
 }

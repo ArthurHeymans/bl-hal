@@ -3,6 +3,10 @@
 block/Wifi:
   description: RivieraWaves NXMAC 802.11 Wi-Fi MAC controller (0x24B0_0000).
   items:
+    - name: mac_capabilities
+      byte_offset: 0x0004
+      access: Read
+      fieldset: MacCapabilities
     - name: mac_addr_lo
       description: Station MAC address low 32 bits (bytes 0..3, 0x24B0_0010, confirmed mm_hw_info_set).
       byte_offset: 0x0010
@@ -15,6 +19,9 @@ block/Wifi:
     - name: bssid_hi
       description: Associated BSSID high 16 bits (bytes 4..5, 0x24B0_0024, confirmed mm_hw_config_handler).
       byte_offset: 0x0024
+    - name: bss_color
+      byte_offset: 0x0034
+      fieldset: BssColor
     - name: state_cntrl
       description: "MAC state control (bits 3..0 = current state, bits 7..4 = next state, 0=IDLE, 3=ACTIVE)."
       byte_offset: 0x0038
@@ -22,14 +29,31 @@ block/Wifi:
       description: MAC control 1 (RX/TX/ACK/CTS/BAR/HE enable bits).
       byte_offset: 0x004c
     - name: mac_cntrl_2
-      description: MAC control 2 (software reset triggers).
+      description: MAC control 2 (Block Ack enable and software reset triggers).
       byte_offset: 0x0054
+      fieldset: MacControl2
     - name: rx_cntrl
       description: RX frame filter control (0x7FFF_FFDE for monitor/promiscuous).
       byte_offset: 0x0060
     - name: rx_cntrl_2
       description: RX filter control 2.
       byte_offset: 0x0064
+    - name: beacon_control
+      byte_offset: 0x0068
+      fieldset: BeaconControl
+    - name: peer_data_lo
+      byte_offset: 0x00ac
+      array: { len: 4, stride: 4 }
+    - name: peer_addr_lo
+      byte_offset: 0x00bc
+    - name: peer_addr_hi
+      byte_offset: 0x00c0
+    - name: peer_command
+      byte_offset: 0x00c4
+      fieldset: PeerCommand
+    - name: peer_data_hi
+      byte_offset: 0x00c8
+      array: { len: 4, stride: 4 }
     - name: tsf_lo
       description: Local TSF timer low 32 bits (microseconds).
       byte_offset: 0x0120
@@ -122,3 +146,38 @@ block/Wifi:
     - name: rx_buf_cfg
       description: Hardware RX ring buffer configuration (0x24B0_81E8).
       byte_offset: 0x81e8
+    - name: hdm_config
+      description: PHY hardware capabilities (HDMCONFIG at 0x24C0_0000).
+      byte_offset: 0x100000
+      access: Read
+      fieldset: HdmConfig
+    - name: phy_aid
+      description: PHY receive user IDs (assigned, unassigned and broadcast).
+      byte_offset: 0x1008c0
+      array: { len: 3, stride: 4 }
+
+fieldset/MacCapabilities:
+  fields:
+    - { name: he, bit_offset: 15, bit_size: 1 }
+fieldset/HdmConfig:
+  fields:
+    - { name: he, bit_offset: 21, bit_size: 1 }
+    - { name: ldpc_tx, bit_offset: 26, bit_size: 1 }
+    - { name: ldpc_rx, bit_offset: 27, bit_size: 1 }
+    - { name: mu_mimo_rx, bit_offset: 30, bit_size: 1 }
+fieldset/MacControl2:
+  fields:
+    - { name: ba_enable, bit_offset: 7, bit_size: 1 }
+fieldset/BeaconControl:
+  fields:
+    - { name: aid, bit_offset: 16, bit_size: 16 }
+fieldset/BssColor:
+  fields:
+    - { name: color, bit_offset: 0, bit_size: 6 }
+    - { name: enabled, bit_offset: 8, bit_size: 1 }
+    - { name: partial, bit_offset: 9, bit_size: 1 }
+fieldset/PeerCommand:
+  fields:
+    - { name: valid, bit_offset: 1, bit_size: 1 }
+    - { name: slot, bit_offset: 16, bit_size: 8 }
+    - { name: write, bit_offset: 30, bit_size: 1 }

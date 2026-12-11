@@ -1,14 +1,17 @@
 //! Immediate compressed Block Ack, with independent receive agreements.
 //! NXMAC sends the on-air ACKs. Only authenticated unicast data enters the
 //! software window. Sequence numbers are 12 bits; comparisons span < 2048.
-use super::{Error, RATE_6M_OFDM, Wifi, mtime_now_us, pac, rf};
+use super::{Error, RATE_6M_OFDM, Wifi, mtime_now_us, pac};
 use crate::wifi_wpa2::{CcmpSession, RxPn};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const WINDOW: usize = 8;
 // Vendor reorder timeout: 50 ms, in the same units as schedule_wake.
 const GAP_TICKS: u64 = embassy_time_driver::TICK_HZ.div_ceil(20);
-const BA_ENABLE: u32 = 0x80;
+#[cfg(feature = "wifi-he")]
+fn supports_he() -> bool {
+    pac::WIFI.mac_capabilities().read().he() && pac::WIFI.hdm_config().read().he()
+}
 const MAX_FRAME: usize = 1536;
 const HALF: u16 = 2048;
 const MASK: u16 = 4095;
@@ -224,14 +227,13 @@ pub(super) fn capabilities(out: &mut [u8]) -> usize {
     out[17] = 1;
     let mut end = 28;
     #[cfg(feature = "wifi-he")]
-    if rf::mmio_read(0x24c0_0000) & (1 << 30) != 0 {
+    if supports_he() {
         // Extension ID 35, six HE MAC and eleven HE PHY octets, then
         // RX/TX <=80 MHz maps: one spatial stream at MCS 0..7, 20 MHz only.
         let he = &mut out[end..end + 24];
         he.fill(0);
         he[..3].copy_from_slice(&[255, 22, 35]);
-        // Match the local HDMCONFIG LDPC bit used by phy_init.
-        he[10] = 0x40 | ((((rf::mmio_read(0x24c0_0000) >> 21) & 1) as u8) << 5);
+        he[10] = 0x40 | (u8::from(pac::WIFI.hdm_config().read().ldpc_rx()) << 5);
         he[18] = 0x80; // nominal packet padding: 16 us
         he[20..].copy_from_slice(&[0xfc, 0xff, 0xfc, 0xff]);
         end += 24;
@@ -262,13 +264,14 @@ impl BssColor {
         }
     }
 
-    fn register(self) -> u32 {
-        match self {
-            Self::Disabled => 0,
-            Self::Enabled { color, partial } => {
-                0x100 | (u32::from(partial) << 9) | u32::from(color)
+    fn program(self) {
+        pac::WIFI.bss_color().write(|w| {
+            if let Self::Enabled { color, partial } = self {
+                w.set_color(color);
+                w.set_partial(partial);
+                w.set_enabled(true);
             }
-        }
+        });
     }
 }
 
@@ -302,7 +305,7 @@ pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
             255 if ie.len() >= 7 && ie[0] == 36 => {
                 // No mandatory TWT or basic rates above our 1SS MCS0..7 map.
                 let basic = u16::from_le_bytes([ie[5], ie[6]]);
-                if ie[1] & 8 == 0 && basic == 0xfffc {
+                if ie[1] & 8 == 0 && matches!(basic, 0xfffc | 0xffff) {
                     operation = Some(BssColor::decode(ie[4]));
                 }
             }
@@ -317,7 +320,7 @@ pub(super) fn negotiated(mut ies: &[u8]) -> Mode {
     }
     #[cfg(feature = "wifi-he")]
     if let (Some(short_gi), Some(color)) = (he, operation)
-        && rf::mmio_read(0x24c0_0000) & (1 << 30) != 0
+        && supports_he()
     {
         return Mode::He20 { color, short_gi };
     }
@@ -349,56 +352,61 @@ impl Wifi<'_> {
             let _ = Self::write_peer(None);
             return Err(e);
         }
+        pac::WIFI.beacon_control().modify(|w| w.set_aid(aid));
         #[cfg(feature = "wifi-he")]
         if let Mode::He20 { color, .. } = _mode {
             // me_build_bss_color_reg / mm_set_bss_color_req_handler.
-            rf::mmio_write(0x24b0_0034, color.register());
+            color.program();
             // phy_set_aid: accept the assigned and broadcast user IDs.
-            rf::mmio_write(0x24c0_08c0, u32::from(aid));
-            rf::mmio_write(0x24c0_08c4, 0);
-            rf::mmio_write(0x24c0_08c8, 0x7ff);
+            for (i, id) in [u32::from(aid), 0, 0x7ff].into_iter().enumerate() {
+                pac::WIFI.phy_aid(i).write_value(id);
+            }
         }
         Ok(())
     }
 
-    pub(super) fn reset_link(&mut self) {
+    pub(super) fn reset_peer(&mut self) {
         self.ba.clear();
         if self.mode != Mode::Legacy {
-            pac::WIFI.mac_cntrl_2().modify(|v| *v &= !BA_ENABLE);
+            pac::WIFI.beacon_control().modify(|w| w.set_aid(0));
+            pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(false));
             #[cfg(feature = "wifi-he")]
             if matches!(self.mode, Mode::He20 { .. }) {
-                rf::mmio_write(0x24b0_0034, 0);
-                rf::mmio_write(0x24c0_08c0, 0);
+                BssColor::Disabled.program();
+                pac::WIFI.phy_aid(0).write_value(0);
             }
             let _ = Self::write_peer(None);
         }
         self.mode = Mode::Legacy;
-        self.ccmp = None;
-        self.associated = false;
+        self.qos_seq = 0;
     }
 
     fn write_peer(peer: Option<[u8; 6]>) -> Result<(), Error> {
         Self::wait_peer_idle()?;
-        let (lo, hi, command) = match peer {
+        let (lo, hi) = match peer {
             Some([a, b, c, d, e, f]) => (
                 u32::from_le_bytes([a, b, c, d]),
                 u16::from_le_bytes([e, f]) as u32,
-                0x4008_0002,
             ),
-            None => (u32::MAX, u32::MAX, 0x4008_0000),
+            None => (u32::MAX, u32::MAX),
         };
-        rf::mmio_write(0x24b0_00bc, lo);
-        rf::mmio_write(0x24b0_00c0, hi);
-        for offset in [0xac, 0xb0, 0xb4, 0xb8, 0xc8, 0xcc, 0xd0, 0xd4] {
-            rf::mmio_write(0x24b0_0000 + offset, 0);
+        pac::WIFI.peer_addr_lo().write_value(lo);
+        pac::WIFI.peer_addr_hi().write_value(hi);
+        for i in 0..4 {
+            pac::WIFI.peer_data_lo(i).write_value(0);
+            pac::WIFI.peer_data_hi(i).write_value(0);
         }
-        rf::mmio_write(0x24b0_00c4, command);
+        pac::WIFI.peer_command().write(|w| {
+            w.set_slot(8);
+            w.set_valid(peer.is_some());
+            w.set_write(true);
+        });
         Self::wait_peer_idle()
     }
 
     fn wait_peer_idle() -> Result<(), Error> {
         let start = mtime_now_us();
-        while rf::mmio_read(0x24b0_00c4) & 0x4000_0000 != 0 {
+        while pac::WIFI.peer_command().read().write() {
             if mtime_now_us().wrapping_sub(start) > 10000 {
                 return Err(Error::ConnectFailed);
             }
@@ -439,11 +447,12 @@ impl Wifi<'_> {
         {
             w.replace(None);
             if !self.ba.0.as_ref().is_some_and(|windows| {
-                windows
-                    .iter()
-                    .any(|w| w.agreement.is_some() && matches!(w.transition, Transition::Steady))
+                windows.iter().any(|w| match &w.transition {
+                    Transition::Steady => w.agreement.is_some(),
+                    Transition::DrainThen(next) => next.is_some(),
+                })
             }) {
-                pac::WIFI.mac_cntrl_2().modify(|v| *v &= !BA_ENABLE);
+                pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(false));
             }
             return;
         }
@@ -481,7 +490,7 @@ impl Wifi<'_> {
                 .as_ref()
                 .is_some_and(|a| a.token == token && frame[1] & 8 != 0)
         {
-            pac::WIFI.mac_cntrl_2().modify(|v| *v |= BA_ENABLE);
+            pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(true));
             w.replace(Some(Agreement {
                 tid,
                 token,
