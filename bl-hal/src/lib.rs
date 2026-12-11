@@ -17,6 +17,7 @@ pub mod exti;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
+pub mod m154;
 pub mod pwm;
 pub mod rt;
 pub mod rtc;

@@ -491,5 +491,18 @@ pub const METADATA: Metadata = Metadata {
             block: "EfData",
             interrupts: &[],
         },
+        Peripheral {
+            name: "M154",
+            address: 0x2c000000,
+            kind: "m154",
+            version: "v2",
+            block: "M154",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "M154_INT",
+                },
+            ],
+        },
     ],
 };

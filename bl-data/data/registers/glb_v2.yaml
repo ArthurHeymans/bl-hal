@@ -37,6 +37,10 @@ block/Glb:
       description: Peripheral parameter configuration (includes SPI0 master/slave select).
       byte_offset: 0x510
       fieldset: ParamCfg0
+    - name: swrst_cfg0
+      description: AHB MCU software reset configuration 0.
+      byte_offset: 0x540
+      fieldset: SwrstCfg0
     - name: cgen_cfg0
       description: Clock generation gate 0.
       byte_offset: 0x580
@@ -185,6 +189,14 @@ fieldset/ParamCfg0:
     - name: spi_0_master_mode
       description: 0 = Slave, 1 = Master.
       bit_offset: 12
+      bit_size: 1
+
+fieldset/SwrstCfg0:
+  description: AHB MCU software reset configuration 0.
+  fields:
+    - name: m154
+      description: IEEE 802.15.4 MAC (M154) software reset (GLB_AHB_MCU_SW_M154 = 9).
+      bit_offset: 9
       bit_size: 1
 
 fieldset/CgenCfg1:

@@ -134,3 +134,11 @@ peripherals:
     kind: ef_data
     version: v2
     block: EfData
+  - name: M154
+    address: 0x2c000000
+    kind: m154
+    version: v2
+    block: M154
+    interrupts:
+      - signal: GLOBAL
+        interrupt: M154_INT

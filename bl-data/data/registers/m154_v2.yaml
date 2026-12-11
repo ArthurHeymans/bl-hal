@@ -1,0 +1,112 @@
+block/M154:
+  description: IEEE 802.15.4 MAC controller (M154, BL616/BL618).
+  items:
+    - name: ctrl
+      description: Control and RF channel frequency (MHz in bits 27..16).
+      byte_offset: 0x000
+      fieldset: Ctrl
+    - name: int_en
+      description: Interrupt enable mask (1 = enabled).
+      byte_offset: 0x020
+    - name: int_clr
+      description: Interrupt status clear (write 1 to clear).
+      byte_offset: 0x024
+    - name: int_en2
+      description: Secondary interrupt enable mask.
+      byte_offset: 0x028
+    - name: int_status
+      description: Interrupt status register.
+      byte_offset: 0x030
+      access: Read
+    - name: symbol_timer
+      description: Free-running MAC symbol/us timer.
+      byte_offset: 0x040
+      access: Read
+    - name: tx_csma
+      description: TX CSMA-CA enable register (bit 0 = csma_en).
+      byte_offset: 0x090
+    - name: tx_state
+      description: TX / ACK state register.
+      byte_offset: 0x0b0
+      access: Read
+    - name: tx_ctrl
+      description: TX control and trigger register (bit 0 = trigger, bit 2 = busy).
+      byte_offset: 0x0b4
+    - name: mac_cfg0
+      description: MAC timing and idle state configuration.
+      byte_offset: 0x0bc
+    - name: rx_ctrl
+      description: RX state / control register.
+      byte_offset: 0x0c0
+    - name: rx_status
+      description: RX frame filter and CRC status register.
+      byte_offset: 0x0c4
+      access: Read
+    - name: rx_filter
+      description: RX filter and auto-ACK configuration.
+      byte_offset: 0x0c8
+    - name: pan_short
+      description: Primary PAN ID (bits 31..16) and short address (bits 15..0).
+      byte_offset: 0x0cc
+      fieldset: PanShort
+    - name: pan_short_2
+      description: Secondary PAN ID (bits 31..16) and short address (bits 15..0).
+      byte_offset: 0x0d8
+      fieldset: PanShort
+    - name: rx_cfg
+      description: RX enable/disable triggers and promiscuous filter policy.
+      byte_offset: 0x0e4
+    - name: ack_timeout
+      description: Hardware ACK wait timeout configuration.
+      byte_offset: 0x0fc
+    - name: mac_cfg1
+      description: Extended MAC configuration.
+      byte_offset: 0x104
+    - name: coex_cfg
+      description: PTA / Wi-Fi-BLE-15.4 coexistence priority configuration.
+      byte_offset: 0x180
+    - name: tx_buf
+      description: TX MPDU SRAM words (up to 124 bytes; FCS appended by hardware).
+      byte_offset: 0x200
+      array:
+        len: 31
+        stride: 4
+    - name: tx_meta
+      description: TX frame length metadata (bits 31..24 = psdu_len including 2B FCS).
+      byte_offset: 0x27c
+    - name: tx_rate
+      description: TX data rate configuration (bits 9..8 = 0 for 250 kbps O-QPSK).
+      byte_offset: 0x280
+    - name: rx_buf
+      description: RX MPDU SRAM words (up to 124 bytes).
+      byte_offset: 0x400
+      access: Read
+      array:
+        len: 31
+        stride: 4
+    - name: rx_meta
+      description: RX frame metadata (bits 31..24 = psdu_len including 2B FCS, bits 23..8 = FCS).
+      byte_offset: 0x47c
+      access: Read
+
+fieldset/Ctrl:
+  fields:
+    - name: en
+      bit_offset: 0
+      bit_size: 1
+    - name: rst
+      bit_offset: 1
+      bit_size: 1
+    - name: freq_mhz
+      description: RF channel frequency in MHz (2405 + 5 * (channel - 11)).
+      bit_offset: 16
+      bit_size: 12
+
+fieldset/PanShort:
+  fields:
+    - name: short_addr
+      bit_offset: 0
+      bit_size: 16
+    - name: pan_id
+      bit_offset: 16
+      bit_size: 16

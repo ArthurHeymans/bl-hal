@@ -30,6 +30,7 @@ bind_interrupts!(struct Irqs {
     DMA0_ALL => dma::InterruptHandler;
     GPADC_DMA => adc::InterruptHandler;
     TIMER0_CH0 => bl_hal::timer::Ch0InterruptHandler;
+    M154_INT => bl_hal::m154::InterruptHandler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -381,6 +382,66 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     }
 
     // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
+    // 1l. IEEE 802.15.4 2.4 GHz radio (M154 MAC + pure-Rust RF/BZ bring-up, channel 25)
+    {
+        let cfg = bl_hal::m154::Config {
+            channel: bl_hal::m154::Channel::new(25).unwrap(),
+            pan_id: 0xCAFE,
+            short_addr: 0x6160,
+            promiscuous: true,
+            csma: false,
+        };
+        let mut radio = bl_hal::m154::Radio::new(p.M154, Irqs, cfg);
+        let cal = radio.cal_summary();
+        let mut tx_ok = 0u8;
+        for seq in 1u8..=5 {
+            // IEEE 802.15.4 Data frame: FCF=0x8841 (Data, PAN compression, 16-bit dst+src)
+            let frame: [u8; 18] = [
+                0x41, 0x88, seq, 0xFE, 0xCA, 0x34, 0x12, 0x60, 0x61, b'B', b'L', b'6', b'1', b'6',
+                b'-', b'1', b'5', b'4',
+            ];
+            if radio.send(&frame).await.is_ok() {
+                tx_ok += 1;
+            }
+            Timer::after_millis(40).await;
+        }
+
+        // Listen briefly for incoming frames (e.g., SkyConnect replies or ambient 802.15.4 traffic).
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut rx_cnt = 0u32;
+        let mut last_rssi = 0i8;
+        let mut last_crc = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match embassy_time::with_timeout(rem, radio.receive()).await {
+                Ok(rx) => {
+                    rx_cnt += 1;
+                    last_rssi = rx.rssi_dbm;
+                    last_crc = rx.crc_ok;
+                    if rx_cnt >= 5 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let m154_pass = tx_ok == 5;
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1l] M154 802.15.4 ch25 (vco={:02x}..{:02x} tx={}/5 rx={} rssi={}dBm crc={}): {}\r",
+            cal.vco_freq_lo,
+            cal.vco_freq_hi,
+            tx_ok,
+            rx_cnt,
+            last_rssi,
+            last_crc,
+            if m154_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
     let gpio_ok = {
         let mut ok = true;
         {

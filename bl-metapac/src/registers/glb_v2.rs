@@ -76,6 +76,13 @@ impl Glb {
     ) -> crate::common::Reg<regs::ParamCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0510usize) as _) }
     }
+    ///AHB MCU software reset configuration 0.
+    #[inline(always)]
+    pub const fn swrst_cfg0(
+        self,
+    ) -> crate::common::Reg<regs::SwrstCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0540usize) as _) }
+    }
     ///Clock generation gate 0.
     #[inline(always)]
     pub const fn cgen_cfg0(self) -> crate::common::Reg<u32, crate::common::RW> {
@@ -682,6 +689,29 @@ pub mod regs {
         #[inline(always)]
         fn default() -> SpiCfg0 {
             SpiCfg0(0)
+        }
+    }
+    ///AHB MCU software reset configuration 0.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct SwrstCfg0(pub u32);
+    impl SwrstCfg0 {
+        ///IEEE 802.15.4 MAC (M154) software reset (GLB_AHB_MCU_SW_M154 = 9).
+        #[inline(always)]
+        pub const fn m154(&self) -> bool {
+            let val = (self.0 >> 9usize) & 0x01;
+            val != 0
+        }
+        ///IEEE 802.15.4 MAC (M154) software reset (GLB_AHB_MCU_SW_M154 = 9).
+        #[inline(always)]
+        pub fn set_m154(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+    }
+    impl Default for SwrstCfg0 {
+        #[inline(always)]
+        fn default() -> SwrstCfg0 {
+            SwrstCfg0(0)
         }
     }
     ///System clock configuration 0.
