@@ -446,5 +446,39 @@ pub const METADATA: Metadata = Metadata {
                 },
             ],
         },
+        Peripheral {
+            name: "SEC_ENG",
+            address: 0x20004000,
+            kind: "sec_eng",
+            version: "v2",
+            block: "SecEng",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "ID0",
+                    interrupt: "SEC_ENG_ID0",
+                },
+            ],
+        },
+        Peripheral {
+            name: "TIMER0",
+            address: 0x2000a500,
+            kind: "timer",
+            version: "v2",
+            block: "Timer",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "CH0",
+                    interrupt: "TIMER0_CH0",
+                },
+                PeripheralInterrupt {
+                    signal: "CH1",
+                    interrupt: "TIMER0_CH1",
+                },
+                PeripheralInterrupt {
+                    signal: "WDT",
+                    interrupt: "TIMER0_WDT",
+                },
+            ],
+        },
     ],
 };

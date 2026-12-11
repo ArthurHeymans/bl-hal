@@ -189,7 +189,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let _ = console.flush().await;
     }
 
-    // 1e. GPADC blocking (GND, Vref) + async (VBAT via GPADC_DMA IRQ 41)
+    // 1f. GPADC blocking (GND, Vref) + async (VBAT via GPADC_DMA IRQ 41)
     {
         let mut adc0 = Adc::new(p.GPADC, Irqs, adc::Config::default());
         let gnd_mv = adc0.blocking_read_mv(AdcChannel::Gnd);
@@ -200,11 +200,101 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         line.clear();
         let _ = writeln!(
             line,
-            "[1e] GPADC (blk GND={:?}mV VREF={:?}mV, async VBAT={:?}mV): {}\r",
+            "[1f] GPADC (blk GND={:?}mV VREF={:?}mV, async VBAT={:?}mV): {}\r",
             gnd_mv,
             vref_mv,
             vbat_mv,
             if adc_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 1g. TRNG hardware entropy (two 32B blocks, non-zero & distinct)
+    {
+        let mut trng = bl_hal::trng::Trng::new(p.SEC_ENG);
+        let mut b0 = [0u8; 32];
+        let mut b1 = [0u8; 32];
+        let r0 = trng.fill_bytes(&mut b0);
+        let r1 = trng.fill_bytes(&mut b1);
+        let trng_pass = r0.is_ok()
+            && r1.is_ok()
+            && b0 != [0u8; 32]
+            && b1 != [0u8; 32]
+            && b0 != b1;
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1g] TRNG (b0={:02x?} b1={:02x?}): {}\r",
+            &b0[..4],
+            &b1[..4],
+            if trng_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 1h. TIMER0 CH0 (1 MHz freerun for 10 ms) + Watchdog (count + feed + stop)
+    {
+        let mut t = bl_hal::timer::split(p.TIMER0);
+        // 40 MHz XTAL / (39 + 1) = 1 MHz
+        t.ch0.start_freerun(bl_hal::timer::ClockSource::Xtal, 39);
+        let c0 = t.ch0.count();
+        Timer::after_millis(10).await;
+        let c1 = t.ch0.count();
+        let dt_us = c1.wrapping_sub(c0);
+        t.ch0.stop();
+
+        // Watchdog on 1 kHz clock, div=0, compare=5000 (5s, Interrupt mode so safe)
+        t.wdt
+            .start(bl_hal::timer::ClockSource::Clk1k, 0, 5000, bl_hal::timer::WdtMode::Interrupt);
+        Timer::after_millis(20).await;
+        let w_before = t.wdt.counter();
+        t.wdt.feed();
+        Timer::after_millis(2).await;
+        let w_after = t.wdt.counter();
+        t.wdt.stop();
+
+        let timer_pass = (9_000..=11_500).contains(&dt_us) && w_before >= 10 && w_after < w_before;
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1h] TIMER0+WDT (ch0 dt={}us, wdt {}->{}): {}\r",
+            dt_us,
+            w_before,
+            w_after,
+            if timer_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 1i. Internal SPI NOR Flash (embedded-storage NorFlash at scratch sector 0x3F0000)
+    {
+        use embedded_storage::nor_flash::{NorFlash as _, ReadNorFlash as _};
+        const TEST_SECTOR: u32 = 0x3F_0000;
+        let flash_res = bl_hal::flash::Flash::new(p.FLASH);
+        let (jedec, cap, flash_pass) = match flash_res {
+            Ok(mut f) => {
+                let jedec = f.jedec_id();
+                let cap = f.capacity();
+                let pattern = *b"BL618-HAL-NOR-FLASH-TEST-OK-1234";
+                let mut readback = [0u8; 32];
+                let ok = f.erase(TEST_SECTOR, TEST_SECTOR + 4096).is_ok()
+                    && f.write(TEST_SECTOR, &pattern).is_ok()
+                    && f.read(TEST_SECTOR, &mut readback).is_ok()
+                    && readback == pattern;
+                (jedec, cap, ok)
+            }
+            Err(_) => (0, 0, false),
+        };
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1i] FLASH NorFlash (jedec=0x{:06x} cap={}KiB @0x3f0000): {}\r",
+            jedec,
+            cap / 1024,
+            if flash_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

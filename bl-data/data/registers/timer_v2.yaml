@@ -1,0 +1,261 @@
+# BL616/BL618 Timer & Watchdog v2.
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/timer_reg.h
+block/Timer:
+  description: Dual 32-bit hardware timer and watchdog.
+  items:
+    - name: tccr
+      description: Timer and watchdog clock source select.
+      byte_offset: 0x00
+      fieldset: Tccr
+    - name: tmr0
+      description: Timer 0 match values 0..2.
+      byte_offset: 0x10
+      array:
+        len: 3
+        stride: 4
+    - name: tmr1
+      description: Timer 1 match values 0..2.
+      byte_offset: 0x1c
+      array:
+        len: 3
+        stride: 4
+    - name: tcr0
+      description: Timer 0 counter value.
+      byte_offset: 0x2c
+      access: Read
+    - name: tcr1
+      description: Timer 1 counter value.
+      byte_offset: 0x30
+      access: Read
+    - name: tsr0
+      description: Timer 0 match status.
+      byte_offset: 0x38
+      access: Read
+      fieldset: MatchBits
+    - name: tsr1
+      description: Timer 1 match status.
+      byte_offset: 0x3c
+      access: Read
+      fieldset: MatchBits
+    - name: tier0
+      description: Timer 0 match interrupt enable.
+      byte_offset: 0x44
+      fieldset: MatchBits
+    - name: tier1
+      description: Timer 1 match interrupt enable.
+      byte_offset: 0x48
+      fieldset: MatchBits
+    - name: tplvr0
+      description: Timer 0 preload value.
+      byte_offset: 0x50
+    - name: tplvr1
+      description: Timer 1 preload value.
+      byte_offset: 0x54
+    - name: tplcr0
+      description: Timer 0 preload control.
+      byte_offset: 0x5c
+      fieldset: Tplcr
+    - name: tplcr1
+      description: Timer 1 preload control.
+      byte_offset: 0x60
+      fieldset: Tplcr
+    - name: wmer
+      description: Watchdog mode and enable.
+      byte_offset: 0x64
+      fieldset: Wmer
+    - name: wmr
+      description: Watchdog match value.
+      byte_offset: 0x68
+      fieldset: Wmr
+    - name: wvr
+      description: Watchdog counter value.
+      byte_offset: 0x6c
+      access: Read
+      fieldset: Wvr
+    - name: wsr
+      description: Watchdog reset status.
+      byte_offset: 0x70
+      fieldset: Wsr
+    - name: ticr0
+      description: Timer 0 interrupt clear.
+      byte_offset: 0x78
+      fieldset: MatchBits
+    - name: ticr1
+      description: Timer 1 interrupt clear.
+      byte_offset: 0x7c
+      fieldset: MatchBits
+    - name: wicr
+      description: Watchdog interrupt clear.
+      byte_offset: 0x80
+      fieldset: Wicr
+    - name: tcer
+      description: Timer counter enable and clear.
+      byte_offset: 0x84
+      fieldset: Tcer
+    - name: tcmr
+      description: Timer counter mode.
+      byte_offset: 0x88
+      fieldset: Tcmr
+    - name: tilr0
+      description: Timer 0 interrupt mode.
+      byte_offset: 0x90
+      fieldset: MatchBits
+    - name: tilr1
+      description: Timer 1 interrupt mode.
+      byte_offset: 0x94
+      fieldset: MatchBits
+    - name: wcr
+      description: Watchdog counter reset (feed).
+      byte_offset: 0x98
+      fieldset: Wcr
+    - name: wfar
+      description: Watchdog first access key (0xBABA).
+      byte_offset: 0x9c
+      fieldset: Wkey
+    - name: wsar
+      description: Watchdog second access key (0xEB10).
+      byte_offset: 0xa0
+      fieldset: Wkey
+    - name: tcdr
+      description: Timer and watchdog clock dividers (minus one).
+      byte_offset: 0xbc
+      fieldset: Tcdr
+
+enum/ClkSrc:
+  bit_size: 4
+  variants:
+    - name: BCLK
+      value: 0
+    - name: CLK_32K
+      value: 1
+    - name: CLK_1K
+      value: 2
+    - name: XTAL
+      value: 3
+    - name: GPIO
+      value: 4
+    - name: NO_CLOCK
+      value: 5
+
+fieldset/Tccr:
+  fields:
+    - name: cs_0
+      bit_offset: 0
+      bit_size: 4
+      enum: ClkSrc
+    - name: cs_1
+      bit_offset: 4
+      bit_size: 4
+      enum: ClkSrc
+    - name: cs_wdt
+      bit_offset: 8
+      bit_size: 4
+      enum: ClkSrc
+
+fieldset/MatchBits:
+  fields:
+    - name: m0
+      bit_offset: 0
+      bit_size: 1
+    - name: m1
+      bit_offset: 1
+      bit_size: 1
+    - name: m2
+      bit_offset: 2
+      bit_size: 1
+
+fieldset/Tplcr:
+  fields:
+    - name: mode
+      bit_offset: 0
+      bit_size: 2
+
+fieldset/Wmer:
+  fields:
+    - name: we
+      bit_offset: 0
+      bit_size: 1
+    - name: wrie
+      bit_offset: 1
+      bit_size: 1
+
+fieldset/Wmr:
+  fields:
+    - name: wmr
+      bit_offset: 0
+      bit_size: 16
+    - name: align
+      bit_offset: 16
+      bit_size: 1
+
+fieldset/Wvr:
+  fields:
+    - name: cnt
+      bit_offset: 0
+      bit_size: 16
+
+fieldset/Wsr:
+  fields:
+    - name: wts
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/Wicr:
+  fields:
+    - name: wiclr
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/Tcer:
+  fields:
+    - name: timer0_en
+      bit_offset: 1
+      bit_size: 1
+    - name: timer1_en
+      bit_offset: 2
+      bit_size: 1
+    - name: tcr0_cnt_clr
+      bit_offset: 5
+      bit_size: 1
+    - name: tcr1_cnt_clr
+      bit_offset: 6
+      bit_size: 1
+
+fieldset/Tcmr:
+  fields:
+    - name: timer0_mode
+      bit_offset: 1
+      bit_size: 1
+    - name: timer1_mode
+      bit_offset: 2
+      bit_size: 1
+    - name: timer0_align
+      bit_offset: 5
+      bit_size: 1
+    - name: timer1_align
+      bit_offset: 6
+      bit_size: 1
+
+fieldset/Wcr:
+  fields:
+    - name: wcr
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/Wkey:
+  fields:
+    - name: key
+      bit_offset: 0
+      bit_size: 16
+
+fieldset/Tcdr:
+  fields:
+    - name: tcdr0
+      bit_offset: 8
+      bit_size: 8
+    - name: tcdr1
+      bit_offset: 16
+      bit_size: 8
+    - name: wcdr
+      bit_offset: 24
+      bit_size: 8

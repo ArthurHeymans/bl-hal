@@ -1,0 +1,58 @@
+# BL616/BL618 Security Engine v2 (TRNG subset).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/sec_eng_reg.h
+block/SecEng:
+  description: Security engine (TRNG).
+  items:
+    - name: se_trng_0_ctrl_0
+      description: TRNG control 0.
+      byte_offset: 0x200
+      fieldset: SeTrngCtrl0
+    - name: se_trng_0_status
+      description: TRNG status.
+      byte_offset: 0x204
+    - name: se_trng_0_dout
+      description: TRNG 256-bit random output words (8 x 32-bit).
+      byte_offset: 0x208
+      array:
+        len: 8
+        stride: 4
+      access: Read
+
+fieldset/SeTrngCtrl0:
+  fields:
+    - name: busy
+      bit_offset: 0
+      bit_size: 1
+    - name: trig_1t
+      bit_offset: 1
+      bit_size: 1
+    - name: en
+      bit_offset: 2
+      bit_size: 1
+    - name: dout_clr_1t
+      bit_offset: 3
+      bit_size: 1
+    - name: ht_error
+      bit_offset: 4
+      bit_size: 1
+    - name: int
+      bit_offset: 8
+      bit_size: 1
+    - name: int_clr_1t
+      bit_offset: 9
+      bit_size: 1
+    - name: int_set_1t
+      bit_offset: 10
+      bit_size: 1
+    - name: int_mask
+      bit_offset: 11
+      bit_size: 1
+    - name: manual_fun_sel
+      bit_offset: 13
+      bit_size: 1
+    - name: manual_reseed
+      bit_offset: 14
+      bit_size: 1
+    - name: manual_en
+      bit_offset: 15
+      bit_size: 1

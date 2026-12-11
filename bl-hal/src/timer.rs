@@ -1,0 +1,237 @@
+//! Hardware Timer (`TIMER0` CH0/CH1) and Watchdog (`WDT`) driver for BL616/BL618.
+
+use core::marker::PhantomData;
+
+use crate::Peri;
+use crate::pac;
+use crate::pac::timer::vals::ClkSrc;
+use crate::peripherals::TIMER0;
+
+const WDT_KEY1: u16 = 0xBABA;
+const WDT_KEY2: u16 = 0xEB10;
+
+/// Watchdog expiration action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WdtMode {
+    /// Generate a `TIMER0_WDT` interrupt on match.
+    Interrupt,
+    /// Trigger a full chip reset on match.
+    Reset,
+}
+
+/// Timer/Watchdog clock source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockSource {
+    /// 40 MHz crystal clock (`XCLK`).
+    Xtal,
+    /// 32 kHz RTC clock.
+    Clk32k,
+    /// 1 kHz RTC clock.
+    Clk1k,
+}
+
+impl ClockSource {
+    fn to_pac(self) -> ClkSrc {
+        match self {
+            Self::Xtal => ClkSrc::XTAL,
+            Self::Clk32k => ClkSrc::CLK_32K,
+            Self::Clk1k => ClkSrc::CLK_1K,
+        }
+    }
+}
+
+/// Split handles for `TIMER0` (two 32-bit hardware timers + 16-bit watchdog).
+pub struct TimerParts<'d> {
+    pub ch0: HardwareTimer<'d, 0>,
+    pub ch1: HardwareTimer<'d, 1>,
+    pub wdt: Watchdog<'d>,
+}
+
+/// Split `TIMER0` into its two independent 32-bit timers and the watchdog.
+pub fn split<'d>(_peri: Peri<'d, TIMER0>) -> TimerParts<'d> {
+    critical_section::with(|_| {
+        pac::GLB.cgen_cfg1().modify(|w| w.set_timer(true));
+    });
+    TimerParts {
+        ch0: HardwareTimer {
+            _marker: PhantomData,
+        },
+        ch1: HardwareTimer {
+            _marker: PhantomData,
+        },
+        wdt: Watchdog {
+            _marker: PhantomData,
+        },
+    }
+}
+
+/// 32-bit hardware timer channel (`CH` = 0 or 1).
+pub struct HardwareTimer<'d, const CH: u8> {
+    _marker: PhantomData<&'d mut TIMER0>,
+}
+
+impl<const CH: u8> HardwareTimer<'_, CH> {
+    /// Configure and start this channel as a free-running up-counter.
+    ///
+    /// `divider` divides the selected clock by `divider + 1` (`0..=255`).
+    pub fn start_freerun(&mut self, clock: ClockSource, divider: u8) {
+        let regs = pac::TIMER0;
+        let src = clock.to_pac();
+        critical_section::with(|_| {
+            regs.tcer().modify(|w| {
+                if CH == 0 {
+                    w.set_timer0_en(false);
+                } else {
+                    w.set_timer1_en(false);
+                }
+            });
+            regs.tccr().modify(|w| {
+                if CH == 0 {
+                    w.set_cs_0(src);
+                } else {
+                    w.set_cs_1(src);
+                }
+            });
+            regs.tcdr().modify(|w| {
+                if CH == 0 {
+                    w.set_tcdr0(divider);
+                } else {
+                    w.set_tcdr1(divider);
+                }
+            });
+            regs.tcmr().modify(|w| {
+                if CH == 0 {
+                    w.set_timer0_mode(true); // free-run
+                } else {
+                    w.set_timer1_mode(true);
+                }
+            });
+            if CH == 0 {
+                regs.tplvr0().write_value(0);
+                regs.tplcr0().write(|w| w.set_mode(0));
+            } else {
+                regs.tplvr1().write_value(0);
+                regs.tplcr1().write(|w| w.set_mode(0));
+            }
+            regs.tcer().modify(|w| {
+                if CH == 0 {
+                    w.set_tcr0_cnt_clr(true);
+                } else {
+                    w.set_tcr1_cnt_clr(true);
+                }
+            });
+            regs.tcer().modify(|w| {
+                if CH == 0 {
+                    w.set_tcr0_cnt_clr(false);
+                    w.set_timer0_en(true);
+                } else {
+                    w.set_tcr1_cnt_clr(false);
+                    w.set_timer1_en(true);
+                }
+            });
+        });
+    }
+
+    /// Read the current 32-bit counter value.
+    #[inline]
+    pub fn count(&self) -> u32 {
+        let regs = pac::TIMER0;
+        if CH == 0 {
+            regs.tcr0().read()
+        } else {
+            regs.tcr1().read()
+        }
+    }
+
+    /// Stop this timer channel.
+    pub fn stop(&mut self) {
+        critical_section::with(|_| {
+            pac::TIMER0.tcer().modify(|w| {
+                if CH == 0 {
+                    w.set_timer0_en(false);
+                } else {
+                    w.set_timer1_en(false);
+                }
+            });
+        });
+    }
+}
+
+impl<const CH: u8> Drop for HardwareTimer<'_, CH> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 16-bit hardware Watchdog (`TIMER0` WDT).
+pub struct Watchdog<'d> {
+    _marker: PhantomData<&'d mut TIMER0>,
+}
+
+impl Watchdog<'_> {
+    #[inline]
+    fn unlock() {
+        let regs = pac::TIMER0;
+        regs.wfar().write(|w| w.set_key(WDT_KEY1));
+        regs.wsar().write(|w| w.set_key(WDT_KEY2));
+    }
+
+    /// Configure and start the watchdog with `clock`, `divider` (divides by `divider + 1`),
+    /// `compare` match count (`0..=65535`), and `mode`.
+    pub fn start(&mut self, clock: ClockSource, divider: u8, compare: u16, mode: WdtMode) {
+        let regs = pac::TIMER0;
+        critical_section::with(|_| {
+            Self::unlock();
+            regs.wmer().modify(|w| {
+                w.set_we(false);
+                w.set_wrie(mode == WdtMode::Reset);
+            });
+
+            regs.tccr().modify(|w| w.set_cs_wdt(clock.to_pac()));
+            regs.tcdr().modify(|w| w.set_wcdr(divider));
+
+            Self::unlock();
+            regs.wcr().write(|w| w.set_wcr(true));
+
+            Self::unlock();
+            regs.wmr().modify(|w| w.set_wmr(compare));
+
+            Self::unlock();
+            regs.wmer().modify(|w| w.set_we(true));
+        });
+    }
+
+    /// Reset (feed/pet) the watchdog counter back to 0.
+    pub fn feed(&mut self) {
+        critical_section::with(|_| {
+            Self::unlock();
+            pac::TIMER0.wcr().write(|w| w.set_wcr(true));
+        });
+    }
+
+    /// Stop and disable the watchdog.
+    pub fn stop(&mut self) {
+        critical_section::with(|_| {
+            Self::unlock();
+            pac::TIMER0.wmer().modify(|w| w.set_we(false));
+        });
+    }
+
+    /// Read the current 16-bit watchdog counter value.
+    #[inline]
+    pub fn counter(&self) -> u16 {
+        pac::TIMER0.wvr().read().cnt()
+    }
+
+    /// Returns `true` if the previous chip reset was caused by the watchdog.
+    #[inline]
+    pub fn was_reset(&self) -> bool {
+        pac::TIMER0.wsr().read().wts()
+    }
+}
+
+impl Drop for Watchdog<'_> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

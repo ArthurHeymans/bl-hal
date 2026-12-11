@@ -216,6 +216,28 @@ pub mod regs {
         pub fn set_gpip(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
         }
+        ///Security engine (TRNG/AES/SHA) AHB clock gate.
+        #[inline(always)]
+        pub const fn sec_eng(&self) -> bool {
+            let val = (self.0 >> 4usize) & 0x01;
+            val != 0
+        }
+        ///Security engine (TRNG/AES/SHA) AHB clock gate.
+        #[inline(always)]
+        pub fn set_sec_eng(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+        ///Serial flash controller AHB clock gate.
+        #[inline(always)]
+        pub const fn sf_ctrl(&self) -> bool {
+            let val = (self.0 >> 11usize) & 0x01;
+            val != 0
+        }
+        ///Serial flash controller AHB clock gate.
+        #[inline(always)]
+        pub fn set_sf_ctrl(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 11usize)) | (((val as u32) & 0x01) << 11usize);
+        }
         #[inline(always)]
         pub const fn dma(&self) -> bool {
             let val = (self.0 >> 12usize) & 0x01;
@@ -262,6 +284,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_pwm(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 20usize)) | (((val as u32) & 0x01) << 20usize);
+        }
+        ///Timer0 / Watchdog AHB clock gate.
+        #[inline(always)]
+        pub const fn timer(&self) -> bool {
+            let val = (self.0 >> 21usize) & 0x01;
+            val != 0
+        }
+        ///Timer0 / Watchdog AHB clock gate.
+        #[inline(always)]
+        pub fn set_timer(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
         }
         #[inline(always)]
         pub const fn i2c1(&self) -> bool {

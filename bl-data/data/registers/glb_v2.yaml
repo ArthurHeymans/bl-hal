@@ -189,6 +189,14 @@ fieldset/CgenCfg1:
     - name: gpip
       bit_offset: 2
       bit_size: 1
+    - name: sec_eng
+      description: Security engine (TRNG/AES/SHA) AHB clock gate.
+      bit_offset: 4
+      bit_size: 1
+    - name: sf_ctrl
+      description: Serial flash controller AHB clock gate.
+      bit_offset: 11
+      bit_size: 1
     - name: dma
       bit_offset: 12
       bit_size: 1
@@ -204,6 +212,10 @@ fieldset/CgenCfg1:
       bit_size: 1
     - name: pwm
       bit_offset: 20
+      bit_size: 1
+    - name: timer
+      description: Timer0 / Watchdog AHB clock gate.
+      bit_offset: 21
       bit_size: 1
     - name: i2c1
       bit_offset: 25

@@ -78,6 +78,8 @@ pub use crate::registers::gpadc_v2 as gpadc;
 pub use crate::registers::gpip_v2 as gpip;
 pub use crate::registers::pds_v2 as pds;
 pub use crate::registers::usb_v2 as usb;
+pub use crate::registers::sec_eng_v2 as sec_eng;
+pub use crate::registers::timer_v2 as timer;
 pub const GLB: glb::Glb = unsafe { glb::Glb::from_ptr(0x20000000 as *mut ()) };
 pub const HBN: hbn::Hbn = unsafe { hbn::Hbn::from_ptr(0x2000f000 as *mut ()) };
 pub const MCU_MISC: mcu_misc::McuMisc = unsafe {
@@ -94,3 +96,9 @@ pub const GPADC: gpadc::Gpadc = unsafe { gpadc::Gpadc::from_ptr(0x2000f90c as *m
 pub const GPIP: gpip::Gpip = unsafe { gpip::Gpip::from_ptr(0x20002000 as *mut ()) };
 pub const PDS: pds::Pds = unsafe { pds::Pds::from_ptr(0x2000e000 as *mut ()) };
 pub const USB: usb::Usb = unsafe { usb::Usb::from_ptr(0x20072000 as *mut ()) };
+pub const SEC_ENG: sec_eng::SecEng = unsafe {
+    sec_eng::SecEng::from_ptr(0x20004000 as *mut ())
+};
+pub const TIMER0: timer::Timer = unsafe {
+    timer::Timer::from_ptr(0x2000a500 as *mut ())
+};

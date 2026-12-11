@@ -12,6 +12,7 @@ pub mod adc;
 pub mod clocks;
 pub mod dma;
 pub mod exti;
+pub mod flash;
 pub mod gpio;
 pub mod i2c;
 pub mod pwm;
@@ -19,6 +20,8 @@ pub mod rt;
 pub mod spi;
 #[cfg(feature = "time-driver-mtime")]
 pub mod time_driver;
+pub mod timer;
+pub mod trng;
 pub mod uart;
 pub mod usb;
 

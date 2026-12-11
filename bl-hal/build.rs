@@ -74,6 +74,7 @@ fn main() {
     for slot in 0..METADATA.core.uart_mux_count {
         singletons.push(format!("UART_MUX{slot}"));
     }
+    singletons.push("FLASH".to_string());
 
     let singleton_idents: Vec<_> = singletons.iter().map(|s| format_ident!("{s}")).collect();
     let mux_count = METADATA.core.uart_mux_count;
