@@ -1652,7 +1652,10 @@ mod embassy_net_impl {
             let mut caps = Capabilities::default();
             // Embassy Ethernet MTU includes the 14-byte Ethernet II header (1500 IP + 14).
             caps.max_transmission_unit = 1514;
-            caps.max_burst_size = Some(1);
+            // smoltcp also uses this to cap the advertised TCP receive window.
+            // The 16 KiB data ring holds six full MPDUs plus descriptors and
+            // wrap slack. The single TX descriptor is recycled within a burst.
+            caps.max_burst_size = Some(6);
             caps
         }
 
