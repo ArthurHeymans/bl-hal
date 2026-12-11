@@ -1,0 +1,61 @@
+# BL616/BL618 eFuse shadow data registers (STRICTLY READ-ONLY).
+# Program/write control registers (EF_IF_CTRL_0/1) are intentionally omitted
+# so firmware using this PAC cannot accidentally blow any eFuse bits.
+# Ref: bouffalo_sdk drivers/soc/bl616/std/include/hardware/ef_data_reg.h
+block/EfData:
+  description: Read-only autoloaded eFuse shadow registers (0x00..0x80).
+  items:
+    - name: words
+      description: Autoloaded 32-bit eFuse shadow words 0..31.
+      byte_offset: 0x00
+      array:
+        len: 32
+        stride: 4
+      access: Read
+    - name: wifi_mac_low
+      description: Factory Wi-Fi MAC address low 32 bits (slot 0).
+      byte_offset: 0x14
+      access: Read
+    - name: wifi_mac_high
+      description: Factory Wi-Fi MAC high 16 bits, parity, and chip/package/flash/PSRAM info.
+      byte_offset: 0x18
+      access: Read
+      fieldset: WifiMacHigh
+    - name: sw_usage_0
+      description: Software usage word 0.
+      byte_offset: 0x5c
+      access: Read
+    - name: sw_usage_1
+      description: Software usage word 1.
+      byte_offset: 0x60
+      access: Read
+    - name: sw_usage_2
+      description: Software usage word 2 (MAC slot 1 low).
+      byte_offset: 0x64
+      access: Read
+    - name: sw_usage_3
+      description: Software usage word 3 (MAC slot 1 high).
+      byte_offset: 0x68
+      access: Read
+
+fieldset/WifiMacHigh:
+  fields:
+    - name: mac_hi
+      bit_offset: 0
+      bit_size: 16
+    - name: mac_parity
+      description: Low 6 bits of total zero-bit count across the 6 MAC bytes.
+      bit_offset: 16
+      bit_size: 6
+    - name: package
+      bit_offset: 22
+      bit_size: 2
+    - name: psram_info
+      bit_offset: 24
+      bit_size: 2
+    - name: flash_info
+      bit_offset: 26
+      bit_size: 3
+    - name: version
+      bit_offset: 29
+      bit_size: 3

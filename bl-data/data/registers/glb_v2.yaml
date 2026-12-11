@@ -197,6 +197,10 @@ fieldset/CgenCfg1:
       description: Security engine (TRNG/AES/SHA) AHB clock gate.
       bit_offset: 4
       bit_size: 1
+    - name: ef_ctrl
+      description: eFuse controller AHB clock gate (read-only shadow access).
+      bit_offset: 7
+      bit_size: 1
     - name: sf_ctrl
       description: Serial flash controller AHB clock gate.
       bit_offset: 11

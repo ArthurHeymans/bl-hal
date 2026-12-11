@@ -350,6 +350,36 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let _ = console.flush().await;
     }
 
+    // 1k. Read-only eFuse shadow reader (MAC + package/flash/PSRAM info)
+    {
+        let efuse = bl_hal::efuse::Efuse::new(p.EFUSE);
+        let mac = efuse.mac_address();
+        let info = efuse.device_info();
+        let efuse_pass = mac.is_some();
+        line.clear();
+        if let Some(m) = mac {
+            let _ = writeln!(
+                line,
+                "[1k] EFUSE (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} pkg={:?} flash={:?} psram={:?} rev={}): {}\r",
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+                info.package,
+                info.flash,
+                info.psram,
+                info.version,
+                if efuse_pass { "PASS" } else { "FAIL" }
+            );
+        } else {
+            let _ = writeln!(line, "[1k] EFUSE (mac=None info={:?}): FAIL\r", info);
+        }
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
     // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
     let gpio_ok = {
         let mut ok = true;

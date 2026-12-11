@@ -12,6 +12,7 @@ pub mod adc;
 pub mod clocks;
 pub mod crypto;
 pub mod dma;
+pub mod efuse;
 pub mod exti;
 pub mod flash;
 pub mod gpio;

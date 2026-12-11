@@ -232,6 +232,17 @@ pub mod regs {
         pub fn set_sec_eng(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
         }
+        ///eFuse controller AHB clock gate (read-only shadow access).
+        #[inline(always)]
+        pub const fn ef_ctrl(&self) -> bool {
+            let val = (self.0 >> 7usize) & 0x01;
+            val != 0
+        }
+        ///eFuse controller AHB clock gate (read-only shadow access).
+        #[inline(always)]
+        pub fn set_ef_ctrl(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 7usize)) | (((val as u32) & 0x01) << 7usize);
+        }
         ///Serial flash controller AHB clock gate.
         #[inline(always)]
         pub const fn sf_ctrl(&self) -> bool {

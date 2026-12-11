@@ -483,5 +483,13 @@ pub const METADATA: Metadata = Metadata {
                 },
             ],
         },
+        Peripheral {
+            name: "EFUSE",
+            address: 0x20056000,
+            kind: "ef_data",
+            version: "v2",
+            block: "EfData",
+            interrupts: &[],
+        },
     ],
 };

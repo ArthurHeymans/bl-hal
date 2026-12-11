@@ -129,3 +129,8 @@ peripherals:
         interrupt: TIMER0_CH1
       - signal: WDT
         interrupt: TIMER0_WDT
+  - name: EFUSE
+    address: 0x20056000
+    kind: ef_data
+    version: v2
+    block: EfData
