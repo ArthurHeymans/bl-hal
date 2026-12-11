@@ -29,6 +29,60 @@ async fn net_task(mut runner: Runner<'static, WifiNetDriver<'static>>) -> ! {
     runner.run().await
 }
 
+// Run peer.py on UDP_PEER before boot. Keep the destination fixed at build time.
+#[cfg(feature = "udp-bench")]
+async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
+    use embassy_net::udp::{PacketMetadata, UdpSocket};
+    use embassy_time::{Duration, with_deadline};
+
+    const SIZE: usize = 1472;
+    let host: core::net::Ipv4Addr = env!("UDP_PEER").parse().expect("UDP_PEER IPv4");
+    let peer = embassy_net::IpEndpoint::new(host.into(), 5001);
+    let mut rx_meta = [PacketMetadata::EMPTY; 4];
+    let mut tx_meta = [PacketMetadata::EMPTY; 1];
+    let mut rx = [0; SIZE * 4];
+    let mut tx = [0; SIZE];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+    socket.bind(5001).unwrap();
+    let mut packet = [0; SIZE];
+    // Let the host initiate the flow, so its UDP socket is ready before timing.
+    loop {
+        if let Ok((len, src)) = socket.recv_from(&mut packet).await
+            && src.endpoint == peer && &packet[..len] == b"start"
+        {
+            break;
+        }
+    }
+    let mut sent = 0u32;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        packet[..4].copy_from_slice(&sent.to_be_bytes());
+        socket.send_to(&packet, peer).await.unwrap();
+        sent += 1;
+    }
+    socket.flush().await;
+    let elapsed = start.elapsed().as_micros() as u32;
+    // Repeat the short end record in case a datagram is lost.
+    packet[..4].copy_from_slice(&sent.to_be_bytes());
+    packet[4..8].copy_from_slice(&elapsed.to_be_bytes());
+    for _ in 0..3 {
+        socket.send_to(&packet[..8], peer).await.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut received = 0;
+    let mut next = 0;
+    while let Ok(Ok((len, src))) = with_deadline(deadline, socket.recv_from(&mut packet)).await {
+        if src.endpoint == peer && len == SIZE {
+            let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
+            if seq >= next {
+                received += 1;
+                next = seq.saturating_add(1);
+            }
+        }
+    }
+    (sent, received)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main() -> ! {
     let executor = EXECUTOR.init(Executor::new());
@@ -144,10 +198,11 @@ async fn wifi_main(spawner: Spawner) {
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
 
-        if !target_ssid.is_empty() && ap.ssid_str() == target_ssid {
-            if best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm) {
-                best = Some(*ap);
-            }
+        if !target_ssid.is_empty()
+            && ap.ssid_str() == target_ssid
+            && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm)
+        {
+            best = Some(*ap);
         }
     }
 
@@ -234,6 +289,20 @@ async fn wifi_main(spawner: Spawner) {
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
         Timer::after_secs(1).await;
+    }
+
+    #[cfg(feature = "udp-bench")]
+    {
+        stack.wait_config_up().await;
+        let (sent, received) = bench(stack).await;
+        line.clear();
+        let _ = writeln!(
+            line,
+            "UDP sent={} received_in_order={} (1472B)\r",
+            sent, received
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
     }
 
     loop {

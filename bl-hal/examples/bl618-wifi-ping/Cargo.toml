@@ -6,6 +6,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[features]
+udp-bench = ["embassy-net/udp"]
+
 [dependencies]
 bl-hal = { path = "../..", features = ["bl618", "memory-x", "wifi-net"] }
 embassy-executor = { version = "0.10", features = ["platform-riscv32", "executor-thread"] }
