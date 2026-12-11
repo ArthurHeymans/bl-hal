@@ -139,6 +139,8 @@ pub struct ApInfo {
     pub rssi_dbm: i8,
     /// Group Data Cipher Suite from RSN IE (tag 48), if WPA2/RSN is advertised.
     pub rsn_group_cipher: Option<[u8; 4]>,
+    /// The AP requires protected A-MSDU signaling, which we do not negotiate.
+    pub spp_amsdu_required: bool,
 }
 
 impl Default for ApInfo {
@@ -156,6 +158,7 @@ impl ApInfo {
         channel: 0,
         rssi_dbm: -127,
         rsn_group_cipher: None,
+        spp_amsdu_required: false,
     };
 
     /// SSID as a UTF-8 string slice (if valid UTF-8).
@@ -263,6 +266,46 @@ enum TxKind {
     Single,
     #[cfg(feature = "wifi-ht")]
     Aggregate,
+}
+
+struct Completion {
+    acked: bool,
+    #[cfg(feature = "wifi-ht")]
+    retries: u8,
+}
+
+/// One spatial stream. Probe up only after a clean observation period;
+/// step down on sustained retry pressure, not on a single collision.
+#[cfg(feature = "wifi-ht")]
+struct RateControl {
+    mcs: u8,
+    samples: u8,
+    cost: u16,
+}
+
+#[cfg(feature = "wifi-ht")]
+impl RateControl {
+    const fn new() -> Self {
+        Self {
+            mcs: 7,
+            samples: 0,
+            cost: 0,
+        }
+    }
+
+    fn observe(&mut self, done: &Completion, ceiling: u8) {
+        self.samples += 1;
+        self.cost += u16::from(done.retries.min(8)) + if done.acked { 0 } else { 4 };
+        if self.cost >= 12 {
+            self.mcs = self.mcs.saturating_sub(1);
+        } else if self.samples < 32 {
+            return;
+        } else if self.cost <= 3 {
+            self.mcs = (self.mcs + 1).min(ceiling);
+        }
+        self.cost = 0;
+        self.samples = 0;
+    }
 }
 
 const TX_HD_PATTERN: u32 = 0xCAFE_BABE;
@@ -550,6 +593,8 @@ pub struct Wifi<'d> {
     rx2: RxRing,
     #[cfg(feature = "wifi-ht")]
     amsdu: Option<&'static mut TxStorage>,
+    #[cfg(feature = "wifi-ht")]
+    rate_control: RateControl,
     pending: Option<InFlight>,
     tx_hd_addr: u32,
     tx_pol_addr: u32,
@@ -663,6 +708,8 @@ impl<'d> Wifi<'d> {
             },
             #[cfg(feature = "wifi-ht")]
             amsdu: None,
+            #[cfg(feature = "wifi-ht")]
+            rate_control: RateControl::new(),
             pending: None,
             tx_hd_addr,
             tx_pol_addr,
@@ -778,6 +825,7 @@ impl<'d> Wifi<'d> {
         }
         #[cfg(feature = "wifi-ht")]
         {
+            self.rate_control = RateControl::new();
             self.discard_held();
             self.reset_peer();
         }
@@ -907,9 +955,9 @@ impl<'d> Wifi<'d> {
     /// Returns `Ok(true)` if the hardware reported `frmSuccessfulTx` (for unicast frames, this
     /// proves the peer AP replied with an 802.11 ACK), or `Ok(false)` if retries were exhausted.
     pub fn send_raw_80211(&mut self, frame: &[u8], rate_code: u32) -> Result<bool, Error> {
-        self.submit(frame, rate_code, TxKind::Single)?;
-        let tx = self.pending.take().expect("submitted AC1 descriptor");
-        self.wait_tx(tx.started)
+        self.finish_data()?;
+        let tx = self.start_frame(frame, rate_code, TxKind::Single)?;
+        Ok(self.wait_tx(tx.started)?.acked)
     }
 
     fn wait_idle(&self) -> Result<(), Error> {
@@ -925,7 +973,18 @@ impl<'d> Wifi<'d> {
         Ok(())
     }
 
-    fn submit(&mut self, frame: &[u8], rate_code: u32, kind: TxKind) -> Result<(), Error> {
+    fn submit(&mut self, frame: &[u8], kind: TxKind) -> Result<(), Error> {
+        self.finish_data()?;
+        self.pending = Some(self.start_frame(frame, self.tx_rate(), kind)?);
+        Ok(())
+    }
+
+    fn start_frame(
+        &mut self,
+        frame: &[u8],
+        rate_code: u32,
+        kind: TxKind,
+    ) -> Result<InFlight, Error> {
         let limit = match kind {
             TxKind::Single => TX_BUF_LEN,
             #[cfg(feature = "wifi-ht")]
@@ -934,7 +993,6 @@ impl<'d> Wifi<'d> {
         if !(10..=limit).contains(&frame.len()) {
             return Err(Error::InvalidFrame);
         }
-        self.finish_data()?;
         self.wait_idle()?;
         // Copy frame into uncached WRAM TX buffer.
         let dst = core::ptr::with_exposed_provenance_mut::<u8>(self.tx_buf_addr as usize);
@@ -952,8 +1010,7 @@ impl<'d> Wifi<'d> {
             unsafe { dst.add(words.len() * 4 + i).write_volatile(b) };
         }
 
-        self.pending = Some(self.kick(frame.len(), frame[4] & 1 == 0, rate_code, kind));
-        Ok(())
+        Ok(self.kick(frame.len(), frame[4] & 1 == 0, rate_code, kind))
     }
 
     fn kick(&mut self, len: usize, is_unicast: bool, rate_code: u32, kind: TxKind) -> InFlight {
@@ -1017,13 +1074,17 @@ impl<'d> Wifi<'d> {
         }
     }
 
-    fn wait_tx(&mut self, tx_start: u64) -> Result<bool, Error> {
+    fn wait_tx(&mut self, tx_start: u64) -> Result<Completion, Error> {
         let hd = core::ptr::with_exposed_provenance::<TxHd>(self.tx_hd_addr as usize);
         loop {
             let stat = unsafe { core::ptr::addr_of!((*hd).statinfo).read_volatile() };
             fence_after_dma();
             if (stat & TX_STAT_DONE) != 0 {
-                return Ok((stat & TX_STAT_SUCCESS) != 0);
+                return Ok(Completion {
+                    acked: stat & TX_STAT_SUCCESS != 0,
+                    #[cfg(feature = "wifi-ht")]
+                    retries: (stat >> 8) as u8, // NUM_MPDU_RETRIES
+                });
             }
             if mtime_now_us().wrapping_sub(tx_start) > 150_000 {
                 // Halt AC1 cleanly (txl_cntrl_halt_ac(1)) so DMA no longer owns tx_hd/tx_buf.
@@ -1310,6 +1371,9 @@ impl<'d> Wifi<'d> {
         } else {
             derive_pmk(passphrase, &ap.ssid[..ssid_len])
         };
+        if ap.spp_amsdu_required {
+            return Err(Error::ConnectFailed);
+        }
         let group_cipher = ap.rsn_group_cipher.unwrap_or(CIPHER_CCMP);
         let rsn_ie = build_rsn_ie(group_cipher);
 
@@ -1452,11 +1516,15 @@ impl<'d> Wifi<'d> {
         if self.ccmp.is_some() {
             match self.mode {
                 Mode::Legacy => (),
-                Mode::Ht20 => return RATE_HT_MCS7,
+                Mode::Ht20 => return RATE_HT_MCS0 | u32::from(self.rate_control.mcs.min(7)),
                 #[cfg(feature = "wifi-he")]
                 Mode::He20 {
                     short_gi, max_mcs, ..
-                } => return HE_SU | (u32::from(!short_gi) << 9) | max_mcs as u32,
+                } => {
+                    return HE_SU
+                        | (u32::from(!short_gi) << 9)
+                        | u32::from(self.rate_control.mcs.min(max_mcs as u8));
+                }
             }
         }
         self.data_rate
@@ -1468,7 +1536,7 @@ impl<'d> Wifi<'d> {
     pub fn send_ethernet(&mut self, eth_frame: &[u8]) -> Result<bool, Error> {
         let mut mpdu = [0u8; TX_BUF_LEN];
         let len = self.prepare_data(eth_frame, &mut mpdu)?;
-        self.submit(&mpdu[..len], self.tx_rate(), TxKind::Single)?;
+        self.submit(&mpdu[..len], TxKind::Single)?;
         self.finish_data()
     }
 
@@ -1532,7 +1600,17 @@ impl<'d> Wifi<'d> {
         let Some(tx) = self.pending.take() else {
             return Ok(true);
         };
-        let acked = self.wait_tx(tx.started)?;
+        let done = self.wait_tx(tx.started)?;
+        let acked = done.acked;
+        #[cfg(feature = "wifi-ht")]
+        if tx.unicast && self.ccmp.is_some() {
+            match self.mode {
+                Mode::Legacy => (),
+                Mode::Ht20 => self.rate_control.observe(&done, 7),
+                #[cfg(feature = "wifi-he")]
+                Mode::He20 { max_mcs, .. } => self.rate_control.observe(&done, max_mcs as u8),
+            }
+        }
         #[cfg(feature = "wifi-he")]
         if acked && matches!(self.mode, Mode::He20 { .. }) && self.ccmp.is_some() {
             ba::HE_TX.fetch_add(1, Ordering::Relaxed);
@@ -1550,7 +1628,7 @@ impl<'d> Wifi<'d> {
                 TxKind::Aggregate => RATE_HT_MCS0,
             };
             let retry = self.kick(tx.len, true, rate, tx.kind);
-            return self.wait_tx(retry.started);
+            return Ok(self.wait_tx(retry.started)?.acked);
         }
         Ok(acked)
     }
@@ -1836,9 +1914,7 @@ mod embassy_net_impl {
             let mut frame = [0; TX_BUF_LEN];
             let prepared = self.wifi.prepare_data(&tx_buf[..clamped], &mut frame);
             if let Ok(len) = prepared {
-                let _ = self
-                    .wifi
-                    .submit(&frame[..len], self.wifi.tx_rate(), super::TxKind::Single);
+                let _ = self.wifi.submit(&frame[..len], super::TxKind::Single);
             }
             res
         }
@@ -1961,6 +2037,7 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
     let mut ssid_len = 0u8;
     let mut channel = fallback_channel;
     let mut rsn_group_cipher = None;
+    let mut spp_amsdu_required = false;
     let mut idx = 36usize;
     while idx + 2 <= frame.len() {
         let id = frame[idx];
@@ -1985,6 +2062,16 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
                 let mut gc = [0u8; 4];
                 gc.copy_from_slice(&frame[idx + 4..idx + 8]);
                 rsn_group_cipher = Some(gc);
+                // RSN capabilities follow two variable-length suite lists.
+                let mut rest = &frame[idx + 8..idx + 2 + len];
+                for _ in 0..2 {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    let count = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
+                    rest = rest.get(2 + 4 * usize::from(count)..)?;
+                }
+                spp_amsdu_required |= rest.get(1).is_some_and(|b| b & 8 != 0);
             }
             _ => {}
         }
@@ -1998,6 +2085,7 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
         channel,
         rssi_dbm,
         rsn_group_cipher,
+        spp_amsdu_required,
     })
 }
 

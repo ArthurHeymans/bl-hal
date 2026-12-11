@@ -348,7 +348,7 @@ impl CcmpSession {
     /// (writing the decrypted payload starting at `out[0]`), verifying MIC and PN monotonicity.
     ///
     /// Uses `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`, falling back to software AES-128.
-    /// Returns `Some(plaintext_len)` on success.
+    /// Returns the plaintext length and packet number to release in sequence order.
     pub fn decrypt_data_mpdu(
         &mut self,
         mpdu: &[u8],

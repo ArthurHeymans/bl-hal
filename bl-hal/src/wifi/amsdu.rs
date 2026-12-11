@@ -59,11 +59,7 @@ impl TxStorage {
                 wifi.hw_aes.as_mut(),
             )
             .ok_or(Error::InvalidFrame)?;
-        wifi.submit(
-            &self.encrypted[..len],
-            wifi.tx_rate(),
-            super::TxKind::Aggregate,
-        )
+        wifi.submit(&self.encrypted[..len], super::TxKind::Aggregate)
     }
 }
 
