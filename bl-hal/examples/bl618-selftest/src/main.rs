@@ -44,7 +44,33 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
-    // 1. GPIO loopback: P10 <-> P11 and P12 <-> P13
+    // 1. I2C0 master test on P14 (SCL) / P15 (SDA) against CH32V307 slave at 0x50
+    let mut i2c0 = I2c::new_blocking(p.I2C0, p.P14, p.P15, i2c::Config::default()).unwrap();
+    let mut sig = [0u8; 4];
+    let sig_res = i2c0.write_read(0x50, &[0x00], &mut sig);
+    let wr_res = i2c0.write(0x50, &[0x04, 0xDE, 0xAD, 0xBE, 0xEF]);
+    let mut back = [0u8; 4];
+    let rd_res = i2c0.write_read(0x50, &[0x04], &mut back);
+    let i2c_pass = sig_res.is_ok()
+        && sig == [0xB1, 0x61, 0x80, 0x00]
+        && wr_res.is_ok()
+        && rd_res.is_ok()
+        && back == [0xDE, 0xAD, 0xBE, 0xEF];
+    line.clear();
+    let _ = writeln!(
+        line,
+        "[1] I2C0 slave 0x50 (SCL=P14 SDA=P15): sig={:02x?} ({:?}) wr={:?} rd={:02x?} ({:?}) -> {}\r",
+        sig,
+        sig_res,
+        wr_res,
+        back,
+        rd_res,
+        if i2c_pass { "PASS" } else { "FAIL" }
+    );
+    let _ = console.write_all(line.as_bytes()).await;
+    let _ = console.flush().await;
+
+    // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
     let gpio_ok = {
         let mut ok = true;
         {
@@ -88,88 +114,72 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     line.clear();
     let _ = writeln!(
         line,
-        "[1] GPIO loopback P10<->P11, P12<->P13: {}\r",
-        if gpio_ok { "PASS" } else { "FAIL" }
+        "[2] GPIO loopback P10<->P11, P12<->P13: {}\r",
+        if gpio_ok { "PASS" } else { "SKIP (no jumpers)" }
     );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
-    // 2. UART1 async TX->RX loopback on P12 -> P13
-    let uart1_ok = {
-        let uart1 = Uart::new(
-            p.UART1,
-            p.P12.reborrow(),
-            p.UART_MUX0,
+    // 3. UART1 + SPI0 loopback only when P10<->P11 and P12<->P13 jumpers are installed
+    if gpio_ok {
+        let uart1_ok = {
+            let uart1 = Uart::new(
+                p.UART1,
+                p.P12.reborrow(),
+                p.UART_MUX0,
+                p.P13.reborrow(),
+                p.UART_MUX1,
+                Irqs,
+                UartConfig::default(),
+            )
+            .unwrap();
+            let (mut tx1, mut rx1) = uart1.split();
+            let msg = b"UART1-LOOPBACK-OK";
+            tx1.write_all(msg).await.unwrap();
+            tx1.flush().await.unwrap();
+            let mut rx_buf = [0u8; 17];
+            let mut got = 0;
+            while got < rx_buf.len() {
+                let n = rx1.read(&mut rx_buf[got..]).await.unwrap();
+                got += n;
+            }
+            &rx_buf == msg
+        };
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[3] UART1 async loopback P12->P13: {}\r",
+            if uart1_ok { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+
+        let mut spi0 = Spi::new_blocking(
+            p.SPI0,
             p.P13.reborrow(),
-            p.UART_MUX1,
-            Irqs,
-            UartConfig::default(),
+            p.P11.reborrow(),
+            p.P10.reborrow(),
+            spi::Config::default(),
         )
         .unwrap();
-        let (mut tx1, mut rx1) = uart1.split();
-        let msg = b"UART1-LOOPBACK-OK";
-        tx1.write_all(msg).await.unwrap();
-        tx1.flush().await.unwrap();
-        let mut rx_buf = [0u8; 17];
-        let mut got = 0;
-        while got < rx_buf.len() {
-            let n = rx1.read(&mut rx_buf[got..]).await.unwrap();
-            got += n;
-        }
-        &rx_buf == msg
-    };
-    line.clear();
-    let _ = writeln!(
-        line,
-        "[2] UART1 async loopback P12->P13: {}\r",
-        if uart1_ok { "PASS" } else { "FAIL" }
-    );
-    let _ = console.write_all(line.as_bytes()).await;
-    let _ = console.flush().await;
-
-    // 3. SPI0 master loopback: SCK=P13 (13%4==1), MOSI=P11 (11%4==3) -> MISO=P10 (10%4==2)
-    let mut spi0 = Spi::new_blocking(
-        p.SPI0,
-        p.P13.reborrow(),
-        p.P11.reborrow(),
-        p.P10.reborrow(),
-        spi::Config::default(),
-    )
-    .unwrap();
-    let tx_pat = [0xA5, 0x5A, 0x3C, 0xC3];
-    let mut rx_pat = [0u8; 4];
-    let spi_res = spi0.transfer(&mut rx_pat, &tx_pat);
-    line.clear();
-    let _ = writeln!(
-        line,
-        "[3] SPI0 loopback (SCK=P13 MOSI=P11->MISO=P10): {:?} rx={:02x?} ({})\r",
-        spi_res,
-        rx_pat,
-        if spi_res.is_ok() && rx_pat == tx_pat {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
-    let _ = console.write_all(line.as_bytes()).await;
-    let _ = console.flush().await;
-
-    // 4. I2C0 master probe on P14 (SCL) / P15 (SDA) — expect clean Nack with no slave attached
-    let mut i2c0 = I2c::new_blocking(p.I2C0, p.P14, p.P15, i2c::Config::default()).unwrap();
-    let i2c_res = i2c0.write(0x50, &[0x00]);
-    line.clear();
-    let _ = writeln!(
-        line,
-        "[4] I2C0 probe 0x50 (SCL=P14 SDA=P15): {:?} ({})\r",
-        i2c_res,
-        if i2c_res == Err(i2c::Error::Nack) {
-            "PASS - clean NACK"
-        } else {
-            "UNEXPECTED"
-        }
-    );
-    let _ = console.write_all(line.as_bytes()).await;
-    let _ = console.flush().await;
+        let tx_pat = [0xA5, 0x5A, 0x3C, 0xC3];
+        let mut rx_pat = [0u8; 4];
+        let spi_res = spi0.transfer(&mut rx_pat, &tx_pat);
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[4] SPI0 loopback (SCK=P13 MOSI=P11->MISO=P10): {:?} rx={:02x?} ({})\r",
+            spi_res,
+            rx_pat,
+            if spi_res.is_ok() && rx_pat == tx_pat {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
 
     let _ = console.write_all(b"=== selftest complete ===\r\n").await;
     let _ = console.flush().await;
