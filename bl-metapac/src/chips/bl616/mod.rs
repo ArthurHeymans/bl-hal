@@ -68,6 +68,8 @@ pub enum Interrupt {
 }
 pub use crate::registers::dma_v2 as dma;
 pub use crate::registers::glb_v2 as glb;
+pub use crate::registers::gpadc_v2 as gpadc;
+pub use crate::registers::gpip_v2 as gpip;
 pub use crate::registers::hbn_v2 as hbn;
 pub use crate::registers::i2c_v2 as i2c;
 pub use crate::registers::mcu_misc_v2 as mcu_misc;
@@ -85,3 +87,5 @@ pub const I2C0: i2c::I2c = unsafe { i2c::I2c::from_ptr(0x2000a300 as *mut ()) };
 pub const I2C1: i2c::I2c = unsafe { i2c::I2c::from_ptr(0x2000a900 as *mut ()) };
 pub const DMA0: dma::Dma = unsafe { dma::Dma::from_ptr(0x2000c000 as *mut ()) };
 pub const PWM0: pwm::Pwm = unsafe { pwm::Pwm::from_ptr(0x2000a400 as *mut ()) };
+pub const GPADC: gpadc::Gpadc = unsafe { gpadc::Gpadc::from_ptr(0x2000f90c as *mut ()) };
+pub const GPIP: gpip::Gpip = unsafe { gpip::Gpip::from_ptr(0x20002000 as *mut ()) };

@@ -5,6 +5,10 @@ block/Glb:
       description: System clock configuration 0.
       byte_offset: 0x090
       fieldset: SysCfg0
+    - name: adc_cfg0
+      description: GPADC clock divider, source, and gate configuration.
+      byte_offset: 0x110
+      fieldset: AdcCfg0
     - name: uart_cfg0
       description: UART clock divider and gate configuration.
       byte_offset: 0x150
@@ -106,6 +110,20 @@ fieldset/SysCfg0:
       bit_offset: 16
       bit_size: 8
 
+fieldset/AdcCfg0:
+  description: GPADC clock divider, source, and enable.
+  fields:
+    - name: clk_div
+      bit_offset: 0
+      bit_size: 6
+    - name: clk_sel
+      description: 0 = 32M/AUPLL, 1 = XCLK.
+      bit_offset: 7
+      bit_size: 1
+    - name: div_en
+      bit_offset: 8
+      bit_size: 1
+
 fieldset/UartCfg0:
   description: UART clock divider and gate.
   fields:
@@ -163,6 +181,9 @@ fieldset/ParamCfg0:
 fieldset/CgenCfg1:
   description: Clock generation gate 1.
   fields:
+    - name: gpip
+      bit_offset: 2
+      bit_size: 1
     - name: dma
       bit_offset: 12
       bit_size: 1

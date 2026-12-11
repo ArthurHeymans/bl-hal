@@ -1,0 +1,57 @@
+block/Gpip:
+  description: General-Purpose Analog Interface (GPIP, 0x20002000, BL616/BL618).
+  items:
+    - name: gpadc_config
+      byte_offset: 0x00
+      fieldset: GpadcConfig
+    - name: gpadc_dma_rdata
+      byte_offset: 0x04
+      access: Read
+
+fieldset/GpadcConfig:
+  fields:
+    - name: dma_en
+      bit_offset: 0
+      bit_size: 1
+    - name: fifo_clr
+      bit_offset: 1
+      bit_size: 1
+    - name: fifo_ne
+      bit_offset: 2
+      bit_size: 1
+    - name: fifo_full
+      bit_offset: 3
+      bit_size: 1
+    - name: rdy
+      bit_offset: 4
+      bit_size: 1
+    - name: fifo_overrun
+      bit_offset: 5
+      bit_size: 1
+    - name: fifo_underrun
+      bit_offset: 6
+      bit_size: 1
+    - name: rdy_clr
+      bit_offset: 8
+      bit_size: 1
+    - name: fifo_overrun_clr
+      bit_offset: 9
+      bit_size: 1
+    - name: fifo_underrun_clr
+      bit_offset: 10
+      bit_size: 1
+    - name: rdy_mask
+      bit_offset: 12
+      bit_size: 1
+    - name: fifo_overrun_mask
+      bit_offset: 13
+      bit_size: 1
+    - name: fifo_underrun_mask
+      bit_offset: 14
+      bit_size: 1
+    - name: fifo_data_count
+      bit_offset: 16
+      bit_size: 6
+    - name: fifo_thl
+      bit_offset: 22
+      bit_size: 2

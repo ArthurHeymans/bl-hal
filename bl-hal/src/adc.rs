@@ -1,0 +1,400 @@
+//! General-Purpose ADC (`GPADC`) driver (blocking and interrupt-driven async) for BL616/BL618.
+
+use core::future::poll_fn;
+use core::marker::PhantomData;
+use core::task::Poll;
+
+use embassy_sync::waitqueue::AtomicWaker;
+
+use crate::Peri;
+use crate::interrupt::typelevel::{Binding, GPADC_DMA, Handler, Interrupt as _};
+use crate::mode::{Async, Blocking, Mode};
+use crate::pac;
+use crate::peripherals::GPADC;
+
+const TIMEOUT_SPINS: u32 = 2_000_000;
+
+static WAKER: AtomicWaker = AtomicWaker::new();
+
+/// GPADC input channel selection (matches `bouffalo_sdk` `bflb_adc.h`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Ch0 = 0,
+    Ch1 = 1,
+    Ch2 = 2,
+    Ch3 = 3,
+    Ch4 = 4,
+    Ch5 = 5,
+    Ch6 = 6,
+    Ch7 = 7,
+    Ch8 = 8,
+    Ch9 = 9,
+    Ch10 = 10,
+    DacA = 12,
+    DacB = 13,
+    TsenP = 14,
+    TsenN = 15,
+    Vref = 16,
+    VbatHalf = 18,
+    Gnd = 23,
+}
+
+/// GPADC conversion resolution.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Resolution {
+    #[default]
+    Bits12 = 0,
+    Bits14 = 2,
+    Bits16 = 4,
+}
+
+impl Resolution {
+    const fn shift(self) -> u32 {
+        match self {
+            Self::Bits12 => 4,
+            Self::Bits14 => 2,
+            Self::Bits16 => 0,
+        }
+    }
+
+    const fn max_code(self) -> u16 {
+        match self {
+            Self::Bits12 => 4095,
+            Self::Bits14 => 16383,
+            Self::Bits16 => 65535,
+        }
+    }
+
+    const fn full_scale_div(self) -> u32 {
+        match self {
+            Self::Bits12 => 4096,
+            Self::Bits14 => 16384,
+            Self::Bits16 => 65536,
+        }
+    }
+}
+
+/// GPADC internal reference voltage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Vref {
+    /// 3.2 V reference.
+    #[default]
+    V3P2,
+    /// 2.0 V reference.
+    V2P0,
+}
+
+impl Vref {
+    const fn millivolts(self) -> u32 {
+        match self {
+            Self::V3P2 => 3200,
+            Self::V2P0 => 2000,
+        }
+    }
+}
+
+/// GPADC internal clock divider ratio.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClkDiv {
+    Div4 = 1,
+    Div8 = 2,
+    Div12 = 3,
+    Div16 = 4,
+    Div20 = 5,
+    Div24 = 6,
+    #[default]
+    Div32 = 7,
+}
+
+/// GPADC configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Config {
+    pub resolution: Resolution,
+    pub vref: Vref,
+    pub clk_div: ClkDiv,
+}
+
+/// GPADC conversion error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Timeout,
+}
+
+/// Interrupt handler for [`Adc`] in [`Async`] mode, bound to `GPADC_DMA` (IRQ 41).
+pub struct InterruptHandler;
+
+impl Handler<GPADC_DMA> for InterruptHandler {
+    unsafe fn on_interrupt() {
+        pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+        WAKER.wake();
+    }
+}
+
+#[inline]
+fn short_delay(iters: u32) {
+    for _ in 0..iters {
+        core::hint::spin_loop();
+    }
+}
+
+fn pulse_clear_gpip_flags() {
+    let cfg = pac::GPIP.gpadc_config();
+    cfg.modify(|w| {
+        w.set_rdy_clr(false);
+        w.set_fifo_overrun_clr(false);
+        w.set_fifo_underrun_clr(false);
+    });
+    cfg.modify(|w| {
+        w.set_rdy_clr(true);
+        w.set_fifo_overrun_clr(true);
+        w.set_fifo_underrun_clr(true);
+    });
+    cfg.modify(|w| {
+        w.set_rdy_clr(false);
+        w.set_fifo_overrun_clr(false);
+        w.set_fifo_underrun_clr(false);
+    });
+}
+
+fn enable_adc_clock() {
+    critical_section::with(|_| {
+        pac::GLB.cgen_cfg1().modify(|w| w.set_gpip(true));
+        pac::GLB.adc_cfg0().modify(|w| w.set_div_en(false));
+        pac::GLB.adc_cfg0().modify(|w| {
+            w.set_clk_sel(true); // XCLK
+            w.set_clk_div(1); // XCLK / 2 = 20 MHz
+        });
+        pac::GLB.adc_cfg0().modify(|w| w.set_div_en(true));
+    });
+}
+
+struct CancelGuard {
+    active: bool,
+}
+
+impl CancelGuard {
+    fn new() -> Self {
+        Self { active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.active {
+            pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+            pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+        }
+    }
+}
+
+/// General-Purpose ADC driver, parameterized by [`Blocking`] or [`Async`] mode.
+pub struct Adc<'d, M: Mode = Blocking> {
+    _peri: Peri<'d, GPADC>,
+    config: Config,
+    _mode: PhantomData<M>,
+}
+
+impl<'d> Adc<'d, Blocking> {
+    /// Create a blocking GPADC driver (no interrupt binding required).
+    pub fn new_blocking(peri: Peri<'d, GPADC>, config: Config) -> Self {
+        Self::new_inner(peri, config)
+    }
+}
+
+impl<'d> Adc<'d, Async> {
+    /// Create an interrupt-driven async GPADC driver bound to `GPADC_DMA`.
+    pub fn new(
+        peri: Peri<'d, GPADC>,
+        _irq: impl Binding<GPADC_DMA, InterruptHandler>,
+        config: Config,
+    ) -> Self {
+        let adc = Self::new_inner(peri, config);
+        crate::rt::enable_irq(GPADC_DMA::IRQ);
+        adc
+    }
+
+    /// Asynchronously convert a single sample on `channel` and return the scaled raw code.
+    pub async fn read_raw(&mut self, channel: Channel) -> Result<u16, Error> {
+        let mut guard = CancelGuard::new();
+        self.start_single(channel);
+
+        poll_fn(|cx| {
+            if pac::GPIP.gpadc_config().read().fifo_data_count() > 0 {
+                pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+                return Poll::Ready(());
+            }
+            WAKER.register(cx.waker());
+            critical_section::with(|_| {
+                pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(false));
+            });
+            if pac::GPIP.gpadc_config().read().fifo_data_count() > 0 {
+                pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+
+        let raw = pac::GPIP.gpadc_dma_rdata().read();
+        pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+        pulse_clear_gpip_flags();
+        guard.disarm();
+        Ok(self.scale_raw(raw))
+    }
+
+    /// Asynchronously convert a single sample on `channel` and return the voltage in millivolts.
+    pub async fn read_mv(&mut self, channel: Channel) -> Result<u16, Error> {
+        let code = self.read_raw(channel).await?;
+        Ok(self.code_to_mv(code))
+    }
+
+    /// Asynchronously measure the internal VBAT supply rail in millivolts (via VBAT/2 divider).
+    pub async fn read_vbat_mv(&mut self) -> Result<u16, Error> {
+        struct VbatGuard;
+        impl Drop for VbatGuard {
+            fn drop(&mut self) {
+                pac::GPADC.config2().modify(|w| w.set_vbat_en(false));
+            }
+        }
+        pac::GPADC.config2().modify(|w| w.set_vbat_en(true));
+        let _guard = VbatGuard;
+        // Discard first settling sample.
+        let _ = self.read_raw(Channel::VbatHalf).await?;
+        let code = self.read_raw(Channel::VbatHalf).await?;
+        Ok(self.code_to_mv(code).saturating_mul(2))
+    }
+}
+
+impl<'d, M: Mode> Adc<'d, M> {
+    fn new_inner(peri: Peri<'d, GPADC>, config: Config) -> Self {
+        enable_adc_clock();
+
+        let adc = pac::GPADC;
+        adc.cmd().modify(|w| w.set_global_en(false));
+        adc.cmd().modify(|w| w.set_global_en(true));
+        adc.cmd().modify(|w| w.set_soft_rst(true));
+        short_delay(32);
+        adc.cmd().modify(|w| w.set_soft_rst(false));
+
+        adc.config1().write(|w| {
+            w.set_v18_sel(2);
+            w.set_v11_sel(1);
+            w.set_clk_div_ratio(config.clk_div as u8);
+            w.set_res_sel(config.resolution as u8);
+            w.set_cont_conv_en(false);
+            w.set_scan_en(false);
+        });
+        short_delay(32);
+
+        adc.config2().write(|w| {
+            w.set_dly_sel(2);
+            w.set_chop_mode(2);
+            w.set_pga1_gain(1);
+            w.set_pga2_gain(1);
+            w.set_pga_en(true);
+            w.set_pga_os_cal(8);
+            w.set_pga_vcm(1);
+            w.set_vref_sel(config.vref == Vref::V2P0);
+            w.set_diff_mode(false);
+        });
+
+        adc.cmd().modify(|w| {
+            w.set_mic2_diff(true);
+            w.set_neg_gnd(true);
+        });
+        adc.define().modify(|w| w.set_os_cal_data(0));
+
+        pac::GPIP.gpadc_config().modify(|w| {
+            w.set_dma_en(false);
+            w.set_rdy_mask(true);
+            w.set_fifo_overrun_mask(true);
+            w.set_fifo_underrun_mask(true);
+            w.set_fifo_thl(0);
+            w.set_fifo_clr(true);
+        });
+        pulse_clear_gpip_flags();
+
+        Self {
+            _peri: peri,
+            config,
+            _mode: PhantomData,
+        }
+    }
+
+    fn start_single(&self, channel: Channel) {
+        let adc = pac::GPADC;
+        adc.cmd().modify(|w| {
+            w.set_conv_start(false);
+            w.set_pos_sel(channel as u8);
+            w.set_neg_sel(Channel::Gnd as u8);
+        });
+        pac::GPIP.gpadc_config().modify(|w| w.set_fifo_clr(true));
+        pulse_clear_gpip_flags();
+        short_delay(200);
+        adc.cmd().modify(|w| w.set_conv_start(true));
+    }
+
+    #[inline]
+    fn scale_raw(&self, raw: u32) -> u16 {
+        let v = ((raw & 0xffff) >> self.config.resolution.shift()) as u16;
+        v.min(self.config.resolution.max_code())
+    }
+
+    #[inline]
+    fn code_to_mv(&self, code: u16) -> u16 {
+        ((u32::from(code) * self.config.vref.millivolts())
+            / self.config.resolution.full_scale_div()) as u16
+    }
+
+    /// Blocking single-shot conversion returning the scaled raw code.
+    pub fn blocking_read_raw(&mut self, channel: Channel) -> Result<u16, Error> {
+        self.start_single(channel);
+        let mut spins = 0u32;
+        while pac::GPIP.gpadc_config().read().fifo_data_count() == 0 {
+            spins += 1;
+            if spins >= TIMEOUT_SPINS {
+                pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+                return Err(Error::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+        let raw = pac::GPIP.gpadc_dma_rdata().read();
+        pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+        pulse_clear_gpip_flags();
+        Ok(self.scale_raw(raw))
+    }
+
+    /// Blocking single-shot conversion returning millivolts.
+    pub fn blocking_read_mv(&mut self, channel: Channel) -> Result<u16, Error> {
+        let code = self.blocking_read_raw(channel)?;
+        Ok(self.code_to_mv(code))
+    }
+
+    /// Blocking measurement of the internal VBAT supply rail in millivolts (via VBAT/2 divider).
+    pub fn blocking_read_vbat_mv(&mut self) -> Result<u16, Error> {
+        pac::GPADC.config2().modify(|w| w.set_vbat_en(true));
+        let _ = self.blocking_read_raw(Channel::VbatHalf);
+        let res = self.blocking_read_raw(Channel::VbatHalf);
+        pac::GPADC.config2().modify(|w| w.set_vbat_en(false));
+        res.map(|code| self.code_to_mv(code).saturating_mul(2))
+    }
+}
+
+impl<M: Mode> Drop for Adc<'_, M> {
+    fn drop(&mut self) {
+        pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+        pac::GPADC.config2().modify(|w| w.set_vbat_en(false));
+        pac::GPADC.cmd().modify(|w| {
+            w.set_conv_start(false);
+            w.set_global_en(false);
+        });
+    }
+}

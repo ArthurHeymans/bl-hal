@@ -3,6 +3,7 @@
 
 use core::fmt::Write as _;
 
+use bl_hal::adc::{self, Adc, Channel as AdcChannel};
 use bl_hal::bind_interrupts;
 use bl_hal::dma::{self, DmaChannel};
 use bl_hal::exti::{self, ExtiInput};
@@ -27,6 +28,7 @@ bind_interrupts!(struct Irqs {
     SPI0 => spi::InterruptHandler<peripherals::SPI0>;
     GPIO_INT0 => exti::InterruptHandler;
     DMA0_ALL => dma::InterruptHandler;
+    GPADC_DMA => adc::InterruptHandler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -154,6 +156,25 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
             pwm0.set_duty(ch_p28, duty);
             Timer::after_millis(10).await;
         }
+    }
+
+    // 1e. GPADC blocking (GND) + async (VBAT via GPADC_DMA IRQ 41)
+    {
+        let mut adc0 = Adc::new(p.GPADC, Irqs, adc::Config::default());
+        let gnd_mv = adc0.blocking_read_mv(AdcChannel::Gnd);
+        let vbat_mv = adc0.read_vbat_mv().await;
+        let adc_pass = matches!(gnd_mv, Ok(g) if g < 200)
+            && matches!(vbat_mv, Ok(v) if (2500..=3800).contains(&v));
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1e] GPADC (blk GND={:?}mV, async VBAT={:?}mV): {}\r",
+            gnd_mv,
+            vbat_mv,
+            if adc_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
     }
 
     // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)

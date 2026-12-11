@@ -1,0 +1,139 @@
+block/Gpadc:
+  description: General-Purpose ADC analog control registers (AON_BASE + 0x90C, BL616/BL618).
+  items:
+    - name: cmd
+      byte_offset: 0x00
+      fieldset: Cmd
+    - name: config1
+      byte_offset: 0x04
+      fieldset: Config1
+    - name: config2
+      byte_offset: 0x08
+      fieldset: Config2
+    - name: scn_pos1
+      byte_offset: 0x0c
+    - name: scn_pos2
+      byte_offset: 0x10
+    - name: scn_neg1
+      byte_offset: 0x14
+    - name: scn_neg2
+      byte_offset: 0x18
+    - name: status
+      byte_offset: 0x1c
+      access: Read
+    - name: isr
+      byte_offset: 0x20
+    - name: result
+      byte_offset: 0x24
+      access: Read
+    - name: raw_result
+      byte_offset: 0x28
+      access: Read
+    - name: define
+      byte_offset: 0x2c
+      fieldset: Define
+
+fieldset/Cmd:
+  fields:
+    - name: global_en
+      bit_offset: 0
+      bit_size: 1
+    - name: conv_start
+      bit_offset: 1
+      bit_size: 1
+    - name: soft_rst
+      bit_offset: 2
+      bit_size: 1
+    - name: neg_sel
+      bit_offset: 3
+      bit_size: 5
+    - name: pos_sel
+      bit_offset: 8
+      bit_size: 5
+    - name: neg_gnd
+      bit_offset: 13
+      bit_size: 1
+    - name: mic2_diff
+      bit_offset: 19
+      bit_size: 1
+
+fieldset/Config1:
+  fields:
+    - name: cal_os_en
+      bit_offset: 0
+      bit_size: 1
+    - name: cont_conv_en
+      bit_offset: 1
+      bit_size: 1
+    - name: res_sel
+      bit_offset: 2
+      bit_size: 3
+    - name: clk_ana_inv
+      bit_offset: 17
+      bit_size: 1
+    - name: clk_div_ratio
+      bit_offset: 18
+      bit_size: 3
+    - name: scan_length
+      bit_offset: 21
+      bit_size: 4
+    - name: scan_en
+      bit_offset: 25
+      bit_size: 1
+    - name: dither_en
+      bit_offset: 26
+      bit_size: 1
+    - name: v11_sel
+      bit_offset: 27
+      bit_size: 2
+    - name: v18_sel
+      bit_offset: 29
+      bit_size: 2
+
+fieldset/Config2:
+  fields:
+    - name: diff_mode
+      bit_offset: 2
+      bit_size: 1
+    - name: vref_sel
+      bit_offset: 3
+      bit_size: 1
+    - name: vbat_en
+      bit_offset: 4
+      bit_size: 1
+    - name: tsext_sel
+      bit_offset: 5
+      bit_size: 1
+    - name: ts_en
+      bit_offset: 6
+      bit_size: 1
+    - name: pga_vcm
+      bit_offset: 7
+      bit_size: 2
+    - name: pga_os_cal
+      bit_offset: 9
+      bit_size: 4
+    - name: pga_en
+      bit_offset: 13
+      bit_size: 1
+    - name: chop_mode
+      bit_offset: 15
+      bit_size: 2
+    - name: pga2_gain
+      bit_offset: 22
+      bit_size: 3
+    - name: pga1_gain
+      bit_offset: 25
+      bit_size: 3
+    - name: dly_sel
+      bit_offset: 28
+      bit_size: 3
+    - name: tsvbe_low
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/Define:
+  fields:
+    - name: os_cal_data
+      bit_offset: 0
+      bit_size: 16

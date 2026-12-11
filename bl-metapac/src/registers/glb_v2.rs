@@ -28,6 +28,11 @@ impl Glb {
     pub const fn sys_cfg0(self) -> crate::common::Reg<regs::SysCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x90usize) as _) }
     }
+    ///GPADC clock divider, source, and gate configuration.
+    #[inline(always)]
+    pub const fn adc_cfg0(self) -> crate::common::Reg<regs::AdcCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0110usize) as _) }
+    }
     ///UART clock divider and gate configuration.
     #[inline(always)]
     pub const fn uart_cfg0(self) -> crate::common::Reg<regs::UartCfg0, crate::common::RW> {
@@ -115,11 +120,61 @@ impl Glb {
     }
 }
 pub mod regs {
+    ///GPADC clock divider, source, and enable.
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct AdcCfg0(pub u32);
+    impl AdcCfg0 {
+        #[inline(always)]
+        pub const fn clk_div(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x3f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x3f << 0usize)) | (((val as u32) & 0x3f) << 0usize);
+        }
+        ///0 = 32M/AUPLL, 1 = XCLK.
+        #[inline(always)]
+        pub const fn clk_sel(&self) -> bool {
+            let val = (self.0 >> 7usize) & 0x01;
+            val != 0
+        }
+        ///0 = 32M/AUPLL, 1 = XCLK.
+        #[inline(always)]
+        pub fn set_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 7usize)) | (((val as u32) & 0x01) << 7usize);
+        }
+        #[inline(always)]
+        pub const fn div_en(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_div_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+    }
+    impl Default for AdcCfg0 {
+        #[inline(always)]
+        fn default() -> AdcCfg0 {
+            AdcCfg0(0)
+        }
+    }
     ///Clock generation gate 1.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct CgenCfg1(pub u32);
     impl CgenCfg1 {
+        #[inline(always)]
+        pub const fn gpip(&self) -> bool {
+            let val = (self.0 >> 2usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_gpip(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
+        }
         #[inline(always)]
         pub const fn dma(&self) -> bool {
             let val = (self.0 >> 12usize) & 0x01;

@@ -393,5 +393,24 @@ pub const METADATA: Metadata = Metadata {
                 interrupt: "PWM",
             }],
         },
+        Peripheral {
+            name: "GPADC",
+            address: 0x2000f90c,
+            kind: "gpadc",
+            version: "v2",
+            block: "Gpadc",
+            interrupts: &[PeripheralInterrupt {
+                signal: "GLOBAL",
+                interrupt: "GPADC_DMA",
+            }],
+        },
+        Peripheral {
+            name: "GPIP",
+            address: 0x20002000,
+            kind: "gpip",
+            version: "v2",
+            block: "Gpip",
+            interrupts: &[],
+        },
     ],
 };
