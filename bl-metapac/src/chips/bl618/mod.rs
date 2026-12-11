@@ -82,6 +82,7 @@ pub use crate::registers::sec_eng_v2 as sec_eng;
 pub use crate::registers::timer_v2 as timer;
 pub use crate::registers::ef_data_v2 as ef_data;
 pub use crate::registers::m154_v2 as m154;
+pub use crate::registers::wifi_v2 as wifi;
 pub const GLB: glb::Glb = unsafe { glb::Glb::from_ptr(0x20000000 as *mut ()) };
 pub const HBN: hbn::Hbn = unsafe { hbn::Hbn::from_ptr(0x2000f000 as *mut ()) };
 pub const MCU_MISC: mcu_misc::McuMisc = unsafe {
@@ -108,3 +109,4 @@ pub const EFUSE: ef_data::EfData = unsafe {
     ef_data::EfData::from_ptr(0x20056000 as *mut ())
 };
 pub const M154: m154::M154 = unsafe { m154::M154::from_ptr(0x2c000000 as *mut ()) };
+pub const WIFI: wifi::Wifi = unsafe { wifi::Wifi::from_ptr(0x24b00000 as *mut ()) };

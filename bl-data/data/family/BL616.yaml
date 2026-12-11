@@ -142,3 +142,11 @@ peripherals:
     interrupts:
       - signal: GLOBAL
         interrupt: M154_INT
+  - name: WIFI
+    address: 0x24b00000
+    kind: wifi
+    version: v2
+    block: Wifi
+    interrupts:
+      - signal: GLOBAL
+        interrupt: WIFI

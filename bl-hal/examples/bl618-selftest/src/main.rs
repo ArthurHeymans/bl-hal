@@ -414,7 +414,66 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let _ = console.flush().await;
     }
 
-    // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
+    // 1l. Wi-Fi 2.4 GHz passive 802.11 beacon scan (pure Rust, zero C blobs) — run BEFORE M154!
+    {
+        let wifi_res = bl_hal::wifi::Wifi::new(p.WIFI);
+        match wifi_res {
+            Ok(mut wifi) => {
+                let mut aps = [bl_hal::wifi::ApInfo::EMPTY; 16];
+                let mut total_rx = 0u32;
+                let mut total_aps = 0usize;
+                let mut scan_err = None;
+                for &ch in &[1u8, 6, 11] {
+                    match wifi.scan_channel(ch, 250, &mut aps[total_aps..]) {
+                        Ok(st) => {
+                            total_rx += st.rx_frames;
+                            total_aps += st.aps_found;
+                        }
+                        Err(e) => {
+                            scan_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "[1m] WIFI 2.4GHz scan ch 1/6/11 (rx={} aps={} err={:?}): {}\r",
+                    total_rx,
+                    total_aps,
+                    scan_err,
+                    if total_aps > 0 { "PASS" } else { "NO_AP" }
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+                let _ = console.flush().await;
+                for ap in &aps[..total_aps.min(8)] {
+                    line.clear();
+                    let _ = writeln!(
+                        line,
+                        "     AP ch={:2} rssi={:4}dBm bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ssid=\"{}\"\r",
+                        ap.channel,
+                        ap.rssi_dbm,
+                        ap.bssid[0],
+                        ap.bssid[1],
+                        ap.bssid[2],
+                        ap.bssid[3],
+                        ap.bssid[4],
+                        ap.bssid[5],
+                        ap.ssid_str()
+                    );
+                    let _ = console.write_all(line.as_bytes()).await;
+                    let _ = console.flush().await;
+                }
+            }
+            Err(e) => {
+                line.clear();
+                let _ = writeln!(line, "[1m] WIFI init failed: {:?}\r", e);
+                let _ = console.write_all(line.as_bytes()).await;
+                let _ = console.flush().await;
+            }
+        }
+    }
+
     // 1l. IEEE 802.15.4 + openthread-driver::Radio end-to-end test on channel 25
     {
         use openthread_driver::radio::{
@@ -499,6 +558,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let _ = console.flush().await;
     }
 
+    // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
     let gpio_ok = {
         let mut ok = true;
         {

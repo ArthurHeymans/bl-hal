@@ -836,7 +836,7 @@ fn read_rx_sram() -> Option<RxFrame> {
 }
 
 /// Pure-Rust BL616/BL618 2.4 GHz RF front-end & BZ PHY initialization (40 MHz XTAL).
-mod rf {
+pub(crate) mod rf {
     use super::CalSummary;
 
     const RF_BASE: usize = 0x2000_1000;
@@ -937,22 +937,22 @@ mod rf {
     ];
 
     #[inline(always)]
-    pub(super) fn mmio_read(addr: usize) -> u32 {
+    pub(crate) fn mmio_read(addr: usize) -> u32 {
         unsafe { core::ptr::with_exposed_provenance::<u32>(addr).read_volatile() }
     }
 
     #[inline(always)]
-    pub(super) fn mmio_write(addr: usize, val: u32) {
+    pub(crate) fn mmio_write(addr: usize, val: u32) {
         unsafe { core::ptr::with_exposed_provenance_mut::<u32>(addr).write_volatile(val) }
     }
 
     #[inline(always)]
-    pub(super) fn mmio_rmw(addr: usize, preserve: u32, set: u32) {
+    pub(crate) fn mmio_rmw(addr: usize, preserve: u32, set: u32) {
         let v = mmio_read(addr);
         mmio_write(addr, (v & preserve) | set);
     }
 
-    pub(super) fn delay_us(us: u32) {
+    pub(crate) fn delay_us(us: u32) {
         // E907 MTIME (0xE000_BFF8) ticks at 1 MHz (1 us per tick).
         let lo = core::ptr::without_provenance::<u32>(0xE000_BFF8);
         let start = unsafe { lo.read_volatile() };
@@ -1135,7 +1135,29 @@ mod rf {
         }
     }
 
-    pub(super) fn init_40mhz(pkg: crate::efuse::Package) -> Result<CalSummary, super::Error> {
+    /// Tune the RF LO & transition the RF FSM to LO-ready (`rfc_config_channel`, used by Wi-Fi PHY).
+    pub(crate) fn config_channel(freq_mhz: u16) {
+        mmio_rmw(RF_BASE + 0x228, !0x8, 0x8);
+        mmio_rmw(RF_BASE + 0x02C, !0x40, 0x40);
+        mmio_rmw(RF_BASE + 0x02C, !0x200, 0x200);
+        mmio_rmw(RF_BASE + 0x02C, !0x1, 0x1);
+        mmio_rmw(RF_BASE + 0x264, 0xFFFF_F000, freq_mhz as u32 & 0xFFF);
+        mmio_rmw(RF_BASE + 0x268, 0xFFFD_FFFF, 0x0002_0000);
+        mmio_rmw(RF_BASE + 0x268, 0xFFFD_FFFF, 0);
+        mmio_rmw(RF_BASE + 0x004, !0x2, 0x2);
+        delay_us(1);
+        mmio_rmw(RF_BASE + 0x26C, !0x7, 0x1);
+        delay_us(1);
+        mmio_rmw(RF_BASE + 0x26C, !0x8, 0x8);
+        delay_us(1);
+        mmio_rmw(RF_BASE + 0x26C, !0x7, 0x2);
+        delay_us(100);
+        mmio_rmw(RF_BASE + 0x26C, !0x8, 0);
+        delay_us(1);
+        mmio_rmw(RF_BASE + 0x228, !0x8, 0);
+    }
+
+    pub(crate) fn init_40mhz(pkg: crate::efuse::Package) -> Result<CalSummary, super::Error> {
         // 1. Power on RF wireless block (AON_SW_WB_EN_AON) and AON RF bias (rf_pri_efuse_init).
         mmio_rmw(AON_MISC, !0x2, 0x2);
         mmio_rmw(0x2000_F824, 0x9FFF_FFFF, 0x4000_0000);

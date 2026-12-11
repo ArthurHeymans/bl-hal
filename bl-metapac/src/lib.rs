@@ -19,6 +19,7 @@ pub mod registers {
     pub mod timer_v2;
     pub mod uart_v2;
     pub mod usb_v2;
+    pub mod wifi_v2;
 }
 pub mod chips {
     #[cfg(feature = "bl616")]

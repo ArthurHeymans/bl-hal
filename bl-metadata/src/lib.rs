@@ -68,6 +68,7 @@ pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
     "UART0",
     "UART1",
     "USB",
+    "WIFI",
 ];
 pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
     ("dma", &["v2"]),
@@ -86,6 +87,7 @@ pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
     ("timer", &["v2"]),
     ("uart", &["v2"]),
     ("usb", &["v2"]),
+    ("wifi", &["v2"]),
 ];
 pub mod chips {
     pub mod bl616;

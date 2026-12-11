@@ -501,5 +501,18 @@ pub const METADATA: Metadata = Metadata {
                 },
             ],
         },
+        Peripheral {
+            name: "WIFI",
+            address: 0x24b00000,
+            kind: "wifi",
+            version: "v2",
+            block: "Wifi",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "WIFI",
+                },
+            ],
+        },
     ],
 };

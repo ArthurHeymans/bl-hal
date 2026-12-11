@@ -1,0 +1,76 @@
+# BL616/BL618 RivieraWaves RW-WLAN-NX Wi-Fi MAC controller (NXMAC, 0x24B0_0000).
+# Verified against libmacsw_bl616.a (hal_machw.c.obj, rxl_hwdesc.c.obj).
+block/Wifi:
+  description: RivieraWaves NXMAC 802.11 Wi-Fi MAC controller (0x24B0_0000).
+  items:
+    - name: state_cntrl
+      description: "MAC state control (bits 3..0 = current state, bits 7..4 = next state, 0=IDLE, 3=ACTIVE)."
+      byte_offset: 0x0038
+    - name: mac_cntrl_1
+      description: MAC control 1 (RX/TX/ACK/CTS/BAR/HE enable bits).
+      byte_offset: 0x004c
+    - name: mac_cntrl_2
+      description: MAC control 2 (software reset triggers).
+      byte_offset: 0x0054
+    - name: rx_cntrl
+      description: RX frame filter control (0x7FFF_FFDE for monitor/promiscuous).
+      byte_offset: 0x0060
+    - name: rx_cntrl_2
+      description: RX filter control 2.
+      byte_offset: 0x0064
+    - name: tsf_lo
+      description: Local TSF timer low 32 bits (microseconds).
+      byte_offset: 0x0120
+      access: Read
+    - name: dma_sw_rst
+      description: Platform DMA / MAC software reset (0x24B0_8050).
+      byte_offset: 0x8050
+    - name: gen_int_status
+      description: General MAC interrupt status (0x24B0_806C).
+      byte_offset: 0x806c
+      access: Read
+    - name: gen_int_ack
+      description: General MAC interrupt acknowledge (0x24B0_8070, W1C).
+      byte_offset: 0x8070
+      access: Write
+    - name: gen_int_enable
+      description: General MAC interrupt enable mask (0x24B0_8074).
+      byte_offset: 0x8074
+    - name: txrx_int_status
+      description: TX/RX interrupt status (0x24B0_8078).
+      byte_offset: 0x8078
+      access: Read
+    - name: txrx_int_ack
+      description: TX/RX interrupt acknowledge (0x24B0_807C, W1C).
+      byte_offset: 0x807c
+      access: Write
+    - name: txrx_int_enable
+      description: TX/RX interrupt enable mask (0x24B0_8080).
+      byte_offset: 0x8080
+    - name: rx_buf1_start
+      description: Hardware RX ring buffer 1 start pointer (0x24B0_81C8).
+      byte_offset: 0x81c8
+    - name: rx_buf1_end
+      description: Hardware RX ring buffer 1 end pointer (inclusive last word, 0x24B0_81CC).
+      byte_offset: 0x81cc
+    - name: rx_buf1_rd
+      description: Hardware RX ring buffer 1 software read pointer (0x24B0_81D0).
+      byte_offset: 0x81d0
+    - name: rx_buf1_wr
+      description: Hardware RX ring buffer 1 write pointer (bit 31 = wrap, 0x24B0_81D4).
+      byte_offset: 0x81d4
+    - name: rx_buf2_start
+      description: Hardware RX ring buffer 2 start pointer (0x24B0_81D8).
+      byte_offset: 0x81d8
+    - name: rx_buf2_end
+      description: Hardware RX ring buffer 2 end pointer (0x24B0_81DC).
+      byte_offset: 0x81dc
+    - name: rx_buf2_rd
+      description: Hardware RX ring buffer 2 software read pointer (0x24B0_81E0).
+      byte_offset: 0x81e0
+    - name: rx_buf2_wr
+      description: Hardware RX ring buffer 2 write pointer (0x24B0_81E4).
+      byte_offset: 0x81e4
+    - name: rx_buf_cfg
+      description: Hardware RX ring buffer configuration (0x24B0_81E8).
+      byte_offset: 0x81e8

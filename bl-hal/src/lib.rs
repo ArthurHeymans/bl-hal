@@ -28,6 +28,8 @@ pub mod timer;
 pub mod trng;
 pub mod uart;
 pub mod usb;
+pub mod wifi;
+mod wifi_agcmem;
 
 /// Operating modes for peripherals (blocking vs. interrupt-driven async).
 pub mod mode {
