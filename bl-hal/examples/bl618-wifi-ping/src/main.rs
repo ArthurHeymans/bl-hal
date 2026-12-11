@@ -85,6 +85,18 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
 
 #[unsafe(no_mangle)]
 extern "C" fn main() -> ! {
+    // The RAM loader invalidates both caches before jumping. Enable them after
+    // BSS initialization, before any DMA. Wi-Fi and SEC_ENG use uncached
+    // aliases of separate, cache-line-aligned buffers.
+    unsafe {
+        core::arch::asm!(
+            "fence",
+            ".word 0x0030000b", // E907 dcache.ciall
+            "csrsi 0x7c1, 15", // MHCR: I-cache, D-cache, write-back, write-allocate
+            "fence",
+            "fence.i",
+        );
+    }
     let executor = EXECUTOR.init(Executor::new());
     executor.run(|spawner| {
         spawner.spawn(wifi_main(spawner).unwrap());
