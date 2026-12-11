@@ -215,6 +215,16 @@ const TX_STAT_SUCCESS: u32 = 0x0080_0000;
 pub const RATE_1M_DSSS: u32 = 0x0000_0400;
 /// Legacy 6 Mbps OFDM rate control word (`formatMod = 0`, `mcsIndex = 4`).
 pub const RATE_6M_OFDM: u32 = 0x0000_0004;
+/// Legacy 12 Mbps OFDM rate control word (`formatMod = 0`, `mcsIndex = 6`).
+pub const RATE_12M_OFDM: u32 = 0x0000_0006;
+/// Legacy 24 Mbps OFDM rate control word (`formatMod = 0`, `mcsIndex = 8`).
+pub const RATE_24M_OFDM: u32 = 0x0000_0008;
+/// Legacy 54 Mbps OFDM rate control word (`formatMod = 0`, `mcsIndex = 11`).
+pub const RATE_54M_OFDM: u32 = 0x0000_000B;
+/// 802.11n HT Mixed-Format MCS0 (6.5 Mbps, 20 MHz, `formatMod = 2`, `mcsIndex = 0`).
+pub const RATE_HT_MCS0: u32 = 0x0000_1000;
+/// 802.11n HT Mixed-Format MCS7 (65 Mbps, 20 MHz, `formatMod = 2`, `mcsIndex = 7`).
+pub const RATE_HT_MCS7: u32 = 0x0000_1007;
 
 /// 802.11g/b supported rates IE payload (1, 2, 5.5, 11, 6, 12, 24, 54 Mbps).
 const SUPPORTED_RATES_IE: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x0C, 0x18, 0x30, 0x6C];
@@ -467,10 +477,14 @@ pub struct Wifi<'d> {
     mac: [u8; 6],
     bssid: [u8; 6],
     seq_num: u16,
+    data_rate: u32,
+    last_rx_us: u64,
     associated: bool,
     irq_enabled: bool,
     #[cfg(feature = "wifi-net")]
     ccmp: Option<crate::wifi_wpa2::CcmpSession>,
+    #[cfg(feature = "wifi-net")]
+    hw_aes: Option<crate::crypto::Aes<'d>>,
 }
 
 impl<'d> Wifi<'d> {
@@ -567,14 +581,64 @@ impl<'d> Wifi<'d> {
             mac: default_mac,
             bssid: [0; 6],
             seq_num: 1,
+            data_rate: RATE_24M_OFDM,
+            last_rx_us: mtime_now_us(),
             associated: false,
             irq_enabled: false,
             #[cfg(feature = "wifi-net")]
             ccmp: None,
+            #[cfg(feature = "wifi-net")]
+            hw_aes: None,
         };
         wifi.set_mac_address(default_mac);
         wifi.set_channel(1)?;
         Ok(wifi)
+    }
+
+    /// Attach the BL616 `SEC_ENG` hardware AES-128 engine to accelerate WPA2 CCMP encryption
+    /// and decryption via bulk CBC/CTR DMA.
+    #[cfg(feature = "wifi-net")]
+    pub fn with_hw_aes(mut self, aes: crate::crypto::Aes<'d>) -> Self {
+        self.hw_aes = Some(aes);
+        self
+    }
+
+    /// Set the primary 802.11 TX rate used for Data frames (e.g., [`RATE_24M_OFDM`],
+    /// [`RATE_54M_OFDM`], [`RATE_6M_OFDM`]). Unacked unicast Data frames automatically retry
+    /// once at [`RATE_6M_OFDM`].
+    pub fn set_data_rate(&mut self, rate_code: u32) {
+        self.data_rate = rate_code;
+    }
+
+    /// Milliseconds elapsed since the last valid Beacon or Data frame received from our BSSID.
+    pub fn ms_since_last_rx(&self) -> u32 {
+        (mtime_now_us().wrapping_sub(self.last_rx_us) / 1000) as u32
+    }
+
+    /// True if associated and a valid frame from our BSSID was heard within `max_idle_ms`.
+    pub fn is_link_alive(&self, max_idle_ms: u32) -> bool {
+        self.associated && self.ms_since_last_rx() <= max_idle_ms
+    }
+
+    /// Transmit an 802.11 Null Data frame (`fc0 = 0x48, ToDS = 1`) to the associated AP to keep
+    /// the AP's station inactivity timer alive.
+    pub fn send_null_data(&mut self) -> Result<bool, Error> {
+        if !self.associated {
+            return Ok(false);
+        }
+        let mut frame = [0u8; 24];
+        frame[0] = 0x48; // Null Data (type=2, subtype=4)
+        frame[1] = 0x01; // ToDS=1
+        frame[4..10].copy_from_slice(&self.bssid);
+        frame[10..16].copy_from_slice(&self.mac);
+        frame[16..22].copy_from_slice(&self.bssid);
+        let seq = self.next_seq_ctrl();
+        frame[22..24].copy_from_slice(&seq);
+        let acked = self.send_raw_80211(&frame, RATE_6M_OFDM)?;
+        if acked {
+            self.last_rx_us = mtime_now_us();
+        }
+        Ok(acked)
     }
 
     /// Enable interrupt-driven RX wakeups on CLIC IRQ 70 (`WIFI`) via the Wi-Fi INTC
@@ -993,6 +1057,20 @@ impl<'d> Wifi<'d> {
         snonce: [u8; 32],
         timeout_ms: u32,
     ) -> Result<u16, Error> {
+        self.connect_wpa2_with_sha(ap, passphrase, snonce, None, timeout_ms)
+    }
+
+    /// Like [`Wifi::connect_wpa2`], but optionally accelerates the 4096-round PBKDF2-HMAC-SHA1
+    /// PMK derivation using BL616's `SEC_ENG` hardware SHA-1 engine.
+    #[cfg(feature = "wifi-net")]
+    pub fn connect_wpa2_with_sha(
+        &mut self,
+        ap: &ApInfo,
+        passphrase: &[u8],
+        snonce: [u8; 32],
+        hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+        timeout_ms: u32,
+    ) -> Result<u16, Error> {
         use crate::wifi_wpa2::{
             CIPHER_CCMP, CcmpSession, aes_key_unwrap, build_rsn_ie, derive_pmk, derive_ptk,
             eapol_key_mic, parse_gtk_kde, verify_eapol_key_mic,
@@ -1004,7 +1082,12 @@ impl<'d> Wifi<'d> {
         // Precompute PMK (PBKDF2-HMAC-SHA1, 4096 rounds) before associating so AP EAPOL timeout
         // does not fire while computing PBKDF2.
         let ssid_len = usize::from(ap.ssid_len).min(32);
-        let pmk = derive_pmk(passphrase, &ap.ssid[..ssid_len]);
+        let pmk = if let Some(sha) = hw_sha {
+            sha.pbkdf2_hmac_sha1(passphrase, &ap.ssid[..ssid_len], 4096)
+                .map_err(|_| Error::ConnectFailed)?
+        } else {
+            derive_pmk(passphrase, &ap.ssid[..ssid_len])
+        };
         let group_cipher = ap.rsn_group_cipher.unwrap_or(CIPHER_CCMP);
         let rsn_ie = build_rsn_ie(group_cipher);
 
@@ -1136,6 +1219,7 @@ impl<'d> Wifi<'d> {
         // Install CCMP session keys for all subsequent Data frames.
         self.ccmp = Some(CcmpSession::new(ptk.tk, gtk));
         self.associated = true;
+        self.last_rx_us = mtime_now_us();
         Ok(aid)
     }
 
@@ -1164,17 +1248,32 @@ impl<'d> Wifi<'d> {
         let plain_len = 6 + rest_len;
 
         let mut mpdu = [0u8; TX_BUF_LEN];
-        #[cfg(feature = "wifi-net")]
-        if let Some(ref mut ccmp) = self.ccmp {
-            let total = ccmp
-                .encrypt_data_mpdu(&hdr, &plain[..plain_len], &mut mpdu)
-                .ok_or(Error::InvalidFrame)?;
-            return self.send_raw_80211(&mpdu[..total], RATE_6M_OFDM);
-        }
+        let mpdu_len = {
+            #[cfg(feature = "wifi-net")]
+            if let Some(ref mut ccmp) = self.ccmp {
+                ccmp.encrypt_data_mpdu(&hdr, &plain[..plain_len], &mut mpdu, self.hw_aes.as_mut())
+                    .ok_or(Error::InvalidFrame)?
+            } else {
+                mpdu[0..24].copy_from_slice(&hdr);
+                mpdu[24..24 + plain_len].copy_from_slice(&plain[..plain_len]);
+                24 + plain_len
+            }
+            #[cfg(not(feature = "wifi-net"))]
+            {
+                mpdu[0..24].copy_from_slice(&hdr);
+                mpdu[24..24 + plain_len].copy_from_slice(&plain[..plain_len]);
+                24 + plain_len
+            }
+        };
 
-        mpdu[0..24].copy_from_slice(&hdr);
-        mpdu[24..24 + plain_len].copy_from_slice(&plain[..plain_len]);
-        self.send_raw_80211(&mpdu[..24 + plain_len], RATE_6M_OFDM)
+        let rate = self.data_rate;
+        let acked = self.send_raw_80211(&mpdu[..mpdu_len], rate)?;
+        if !acked && rate != RATE_6M_OFDM && (mpdu[4] & 1) == 0 {
+            // Automatic 1-shot rate fallback to 6 Mbps OFDM on unacked unicast Data frame.
+            mpdu[1] |= 0x08; // Retry bit
+            return self.send_raw_80211(&mpdu[..mpdu_len], RATE_6M_OFDM);
+        }
+        Ok(acked)
     }
 
     /// Poll for an incoming 802.11 Data frame (FromDS=1, LLC/SNAP, non-A-MSDU) from our
@@ -1190,6 +1289,12 @@ impl<'d> Wifi<'d> {
         let mpdu_len = copied - 4;
         let fc0 = mpdu[0];
         let fc1 = mpdu[1];
+
+        // Track Beacons from our associated AP for beacon-loss detection.
+        if fc0 == 0x80 && self.bssid != [0; 6] && mpdu[16..22] == self.bssid {
+            self.last_rx_us = mtime_now_us();
+            return None;
+        }
 
         // Track AP Deauth (0xC0) or Disassoc (0xA0) addressed to us.
         if (fc0 == 0xC0 || fc0 == 0xA0) && mpdu[4..10] == self.mac {
@@ -1225,6 +1330,7 @@ impl<'d> Wifi<'d> {
         if self.bssid != [0; 6] && mpdu[10..16] != self.bssid {
             return None;
         }
+        self.last_rx_us = mtime_now_us();
 
         let protected = (fc1 & 0x40) != 0;
         #[cfg(feature = "wifi-net")]
@@ -1233,7 +1339,11 @@ impl<'d> Wifi<'d> {
             #[cfg(feature = "wifi-net")]
             {
                 let ccmp = self.ccmp.as_mut()?;
-                match ccmp.decrypt_data_mpdu(&mpdu[..mpdu_len], &mut decrypted) {
+                match ccmp.decrypt_data_mpdu(
+                    &mpdu[..mpdu_len],
+                    &mut decrypted,
+                    self.hw_aes.as_mut(),
+                ) {
                     Some(plain_len) => {
                         CCMP_DECRYPT_OK.fetch_add(1, Ordering::Relaxed);
                         &decrypted[..plain_len]

@@ -255,11 +255,14 @@ impl CcmpSession {
 
     /// Encrypt a 3-address 802.11 Data MPDU (`hdr` + `plaintext`) into `out` as:
     /// `[hdr (Protected=1)] [8-byte CCMP header] [ciphertext] [8-byte MIC]`.
+    ///
+    /// Uses `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`, falling back to software AES-128.
     pub fn encrypt_data_mpdu(
         &mut self,
         hdr: &[u8],
         plaintext: &[u8],
         out: &mut [u8],
+        hw_aes: Option<&mut crate::crypto::Aes<'_>>,
     ) -> Option<usize> {
         let is_qos = (hdr[0] & 0x80) != 0;
         let hdr_len = if is_qos { 26 } else { 24 };
@@ -295,23 +298,41 @@ impl CcmpSession {
         let payload_end = payload_start + plaintext.len();
         out[payload_start..payload_end].copy_from_slice(plaintext);
 
-        let cipher = Aes128Ccm::new(GenericArray::from_slice(&self.tk));
-        let tag = cipher
-            .encrypt_in_place_detached(
-                GenericArray::from_slice(&nonce),
-                &aad[..aad_len],
-                &mut out[payload_start..payload_end],
-            )
-            .ok()?;
-        out[payload_end..payload_end + 8].copy_from_slice(&tag);
+        if let Some(aes) = hw_aes {
+            let tag = aes
+                .ccm_encrypt_128(
+                    &self.tk,
+                    &nonce,
+                    &aad[..aad_len],
+                    &mut out[payload_start..payload_end],
+                )
+                .ok()?;
+            out[payload_end..payload_end + 8].copy_from_slice(&tag);
+        } else {
+            let cipher = Aes128Ccm::new(GenericArray::from_slice(&self.tk));
+            let tag = cipher
+                .encrypt_in_place_detached(
+                    GenericArray::from_slice(&nonce),
+                    &aad[..aad_len],
+                    &mut out[payload_start..payload_end],
+                )
+                .ok()?;
+            out[payload_end..payload_end + 8].copy_from_slice(&tag);
+        }
         Some(total_len)
     }
 
     /// Decrypt an incoming Protected 3-address 802.11 Data MPDU (`mpdu` without FCS) into `out`
     /// (writing the decrypted payload starting at `out[0]`), verifying MIC and PN monotonicity.
     ///
+    /// Uses `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`, falling back to software AES-128.
     /// Returns `Some(plaintext_len)` on success.
-    pub fn decrypt_data_mpdu(&mut self, mpdu: &[u8], out: &mut [u8]) -> Option<usize> {
+    pub fn decrypt_data_mpdu(
+        &mut self,
+        mpdu: &[u8],
+        out: &mut [u8],
+        hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+    ) -> Option<usize> {
         if mpdu.len() < 24 + 8 + 8 {
             return None;
         }
@@ -359,17 +380,28 @@ impl CcmpSession {
         let ct_start = hdr_len + 8;
         let ct_end = ct_start + ct_len;
         out[..ct_len].copy_from_slice(&mpdu[ct_start..ct_end]);
-        let tag = GenericArray::from_slice(&mpdu[ct_end..ct_end + 8]);
 
-        let cipher = Aes128Ccm::new(GenericArray::from_slice(&key));
-        cipher
-            .decrypt_in_place_detached(
-                GenericArray::from_slice(&nonce),
-                &aad[..aad_len],
-                &mut out[..ct_len],
-                tag,
-            )
-            .ok()?;
+        if let Some(aes) = hw_aes {
+            let mut tag = [0u8; 8];
+            tag.copy_from_slice(&mpdu[ct_end..ct_end + 8]);
+            if !aes
+                .ccm_decrypt_128(&key, &nonce, &aad[..aad_len], &mut out[..ct_len], &tag)
+                .ok()?
+            {
+                return None;
+            }
+        } else {
+            let tag = GenericArray::from_slice(&mpdu[ct_end..ct_end + 8]);
+            let cipher = Aes128Ccm::new(GenericArray::from_slice(&key));
+            cipher
+                .decrypt_in_place_detached(
+                    GenericArray::from_slice(&nonce),
+                    &aad[..aad_len],
+                    &mut out[..ct_len],
+                    tag,
+                )
+                .ok()?;
+        }
 
         if is_group {
             self.rx_gtk_pn = pn;

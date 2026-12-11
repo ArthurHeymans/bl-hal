@@ -74,6 +74,7 @@ pub fn split<'d>(_peri: Peri<'d, SEC_ENG>) -> CryptoParts<'d> {
         trng: Trng::new_unchecked(),
         sha: Sha256 {
             _marker: PhantomData,
+            mode: 0,
             buf: [0; 64],
             buf_len: 0,
             total_bytes: 0,
@@ -85,9 +86,10 @@ pub fn split<'d>(_peri: Peri<'d, SEC_ENG>) -> CryptoParts<'d> {
     }
 }
 
-/// Hardware SHA-256 accelerator (`SEC_ENG` SHA0).
+/// Hardware SHA-256 / SHA-1 accelerator (`SEC_ENG` SHA0).
 pub struct Sha256<'d> {
     _marker: PhantomData<&'d mut SEC_ENG>,
+    mode: u8,
     buf: [u8; 64],
     buf_len: usize,
     total_bytes: u64,
@@ -121,7 +123,7 @@ impl Sha256<'_> {
 
         regs.se_sha_0_msa().write_value(dst as u32);
         regs.se_sha_0_ctrl().modify(|w| {
-            w.set_mode(0); // SHA-256
+            w.set_mode(self.mode); // 0 = SHA-256, 2 = SHA-1
             w.set_mode_ext(0);
             w.set_en(true);
             w.set_hash_sel(self.fed);
@@ -143,19 +145,124 @@ impl Sha256<'_> {
 
     /// Reset the hardware SHA-256 state for a new message.
     pub fn reset(&mut self) {
+        self.reset_mode(0);
+    }
+
+    fn reset_mode(&mut self, mode: u8) {
         let regs = pac::SEC_ENG;
         let _ = Self::wait_idle();
+        self.mode = mode;
         self.buf_len = 0;
         self.total_bytes = 0;
         self.fed = false;
         regs.se_sha_0_endian().write_value(1); // little-endian output word order
         regs.se_sha_0_ctrl().modify(|w| {
-            w.set_mode(0);
+            w.set_mode(mode);
             w.set_mode_ext(0);
             w.set_en(true);
             w.set_hash_sel(false);
             w.set_trig_1t(false);
         });
+    }
+
+    /// Compute a one-shot 20-byte SHA-1 digest using `SEC_ENG` SHA0 (`SHA_MODE_SHA1 = 2`).
+    pub fn digest_sha1(&mut self, data: &[u8]) -> Result<[u8; 20], Error> {
+        self.reset_mode(2);
+        self.update(data)?;
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut pad = [0u8; 64];
+        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        pad[self.buf_len] = 0x80;
+        if self.buf_len >= 56 {
+            self.feed_block(&pad)?;
+            pad = [0u8; 64];
+        }
+        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        self.feed_block(&pad)?;
+
+        let regs = pac::SEC_ENG;
+        let mut out = [0u8; 20];
+        for i in 0..5 {
+            let w = regs.se_sha_0_hash_l(i).read();
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        regs.se_sha_0_ctrl().modify(|w| w.set_en(false));
+        Ok(out)
+    }
+
+    /// Compute HMAC-SHA1 using `SEC_ENG` hardware SHA-1.
+    pub fn hmac_sha1(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 20], Error> {
+        let mut k_block = [0u8; 64];
+        if key.len() > 64 {
+            let h = self.digest_sha1(key)?;
+            k_block[..20].copy_from_slice(&h);
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5Cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k_block[i];
+            opad[i] ^= k_block[i];
+        }
+
+        self.reset_mode(2);
+        self.update(&ipad)?;
+        self.update(data)?;
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut pad = [0u8; 64];
+        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        pad[self.buf_len] = 0x80;
+        if self.buf_len >= 56 {
+            self.feed_block(&pad)?;
+            pad = [0u8; 64];
+        }
+        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        self.feed_block(&pad)?;
+        let regs = pac::SEC_ENG;
+        let mut inner = [0u8; 20];
+        for i in 0..5 {
+            let w = regs.se_sha_0_hash_l(i).read();
+            inner[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut outer_in = [0u8; 84];
+        outer_in[..64].copy_from_slice(&opad);
+        outer_in[64..84].copy_from_slice(&inner);
+        self.digest_sha1(&outer_in)
+    }
+
+    /// Derive a 32-byte key via PBKDF2-HMAC-SHA1 (e.g. WPA2-PSK PMK, 4096 iterations) using
+    /// `SEC_ENG` hardware SHA-1.
+    pub fn pbkdf2_hmac_sha1(
+        &mut self,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+    ) -> Result<[u8; 32], Error> {
+        let mut out = [0u8; 32];
+        let mut salt_blk = [0u8; 68];
+        let slen = salt.len().min(64);
+        salt_blk[..slen].copy_from_slice(&salt[..slen]);
+
+        for block_idx in 1u32..=2 {
+            salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
+            let mut u = self.hmac_sha1(password, &salt_blk[..slen + 4])?;
+            let mut t = u;
+            for _ in 1..iterations {
+                u = self.hmac_sha1(password, &u)?;
+                for j in 0..20 {
+                    t[j] ^= u[j];
+                }
+            }
+            if block_idx == 1 {
+                out[0..20].copy_from_slice(&t);
+            } else {
+                out[20..32].copy_from_slice(&t[0..12]);
+            }
+        }
+        Ok(out)
     }
 
     /// Feed arbitrary bytes into the running SHA-256 hash.
@@ -402,5 +509,134 @@ impl Aes<'_> {
         output: &mut [u8],
     ) -> Result<(), Error> {
         self.run(1, false, key, Some(iv), input, output)
+    }
+
+    /// Compute the 8-byte RFC 3610 CBC-MAC tag (`M=8, L=2`, IEEE 802.11i CCMP) using `SEC_ENG`
+    /// hardware AES-128 CBC.
+    fn ccm_cbc_mac_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<[u8; 8], Error> {
+        if aad.is_empty() || aad.len() > 30 || plaintext.len() > 0xFFFF {
+            return Err(Error::InvalidLength);
+        }
+        // B_0 (16B) + B_1..B_2 (32B for 1..=30B AAD) = 48 bytes (3 AES blocks).
+        let mut hdr_blks = [0u8; 48];
+        // Flags: Adata=1 (0x40), M'=(8-2)/2=3 (<<3 = 0x18), L'=2-1=1 -> 0x59
+        hdr_blks[0] = 0x59;
+        hdr_blks[1..14].copy_from_slice(nonce);
+        hdr_blks[14..16].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
+        hdr_blks[16..18].copy_from_slice(&(aad.len() as u16).to_be_bytes());
+        hdr_blks[18..18 + aad.len()].copy_from_slice(aad);
+
+        let mut cbc_out = [0u8; 256];
+        let mut iv = [0u8; 16];
+        self.encrypt_cbc(AesKey::Aes128(key), &iv, &hdr_blks, &mut cbc_out[..48])?;
+        iv.copy_from_slice(&cbc_out[32..48]);
+
+        let mut offset = 0usize;
+        let mut chunk_in = [0u8; 256];
+        while offset < plaintext.len() {
+            let take = (plaintext.len() - offset).min(256);
+            let padded = (take + 15) & !15;
+            chunk_in[..take].copy_from_slice(&plaintext[offset..offset + take]);
+            chunk_in[take..padded].fill(0);
+            self.encrypt_cbc(
+                AesKey::Aes128(key),
+                &iv,
+                &chunk_in[..padded],
+                &mut cbc_out[..padded],
+            )?;
+            iv.copy_from_slice(&cbc_out[padded - 16..padded]);
+            offset += take;
+        }
+
+        let mut tag = [0u8; 8];
+        tag.copy_from_slice(&iv[0..8]);
+        Ok(tag)
+    }
+
+    /// Apply RFC 3610 AES-128 CTR (`L=2`, counter starting at 1) in-place using `SEC_ENG`.
+    fn ccm_apply_ctr_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        payload: &mut [u8],
+    ) -> Result<[u8; 8], Error> {
+        // S_0 = AES_ECB(key, A_0) for encrypting/decrypting the 8-byte MIC tag.
+        let mut a0 = [0u8; 16];
+        a0[0] = 0x01; // L' = L - 1 = 1
+        a0[1..14].copy_from_slice(nonce);
+        let mut s0 = [0u8; 16];
+        self.encrypt_ecb(AesKey::Aes128(key), &a0, &mut s0)?;
+
+        let mut chunk_in = [0u8; 256];
+        let mut chunk_out = [0u8; 256];
+        let mut ctr: u16 = 1;
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let take = (payload.len() - offset).min(256);
+            let padded = (take + 15) & !15;
+            let mut iv = a0;
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            chunk_in[..take].copy_from_slice(&payload[offset..offset + take]);
+            chunk_in[take..padded].fill(0);
+            self.apply_ctr(
+                AesKey::Aes128(key),
+                &iv,
+                &chunk_in[..padded],
+                &mut chunk_out[..padded],
+            )?;
+            payload[offset..offset + take].copy_from_slice(&chunk_out[..take]);
+            ctr = ctr.wrapping_add((padded / 16) as u16);
+            offset += take;
+        }
+
+        let mut s0_tag = [0u8; 8];
+        s0_tag.copy_from_slice(&s0[0..8]);
+        Ok(s0_tag)
+    }
+
+    /// Hardware-accelerated AES-128-CCM encrypt (`M=8, L=2`, IEEE 802.11i CCMP) in-place,
+    /// returning the 8-byte encrypted authentication tag.
+    pub fn ccm_encrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 8], Error> {
+        let mut tag = self.ccm_cbc_mac_128(key, nonce, aad, payload)?;
+        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
+        for i in 0..8 {
+            tag[i] ^= s0[i];
+        }
+        Ok(tag)
+    }
+
+    /// Hardware-accelerated AES-128-CCM decrypt & verify (`M=8, L=2`, IEEE 802.11i CCMP) in-place.
+    /// Returns `Ok(true)` if the 8-byte authentication tag matches (constant-time comparison).
+    pub fn ccm_decrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; 8],
+    ) -> Result<bool, Error> {
+        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
+        let calc = self.ccm_cbc_mac_128(key, nonce, aad, payload)?;
+        let mut diff = 0u8;
+        for i in 0..8 {
+            diff |= (calc[i] ^ s0[i]) ^ tag[i];
+        }
+        if diff != 0 {
+            payload.fill(0);
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
