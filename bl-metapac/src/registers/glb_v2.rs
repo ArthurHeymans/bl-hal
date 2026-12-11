@@ -56,7 +56,7 @@ impl Glb {
     ///PWM I/O single-ended vs differential selection.
     #[inline(always)]
     pub const fn pwm_cfg0(self) -> crate::common::Reg<regs::PwmCfg0, crate::common::RW> {
-        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01c0usize) as _) }
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01d0usize) as _) }
     }
     ///Peripheral parameter configuration (includes SPI0 master/slave select).
     #[inline(always)]

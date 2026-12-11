@@ -108,23 +108,28 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         .await;
     let _ = console.flush().await;
 
-    // 1d. PWM0 1 kHz 25% duty test on P27 (CH3) & P28 (CH0) with pad-readback timing + LED fade
+    // 1d. PWM0 1 kHz 25% duty test on P10 (CH2) & P27/P28 with hardware comparator timing + LED fade
     {
         let mut pwm0 = Pwm::new(p.PWM0, pwm::Config { frequency: 1_000 }).unwrap();
+        let ch_p10 = pwm0.enable_pin(p.P10.reborrow());
         let ch_p27 = pwm0.enable_pin(p.P27);
         let ch_p28 = pwm0.enable_pin(p.P28);
         let max_duty = pwm0.max_duty_cycle();
-        pwm0.set_duty(ch_p27, max_duty / 4); // 25% duty -> 250 us high / 1000 us period
+        pwm0.set_duty(ch_p10, max_duty / 4); // 25% duty -> 250 us high / 1000 us period
+        pwm0.set_duty(ch_p27, max_duty / 4);
         pwm0.set_duty(ch_p28, max_duty / 4);
 
-        let read_p27 = || (bl_hal::pac::GLB.gpio_input(0).read() & (1 << 27)) != 0;
+        let pwm_regs = bl_hal::pac::PWM0;
+        const CH2H_INT: u32 = 1 << 5;
+        const PRDE_INT: u32 = 1 << 8;
         let deadline = Instant::now() + Duration::from_millis(20);
-        while read_p27() && Instant::now() < deadline {}
-        while !read_p27() && Instant::now() < deadline {}
+        pwm_regs.mc0_int_clear().write_value(0x7ff);
+        while (pwm_regs.mc0_int_sts().read() & PRDE_INT) == 0 && Instant::now() < deadline {}
+        pwm_regs.mc0_int_clear().write_value(0x7ff);
         let t0 = Instant::now();
-        while read_p27() && Instant::now() < deadline {}
+        while (pwm_regs.mc0_int_sts().read() & CH2H_INT) == 0 && Instant::now() < deadline {}
         let t1 = Instant::now();
-        while !read_p27() && Instant::now() < deadline {}
+        while (pwm_regs.mc0_int_sts().read() & PRDE_INT) == 0 && Instant::now() < deadline {}
         let t2 = Instant::now();
 
         let high_us = t1.saturating_duration_since(t0).as_micros();
@@ -134,7 +139,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         line.clear();
         let _ = writeln!(
             line,
-            "[1d] PWM0 1kHz 25% on P27/P28: high={}us period={}us -> {}\r",
+            "[1d] PWM0 1kHz 25% (P10/P27/P28): high={}us period={}us -> {}\r",
             high_us,
             period_us,
             if pwm_pass { "PASS" } else { "FAIL" }

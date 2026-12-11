@@ -49,8 +49,10 @@ pub trait UartMuxSlot: PeripheralType + SealedUartMuxSlot + Sized + 'static {
 pub(crate) enum PadDirection {
     Input,
     Output,
-    /// Alternate peripheral function (peripheral drives OE; IE enabled per bouffalo_sdk).
+    /// Alternate peripheral function where the peripheral controls OE (UART/SPI/I2C).
     Alternate,
+    /// Alternate peripheral function requiring pad OE enabled (e.g. PWM), with IE enabled for readback.
+    AlternateOutput,
 }
 
 /// Trait implemented by every bonded GPIO pad singleton (`P0..P34`).
@@ -71,6 +73,7 @@ pub(crate) fn configure_pad(pin: u8, func: GpioFunc, pull: Pull, dir: PadDirecti
     let (input, output) = match dir {
         PadDirection::Input | PadDirection::Alternate => (true, false),
         PadDirection::Output => (false, true),
+        PadDirection::AlternateOutput => (true, true),
     };
     critical_section::with(|_| {
         pac::GLB.gpio_cfg(usize::from(pin)).modify(|w| {

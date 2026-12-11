@@ -27,7 +27,7 @@ block/Glb:
       fieldset: SpiCfg0
     - name: pwm_cfg0
       description: PWM I/O single-ended vs differential selection.
-      byte_offset: 0x1c0
+      byte_offset: 0x1d0
       fieldset: PwmCfg0
     - name: param_cfg0
       description: Peripheral parameter configuration (includes SPI0 master/slave select).

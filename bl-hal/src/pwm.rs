@@ -173,7 +173,12 @@ impl<'d, T: Instance> Pwm<'d, T> {
         let regs = T::regs();
         set_channel_duty(regs, ch, 0);
         enable_positive_channel(regs, ch, true);
-        gpio::configure_pad(num, T::gpio_func(), Pull::None, PadDirection::Alternate);
+        gpio::configure_pad(
+            num,
+            T::gpio_func(),
+            Pull::None,
+            PadDirection::AlternateOutput,
+        );
         ch
     }
 
