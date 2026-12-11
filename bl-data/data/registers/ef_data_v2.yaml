@@ -37,6 +37,14 @@ block/EfData:
       description: Software usage word 3 (MAC slot 1 high).
       byte_offset: 0x68
       access: Read
+    - name: mac_slot2_low
+      description: MAC slot 2 low 32 bits (key_slot_11_w1).
+      byte_offset: 0x70
+      access: Read
+    - name: mac_slot2_high
+      description: MAC slot 2 high 16 bits + 6-bit zero-count parity (key_slot_11_w2).
+      byte_offset: 0x74
+      access: Read
 
 fieldset/WifiMacHigh:
   fields:

@@ -158,6 +158,18 @@ mod e907 {
         }
     }
 
+    /// Disable a CLIC interrupt line.
+    pub fn disable_irq(irq: crate::pac::Interrupt) {
+        let num = irq as usize;
+        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
+        let clic = unsafe { &*CLIC };
+        let entry = &clic.interrupts[num];
+        unsafe {
+            entry.int_ie.modify(|v| v.disable());
+            asm!("fence iorw, iorw", options(nostack));
+        }
+    }
+
     struct SingleHartCriticalSection;
     critical_section::set_impl!(SingleHartCriticalSection);
 
@@ -177,10 +189,13 @@ mod e907 {
 }
 
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
-pub(crate) use e907::{enable_irq, init_clic};
+pub(crate) use e907::{disable_irq, enable_irq, init_clic};
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub(crate) unsafe fn init_clic() {}
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub(crate) fn enable_irq(_irq: crate::pac::Interrupt) {}
+
+#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+pub(crate) fn disable_irq(_irq: crate::pac::Interrupt) {}

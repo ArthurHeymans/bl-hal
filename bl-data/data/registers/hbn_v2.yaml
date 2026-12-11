@@ -23,6 +23,25 @@ block/Hbn:
       description: Global clock source selection in HBN domain.
       byte_offset: 0x30
       fieldset: HbnGlb
+    - name: xtal32k
+      description: 32 kHz crystal oscillator control.
+      byte_offset: 0x204
+      fieldset: Xtal32k
+
+fieldset/Xtal32k:
+  fields:
+    - name: inv_stre
+      bit_offset: 9
+      bit_size: 2
+    - name: pu_buf
+      bit_offset: 18
+      bit_size: 1
+    - name: pu
+      bit_offset: 19
+      bit_size: 1
+    - name: hiz_en
+      bit_offset: 21
+      bit_size: 1
 
 fieldset/HbnCtl:
   fields:

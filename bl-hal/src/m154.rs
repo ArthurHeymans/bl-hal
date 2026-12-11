@@ -89,6 +89,17 @@ pub enum Error {
     Aborted,
     /// Operation timed out waiting for hardware completion.
     Timeout,
+    /// On-chip VCO frequency calibration failed to converge or timed out.
+    CalibrationFailed,
+}
+
+/// Hardware Clear Channel Assessment (CCA) / Energy Detection measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CcaResult {
+    /// Measured channel energy in dBm.
+    pub rssi_dbm: i8,
+    /// True if hardware CCA judged the channel busy.
+    pub busy: bool,
 }
 
 /// Received IEEE 802.15.4 frame snapshot.
@@ -134,30 +145,116 @@ pub struct CalSummary {
 }
 
 // --- M154 interrupt status/enable bits (0x2C00_0020 / 0x2C00_0024 / 0x2C00_0030) ---
+// Verified against liblmac154_bl616.a (LMAC154_ISR):
+// - bit 19: RX done (filtered)
+// - bits 20..23: RX frame-type group interrupts
+// - bit 24: RX raw / promiscuous
+// - bits 26..27: TX CSMA-CA failed
+// - bit 28: TX done
+// - bit 29: hardware auto-TX ACK done
+// - bit 31: TX aborted
 const INT_RX_DONE: u32 = 1 << 19;
 const INT_RX_GROUP: u32 = 0x00F0_0000; // bits 20..23
 const INT_RX_RAW: u32 = 1 << 24;
-const INT_TX_ACKED: u32 = 0x0C00_0000; // bits 26..27
+const INT_TX_CSMA_FAIL: u32 = 0x0C00_0000; // bits 26..27
 const INT_TX_DONE: u32 = 1 << 28;
-const INT_TX_ABORT: u32 = 1 << 29;
-const INT_TX_CSMA_FAIL: u32 = 1 << 31;
+const INT_HW_AUTO_ACK_DONE: u32 = 1 << 29;
+const INT_TX_ABORT: u32 = 1 << 31;
 
-const INT_MASK_DEFAULT: u32 = INT_RX_GROUP | INT_TX_ACKED | INT_TX_DONE | INT_TX_ABORT;
+const INT_MASK_DEFAULT: u32 =
+    INT_RX_GROUP | INT_TX_CSMA_FAIL | INT_TX_DONE | INT_HW_AUTO_ACK_DONE | INT_TX_ABORT;
+
+const US_PER_SYMBOL: u32 = 16;
+
+#[inline]
+const fn ms_to_symbols(ms: u32) -> u32 {
+    ms.saturating_mul(1000).div_ceil(US_PER_SYMBOL)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxOutcome {
+    Done,
+    CsmaFailed,
+    Aborted,
+}
+
+#[inline]
+fn decode_tx_status(status: u32) -> Option<TxOutcome> {
+    if (status & INT_TX_CSMA_FAIL) != 0 {
+        Some(TxOutcome::CsmaFailed)
+    } else if (status & INT_TX_ABORT) != 0 {
+        Some(TxOutcome::Aborted)
+    } else if (status & INT_TX_DONE) != 0 {
+        Some(TxOutcome::Done)
+    } else {
+        None
+    }
+}
 
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
-static RX_WAKER: AtomicWaker = AtomicWaker::new();
-static TX_WAKER: AtomicWaker = AtomicWaker::new();
-static RX_READY: AtomicBool = AtomicBool::new(false);
-static RX_FRAME: SyncCell<RxFrame> = SyncCell(UnsafeCell::new(RxFrame {
+const RX_RING_CAP: usize = 4;
+
+const EMPTY_FRAME: RxFrame = RxFrame {
     psdu_len: 0,
     data: [0u8; 127],
     rssi_dbm: 0,
     lqi: 0,
     crc_ok: false,
-}));
-/// 0 = pending, 1 = tx ok, 2 = csma fail, 3 = aborted.
+};
+
+struct RxRing {
+    buf: [RxFrame; RX_RING_CAP],
+    head: usize,
+    tail: usize,
+    len: usize,
+    dropped: u32,
+}
+
+impl RxRing {
+    const fn new() -> Self {
+        Self {
+            buf: [EMPTY_FRAME; RX_RING_CAP],
+            head: 0,
+            tail: 0,
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.len = 0;
+    }
+
+    fn push(&mut self, frame: RxFrame) {
+        if self.len < RX_RING_CAP {
+            self.buf[self.tail] = frame;
+            self.tail = (self.tail + 1) % RX_RING_CAP;
+            self.len += 1;
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    fn pop(&mut self) -> Option<RxFrame> {
+        if self.len == 0 {
+            return None;
+        }
+        let frame = self.buf[self.head];
+        self.head = (self.head + 1) % RX_RING_CAP;
+        self.len -= 1;
+        Some(frame)
+    }
+}
+
+static RX_WAKER: AtomicWaker = AtomicWaker::new();
+static TX_WAKER: AtomicWaker = AtomicWaker::new();
+static RX_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RX_RING: SyncCell<RxRing> = SyncCell(UnsafeCell::new(RxRing::new()));
+/// 0 = pending, 1 = tx done, 2 = csma fail, 3 = aborted.
 static TX_RESULT: AtomicU32 = AtomicU32::new(0);
 
 /// Interrupt handler for `M154_INT` (CLIC IRQ 64).
@@ -172,31 +269,33 @@ impl Handler<crate::interrupt::typelevel::M154_INT> for InterruptHandler {
         regs.int_clr().write_value(status);
 
         if (status & (INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW)) != 0
-            && let Some(frame) = read_rx_sram()
+            && RX_ACTIVE.load(Ordering::Acquire)
         {
-            if !RX_READY.load(Ordering::Acquire) {
+            if let Some(frame) = read_rx_sram() {
                 unsafe {
-                    *RX_FRAME.0.get() = frame;
+                    (*RX_RING.0.get()).push(frame);
                 }
-                RX_READY.store(true, Ordering::Release);
+                RX_WAKER.wake();
             }
-            RX_WAKER.wake();
+            // Immediately re-arm RX so back-to-back frames are captured while the task drains RX_RING.
+            regs.rx_cfg().modify(|v| *v |= 1 << 12);
         }
 
-        if (status & INT_TX_CSMA_FAIL) != 0 {
-            TX_RESULT.store(2, Ordering::Release);
-            TX_WAKER.wake();
-        } else if (status & INT_TX_ABORT) != 0 {
-            TX_RESULT.store(3, Ordering::Release);
-            TX_WAKER.wake();
-        } else if (status & (INT_TX_DONE | INT_TX_ACKED)) != 0 {
-            TX_RESULT.store(1, Ordering::Release);
+        if let Some(outcome) = decode_tx_status(status) {
+            let code = match outcome {
+                TxOutcome::Done => 1,
+                TxOutcome::CsmaFailed => 2,
+                TxOutcome::Aborted => 3,
+            };
+            TX_RESULT.store(code, Ordering::Release);
             TX_WAKER.wake();
         }
     }
 }
 
 /// IEEE 802.15.4 2.4 GHz radio driver.
+///
+/// Requires a 40 MHz main crystal (`XCLK = 40 MHz`) for the built-in RF PLL and VCO LUT tables.
 pub struct Radio<'d, M: Mode> {
     _peri: Peri<'d, M154>,
     csma: bool,
@@ -204,17 +303,110 @@ pub struct Radio<'d, M: Mode> {
     _mode: PhantomData<M>,
 }
 
+/// Active continuous receive session backed by a 4-frame ISR ring buffer.
+///
+/// While held, the receiver stays armed across frames so back-to-back packets are not missed.
+/// Dropping the session disables the receiver.
+pub struct RxSession<'a, 'd> {
+    _radio: &'a mut Radio<'d, Async>,
+}
+
+impl RxSession<'_, '_> {
+    /// Wait asynchronously for the next received IEEE 802.15.4 frame.
+    pub async fn next(&mut self) -> RxFrame {
+        poll_fn(|cx| {
+            RX_WAKER.register(cx.waker());
+            let frame = critical_section::with(|_| unsafe { (*RX_RING.0.get()).pop() });
+            match frame {
+                Some(f) => Poll::Ready(f),
+                None => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    /// Number of frames dropped due to the 4-frame ISR ring buffer filling up.
+    pub fn dropped(&self) -> u32 {
+        critical_section::with(|_| unsafe { (*RX_RING.0.get()).dropped })
+    }
+}
+
+impl Drop for RxSession<'_, '_> {
+    fn drop(&mut self) {
+        critical_section::with(|_| {
+            RX_ACTIVE.store(false, Ordering::Release);
+            pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+            rx_off();
+            pac::M154
+                .int_clr()
+                .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+        });
+    }
+}
+
 impl<'d> Radio<'d, Blocking> {
     /// Initialize the 2.4 GHz RF front-end, run VCO calibration, and configure M154 in blocking mode.
-    pub fn new_blocking(peri: Peri<'d, M154>, config: Config) -> Self {
-        let cal = rf::init_40mhz();
+    pub fn new_blocking(peri: Peri<'d, M154>, config: Config) -> Result<Self, Error> {
+        crate::rt::disable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
+        let cal = rf::init_40mhz(crate::efuse::read_package())?;
         m154_init_hw(config);
-        Self {
+        Ok(Self {
             _peri: peri,
             csma: config.csma,
             cal,
             _mode: PhantomData,
+        })
+    }
+
+    /// Transmit an IEEE 802.15.4 MPDU synchronously (hardware appends 2-byte CRC-16 FCS).
+    ///
+    /// Returns `Ok(())` once the frame has been transmitted on air (does not wait for peer ACK).
+    pub fn blocking_send(&mut self, mpdu: &[u8]) -> Result<(), Error> {
+        wait_tx_idle()?;
+        prepare_tx(mpdu, self.csma)?;
+        pac::M154.int_clr().write_value(0xFFFF_FFFF);
+        pac::M154.tx_ctrl().modify(|v| *v |= 1);
+
+        // Wait up to 50 ms (3,125 x 16 us symbols) for TX completion.
+        let start = pac::M154.symbol_timer().read();
+        let limit = ms_to_symbols(50);
+        loop {
+            let st = pac::M154.int_status().read();
+            if let Some(outcome) = decode_tx_status(st) {
+                pac::M154.int_clr().write_value(st);
+                return match outcome {
+                    TxOutcome::Done => Ok(()),
+                    TxOutcome::CsmaFailed => Err(Error::CsmaFailed),
+                    TxOutcome::Aborted => Err(Error::Aborted),
+                };
+            }
+            if pac::M154.symbol_timer().read().wrapping_sub(start) > limit {
+                return Err(Error::Timeout);
+            }
         }
+    }
+
+    /// Receive a single IEEE 802.15.4 frame synchronously with a timeout in milliseconds.
+    pub fn blocking_receive(&mut self, timeout_ms: u32) -> Result<RxFrame, Error> {
+        pac::M154.int_clr().write_value(0xFFFF_FFFF);
+        rx_on_if_idle();
+        let start = pac::M154.symbol_timer().read();
+        let timeout_syms = ms_to_symbols(timeout_ms);
+        let res = loop {
+            let st = pac::M154.int_status().read();
+            if (st & (INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW)) != 0 {
+                pac::M154.int_clr().write_value(st);
+                if let Some(frame) = read_rx_sram() {
+                    break Ok(frame);
+                }
+                rx_on_if_idle();
+            }
+            if pac::M154.symbol_timer().read().wrapping_sub(start) > timeout_syms {
+                break Err(Error::Timeout);
+            }
+        };
+        rx_off();
+        res
     }
 }
 
@@ -224,28 +416,45 @@ impl<'d> Radio<'d, Async> {
         peri: Peri<'d, M154>,
         _irq: impl Binding<crate::interrupt::typelevel::M154_INT, InterruptHandler>,
         config: Config,
-    ) -> Self {
-        let cal = rf::init_40mhz();
+    ) -> Result<Self, Error> {
+        let cal = rf::init_40mhz(crate::efuse::read_package())?;
         m154_init_hw(config);
 
-        RX_READY.store(false, Ordering::Relaxed);
-        TX_RESULT.store(0, Ordering::Relaxed);
+        critical_section::with(|_| {
+            RX_ACTIVE.store(false, Ordering::Relaxed);
+            unsafe { (*RX_RING.0.get()).clear() };
+            TX_RESULT.store(0, Ordering::Relaxed);
+        });
 
         crate::rt::enable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
 
-        Self {
+        Ok(Self {
             _peri: peri,
             csma: config.csma,
             cal,
             _mode: PhantomData,
-        }
+        })
     }
 
     /// Transmit an IEEE 802.15.4 MPDU asynchronously (hardware appends 2-byte CRC-16 FCS).
+    ///
+    /// Returns `Ok(())` once the frame has been transmitted on air (does not wait for peer ACK).
+    /// Dropping the returned future waits for the in-flight transmission to finish so the next
+    /// `send` never overwrites an active TX buffer.
     pub async fn send(&mut self, mpdu: &[u8]) -> Result<(), Error> {
+        struct TxGuard;
+        impl Drop for TxGuard {
+            fn drop(&mut self) {
+                let _ = wait_tx_idle();
+                TX_RESULT.store(0, Ordering::Release);
+            }
+        }
+
+        wait_tx_idle()?;
         prepare_tx(mpdu, self.csma)?;
         TX_RESULT.store(0, Ordering::Release);
-        trigger_tx_hw()?;
+        let _guard = TxGuard;
+        pac::M154.tx_ctrl().modify(|v| *v |= 1);
 
         let res = poll_fn(|cx| {
             TX_WAKER.register(cx.waker());
@@ -265,38 +474,27 @@ impl<'d> Radio<'d, Async> {
         }
     }
 
+    /// Start a continuous receive session backed by a 4-frame ISR ring buffer.
+    pub fn rx_session(&mut self) -> RxSession<'_, 'd> {
+        critical_section::with(|_| {
+            unsafe { (*RX_RING.0.get()).clear() };
+            pac::M154
+                .int_clr()
+                .write_value(INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW);
+            RX_ACTIVE.store(true, Ordering::Release);
+            pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
+            pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
+        });
+        RxSession { _radio: self }
+    }
+
     /// Enable the receiver and wait asynchronously for the next valid IEEE 802.15.4 frame.
     ///
-    /// Dropping the returned future cleanly disables the receiver.
+    /// Dropping the returned future cleanly disables the receiver. For back-to-back reception
+    /// without inter-frame gaps, prefer [`Radio::rx_session`].
     pub async fn receive(&mut self) -> RxFrame {
-        struct RxGuard;
-        impl Drop for RxGuard {
-            fn drop(&mut self) {
-                rx_off();
-            }
-        }
-
-        RX_READY.store(false, Ordering::Release);
-        let _guard = RxGuard;
-        rx_on();
-
-        poll_fn(|cx| {
-            RX_WAKER.register(cx.waker());
-            let ready = critical_section::with(|_| {
-                if RX_READY.load(Ordering::Acquire) {
-                    let frame = unsafe { *RX_FRAME.0.get() };
-                    RX_READY.store(false, Ordering::Release);
-                    Some(frame)
-                } else {
-                    None
-                }
-            });
-            match ready {
-                Some(frame) => Poll::Ready(frame),
-                None => Poll::Pending,
-            }
-        })
-        .await
+        let mut session = self.rx_session();
+        session.next().await
     }
 }
 
@@ -330,80 +528,42 @@ impl<'d, M: Mode> Radio<'d, M> {
         set_promiscuous_hw(enable);
     }
 
-    /// Run a hardware Clear Channel Assessment / Energy Detection sample on the current channel
-    /// and return the measured RSSI in dBm.
-    pub fn cca_rssi(&mut self) -> i8 {
+    /// Run a hardware Clear Channel Assessment / Energy Detection sample on the current channel.
+    pub fn cca(&mut self) -> Result<CcaResult, Error> {
         rx_off();
         rf::mmio_rmw(0x2000_2834, !0x2, 0x2);
         rf::mmio_rmw(0x2000_2834, !0x2, 0);
         rf::mmio_rmw(0x2000_282C, !0x0800_0000, 0x0800_0000);
+        let mut done = false;
         for _ in 0..100_000u32 {
             if (rf::mmio_read(0x2000_2834) & 0x4) != 0 {
+                done = true;
                 break;
             }
         }
-        let raw = ((rf::mmio_read(0x2000_2834) >> 8) & 0x7F) as i32;
+        let status = rf::mmio_read(0x2000_2834);
         rf::mmio_rmw(0x2000_282C, !0x0800_0000, 0);
-        (5 - raw).clamp(-128, 127) as i8
-    }
-
-    /// Transmit an IEEE 802.15.4 MPDU synchronously (hardware appends 2-byte CRC-16 FCS).
-    pub fn blocking_send(&mut self, mpdu: &[u8]) -> Result<(), Error> {
-        prepare_tx(mpdu, self.csma)?;
-        pac::M154.int_clr().write_value(0xFFFF_FFFF);
-        trigger_tx_hw()?;
-
-        // Wait up to ~50 ms for TX completion.
-        let start = pac::M154.symbol_timer().read();
-        loop {
-            let st = pac::M154.int_status().read();
-            if (st & INT_TX_CSMA_FAIL) != 0 {
-                pac::M154.int_clr().write_value(st);
-                return Err(Error::CsmaFailed);
-            }
-            if (st & INT_TX_ABORT) != 0 {
-                pac::M154.int_clr().write_value(st);
-                return Err(Error::Aborted);
-            }
-            if (st & (INT_TX_DONE | INT_TX_ACKED)) != 0 {
-                pac::M154.int_clr().write_value(st);
-                return Ok(());
-            }
-            if pac::M154.symbol_timer().read().wrapping_sub(start) > 50_000 {
-                return Err(Error::Timeout);
-            }
+        if !done {
+            return Err(Error::Timeout);
         }
-    }
-
-    /// Receive a single IEEE 802.15.4 frame synchronously with a timeout in milliseconds.
-    pub fn blocking_receive(&mut self, timeout_ms: u32) -> Result<RxFrame, Error> {
-        pac::M154.int_clr().write_value(0xFFFF_FFFF);
-        rx_on();
-        let start = pac::M154.symbol_timer().read();
-        let timeout_us = timeout_ms.saturating_mul(1000);
-        let res = loop {
-            let st = pac::M154.int_status().read();
-            if (st & (INT_RX_DONE | INT_RX_GROUP | INT_RX_RAW)) != 0 {
-                pac::M154.int_clr().write_value(st);
-                if let Some(frame) = read_rx_sram() {
-                    break Ok(frame);
-                }
-                rx_on();
-            }
-            if pac::M154.symbol_timer().read().wrapping_sub(start) > timeout_us {
-                break Err(Error::Timeout);
-            }
-        };
-        rx_off();
-        res
+        let raw = ((status >> 8) & 0x7F) as i32;
+        let busy = ((status >> 7) & 1) != 0;
+        Ok(CcaResult {
+            rssi_dbm: (5 - raw).clamp(-128, 127) as i8,
+            busy,
+        })
     }
 }
 
 impl<'d, M: Mode> Drop for Radio<'d, M> {
     fn drop(&mut self) {
-        rx_off();
-        pac::M154.int_en().write_value(0);
-        pac::M154.int_clr().write_value(0xFFFF_FFFF);
+        critical_section::with(|_| {
+            RX_ACTIVE.store(false, Ordering::Release);
+            rx_off();
+            pac::M154.int_en().write_value(0);
+            pac::M154.int_clr().write_value(0xFFFF_FFFF);
+            crate::rt::disable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
+        });
     }
 }
 
@@ -443,7 +603,7 @@ fn m154_init_hw(config: Config) {
     m.int_en().write_value(0);
     m.int_en2().write_value(0);
     m.int_clr().write_value(0xFFFF_FFFF);
-    let mut mask = INT_MASK_DEFAULT | INT_RX_DONE | INT_TX_CSMA_FAIL;
+    let mut mask = INT_MASK_DEFAULT | INT_RX_DONE;
     if (m.rx_filter().read() & (1 << 16)) != 0 {
         mask |= INT_RX_RAW;
     }
@@ -472,8 +632,21 @@ fn set_promiscuous_hw(enable: bool) {
     }
 }
 
-fn rx_on() {
-    pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
+fn rx_on_if_idle() {
+    let m = pac::M154;
+    let promisc = (m.rx_filter().read() & (1 << 16)) != 0;
+    let rxcfg = m.rx_cfg().read();
+    let already_on = if promisc {
+        (rxcfg & (1 << 19)) != 0 && (rxcfg & (1 << 18)) != 0
+    } else {
+        (rxcfg & (1 << 20)) != 0
+            && (rxcfg & (1 << 19)) != 0
+            && (rxcfg & (1 << 18)) != 0
+            && (m.mac_cfg0().read() & 0x7FF) != 1
+    };
+    if !already_on {
+        m.rx_cfg().modify(|v| *v |= 1 << 12);
+    }
 }
 
 fn rx_off() {
@@ -494,10 +667,12 @@ fn prepare_tx(mpdu: &[u8], csma: bool) -> Result<(), Error> {
         }
     });
 
-    // Write MPDU bytes into TX SRAM at 0x2C00_0200 as 32-bit little-endian words.
+    // Write MPDU bytes 0..124 into TX SRAM at 0x2C00_0200..0x2C00_0278 (31 words).
+    // Byte 124 (the 125th MPDU byte) shares byte 0 of tx_meta (0x2C00_027C).
+    let buf_bytes = mpdu.len().min(124);
     let mut i = 0;
     let mut word_idx = 0;
-    while i < mpdu.len() {
+    while i < buf_bytes {
         let b0 = mpdu[i] as u32;
         let b1 = mpdu.get(i + 1).copied().unwrap_or(0) as u32;
         let b2 = mpdu.get(i + 2).copied().unwrap_or(0) as u32;
@@ -508,14 +683,16 @@ fn prepare_tx(mpdu: &[u8], csma: bool) -> Result<(), Error> {
         word_idx += 1;
     }
 
-    // Set PSDU length = mpdu.len() + 2 (hardware appends 2-byte IEEE 802.15.4 FCS).
+    // Set PSDU length = mpdu.len() + 2 in bits [31:24], and byte 124 in bits [7:0] if present.
     let psdu_len = (mpdu.len() + 2) as u32;
-    m.tx_meta()
-        .modify(|v| *v = (*v & 0x00FF_FFFF) | (psdu_len << 24));
+    let last_byte = mpdu.get(124).copied().unwrap_or(0) as u32;
+    m.tx_meta().modify(|v| {
+        *v = (*v & 0x00FF_FF00) | (psdu_len << 24) | last_byte;
+    });
     Ok(())
 }
 
-fn trigger_tx_hw() -> Result<(), Error> {
+fn wait_tx_idle() -> Result<(), Error> {
     let m = pac::M154;
     let start = m.symbol_timer().read();
     loop {
@@ -525,14 +702,13 @@ fn trigger_tx_hw() -> Result<(), Error> {
         let rx_doing = (m.rx_ctrl().read() & (1 << 16)) != 0;
         let rx_active = (m.rx_cfg().read() & (1 << 18)) != 0;
         if !tx_busy && !ack_busy && mac_idle && !rx_doing && !rx_active {
-            break;
+            return Ok(());
         }
+        // 31,250 symbols = 500 ms (matching lmac154_triggerTx)
         if m.symbol_timer().read().wrapping_sub(start) > 31_250 {
             return Err(Error::Busy);
         }
     }
-    m.tx_ctrl().modify(|v| *v |= 1);
-    Ok(())
 }
 
 fn read_rx_sram() -> Option<RxFrame> {
@@ -545,15 +721,20 @@ fn read_rx_sram() -> Option<RxFrame> {
 
     let mut data = [0u8; 127];
     let payload_len = (psdu_len - 2) as usize;
+    let buf_bytes = payload_len.min(124);
     let mut i = 0;
     let mut word_idx = 0;
-    while i < payload_len {
+    while i < buf_bytes {
         let w = m.rx_buf(word_idx).read();
         let bytes = w.to_le_bytes();
-        let take = (payload_len - i).min(4);
+        let take = (buf_bytes - i).min(4);
         data[i..i + take].copy_from_slice(&bytes[..take]);
         i += 4;
         word_idx += 1;
+    }
+    if payload_len == 125 {
+        // Byte 124 (the 125th MPDU byte) shares byte 0 of rx_meta (0x2C00_047C).
+        data[124] = (meta & 0xFF) as u8;
     }
     data[payload_len] = ((meta >> 8) & 0xFF) as u8;
     data[payload_len + 1] = ((meta >> 16) & 0xFF) as u8;
@@ -695,8 +876,10 @@ mod rf {
     }
 
     pub(super) fn delay_us(us: u32) {
-        // E907 runs at up to 320 MHz; ~40 spin loops/us is a safe lower bound at 320 MHz.
-        for _ in 0..(us as u64 * 40) {
+        // E907 MTIME (0xE000_BFF8) ticks at 1 MHz (1 us per tick).
+        let lo = core::ptr::without_provenance::<u32>(0xE000_BFF8);
+        let start = unsafe { lo.read_volatile() };
+        while unsafe { lo.read_volatile() }.wrapping_sub(start) < us {
             core::hint::spin_loop();
         }
     }
@@ -715,90 +898,99 @@ mod rf {
         }
     }
 
-    fn measure_vco_cnt(cw: u8) -> u16 {
+    fn measure_vco_cnt(cw: u8) -> Result<u16, super::Error> {
         mmio_rmw(RF_BASE + 0x0A0, !0xFF, cw as u32);
         delay_us(100);
         mmio_rmw(RF_BASE + 0x0AC, !0x10, 0x10);
+        let mut done = false;
         for _ in 0..100_000u32 {
             if (mmio_read(RF_BASE + 0x0AC) & 0x0010_0000) != 0 {
+                done = true;
                 break;
             }
         }
         let cnt = (mmio_read(RF_BASE + 0x0A8) >> 16) as u16;
         mmio_rmw(RF_BASE + 0x0AC, !0x10, 0);
-        cnt
+        if done {
+            Ok(cnt)
+        } else {
+            Err(super::Error::CalibrationFailed)
+        }
     }
 
-    fn lo_fcal() -> [u8; 21] {
+    fn lo_fcal() -> Result<[u8; 21], super::Error> {
         mmio_rmw(RF_BASE + 0x014, !0x30, 0x10);
         let saved = save_cal_state();
 
-        mmio_rmw(RF_BASE + 0x004, !0x2, 0);
-        mmio_write(RF_BASE + 0x02C, 0);
-        mmio_rmw(RF_BASE + 0x030, !0x2, 0x2);
-        mmio_rmw(RF_BASE + 0x030, 0x0CF0_90FF, 0x0CF0_0000);
-        mmio_rmw(RF_BASE + 0x0A0, !0xFF, 0x80);
-        mmio_rmw(RF_BASE + 0x0B8, 0xFFFF_CFFF, 0);
-        mmio_rmw(RF_BASE + 0x0B8, !0x10, 0);
-        mmio_rmw(RF_BASE + 0x0A8, 0xFFFF_0000, FCAL_DIV_40M);
-        mmio_write(RF_BASE + 0x0C4, 0x0100_0000);
+        let res = (|| -> Result<[u8; 21], super::Error> {
+            mmio_rmw(RF_BASE + 0x004, !0x2, 0);
+            mmio_write(RF_BASE + 0x02C, 0);
+            mmio_rmw(RF_BASE + 0x030, !0x2, 0x2);
+            mmio_rmw(RF_BASE + 0x030, 0x0CF0_90FF, 0x0CF0_0000);
+            mmio_rmw(RF_BASE + 0x0A0, !0xFF, 0x80);
+            mmio_rmw(RF_BASE + 0x0B8, 0xFFFF_CFFF, 0);
+            mmio_rmw(RF_BASE + 0x0B8, !0x10, 0);
+            mmio_rmw(RF_BASE + 0x0A8, 0xFFFF_0000, FCAL_DIV_40M);
+            mmio_write(RF_BASE + 0x0C4, 0x0100_0000);
 
-        // Pulse LO/VCO reset before sweep
-        mmio_rmw(RF_BASE + 0x0C0, !0x1000, 0x1000);
-        mmio_rmw(RF_BASE + 0x0C0, 0xFFFE_FFFF, 0);
-        mmio_rmw(RF_BASE + 0x0B8, !0x1_0000, 0x1_0000);
-        delay_us(10);
-        mmio_rmw(RF_BASE + 0x0C0, !0x1_0000, 0x1_0000);
-        mmio_rmw(RF_BASE + 0x0B8, 0xFFFE_FFFF, 0);
-        delay_us(50);
-        mmio_rmw(RF_BASE + 0x01C, !0x8, 0x8);
-        delay_us(200);
+            // Pulse LO/VCO reset before sweep
+            mmio_rmw(RF_BASE + 0x0C0, !0x1000, 0x1000);
+            mmio_rmw(RF_BASE + 0x0C0, 0xFFFE_FFFF, 0);
+            mmio_rmw(RF_BASE + 0x0B8, !0x1_0000, 0x1_0000);
+            delay_us(10);
+            mmio_rmw(RF_BASE + 0x0C0, !0x1_0000, 0x1_0000);
+            mmio_rmw(RF_BASE + 0x0B8, 0xFFFE_FFFF, 0);
+            delay_us(50);
+            mmio_rmw(RF_BASE + 0x01C, !0x8, 0x8);
+            delay_us(200);
 
-        // 7-bit binary search for the starting VCO code near 2402 MHz.
-        let mut cw: u16 = 0x80;
-        for bit in (0..=6).rev() {
-            let cnt = measure_vco_cnt(cw as u8);
-            if cnt < FCAL_CNT_LO {
-                cw = cw.saturating_sub(1 << bit);
-            } else if cnt > FCAL_CNT_HI {
-                cw = (cw + (1 << bit)).min(255);
-            } else {
-                break;
-            }
-        }
-
-        // Sweep downward from cw+1 recording up to 40 frequency counts.
-        let start_cw = (cw + 1).min(255);
-        let mut cnts = [0u16; 40];
-        let mut count_len = 0usize;
-        for (step, slot) in cnts.iter_mut().enumerate() {
-            let c = start_cw.saturating_sub(step as u16) as u8;
-            let cnt = measure_vco_cnt(c);
-            *slot = cnt;
-            count_len = step + 1;
-            if cnt > FCAL_CNT_MAX || c == 0 {
-                break;
-            }
-        }
-
-        // Match each of the 21 target channels to the closest measured cw.
-        let mut freq_cw = [0x80u8; 21];
-        for (ch, &target) in CHANNEL_CNT_40M.iter().enumerate() {
-            let mut best_step = 0usize;
-            let mut best_diff = u16::MAX;
-            for (step, &measured) in cnts[..count_len].iter().enumerate() {
-                let diff = measured.abs_diff(target);
-                if diff < best_diff {
-                    best_diff = diff;
-                    best_step = step;
+            // 7-bit binary search for the starting VCO code near 2402 MHz.
+            let mut cw: u16 = 0x80;
+            for bit in (0..=6).rev() {
+                let cnt = measure_vco_cnt(cw as u8)?;
+                if cnt < FCAL_CNT_LO {
+                    cw = cw.saturating_sub(1 << bit);
+                } else if cnt > FCAL_CNT_HI {
+                    cw = (cw + (1 << bit)).min(255);
+                } else {
+                    break;
                 }
             }
-            freq_cw[ch] = start_cw.saturating_sub(best_step as u16).min(255) as u8;
-        }
+
+            // Sweep downward from cw+1 recording up to 40 frequency counts.
+            let start_cw = (cw + 1).min(255);
+            let mut cnts = [0u16; 40];
+            let mut count_len = 0usize;
+            for (step, slot) in cnts.iter_mut().enumerate() {
+                let c = start_cw.saturating_sub(step as u16) as u8;
+                let cnt = measure_vco_cnt(c)?;
+                *slot = cnt;
+                count_len = step + 1;
+                if cnt > FCAL_CNT_MAX || c == 0 {
+                    break;
+                }
+            }
+
+            // Match each of the 21 target channels to the closest measured cw.
+            let mut freq_cw = [0x80u8; 21];
+            for (ch, &target) in CHANNEL_CNT_40M.iter().enumerate() {
+                let mut best_step = 0usize;
+                let mut best_diff = u16::MAX;
+                for (step, &measured) in cnts[..count_len].iter().enumerate() {
+                    let diff = measured.abs_diff(target);
+                    if diff < best_diff {
+                        best_diff = diff;
+                        best_step = step;
+                    }
+                }
+                freq_cw[ch] = start_cw.saturating_sub(best_step as u16).min(255) as u8;
+            }
+            Ok(freq_cw)
+        })();
 
         restore_cal_state(&saved);
         mmio_rmw(RF_BASE + 0x014, !0x30, 0x30);
-        freq_cw
+        res
     }
 
     fn lo_acal(freq_cw: &[u8; 21]) -> [u8; 21] {
@@ -888,16 +1080,21 @@ mod rf {
         mmio_rmw(RF_BASE + 0x228, !0x8, 0);
     }
 
-    pub(super) fn init_40mhz() -> CalSummary {
+    pub(super) fn init_40mhz(pkg: crate::efuse::Package) -> Result<CalSummary, super::Error> {
         // 1. Power on RF wireless block (AON_SW_WB_EN_AON) and AON RF bias (rf_pri_efuse_init).
         mmio_rmw(AON_MISC, !0x2, 0x2);
         mmio_rmw(0x2000_F824, 0x9FFF_FFFF, 0x4000_0000);
         mmio_rmw(0x2000_F824, 0xFFFF_FFF0, 0x0000_0004);
         mmio_rmw(RF_BASE + 0x220, 0xF3FF_FFFF, 0x0800_0000);
 
-        // 2. Apply fixed RF analog bias/control registers.
+        // 2. Apply fixed RF analog bias/control registers, then select QFN40M vs non-QFN40M arm.
         for &(addr, preserve, set) in FIXED_VAL_REGS {
             mmio_rmw(addr, preserve, set);
+        }
+        if !matches!(pkg, crate::efuse::Package::Qfn40M) {
+            // Non-QFN40M branch of rf_pri_fixed_val_regs (lpfw_enable=0).
+            mmio_rmw(0x2000_F814, 0xFFFF_FFE0, 0x0000_001B);
+            mmio_rmw(0x2000_10A4, 0xDFFF_FFFF, 0x2000_0000);
         }
 
         // 3. Configure Wi-Fi PLL dividers for 40 MHz XTAL (rf_pri_wifipll_config).
@@ -910,7 +1107,7 @@ mod rf {
 
         // 4. Clear test controls and run on-chip VCO frequency + amplitude calibration.
         mmio_rmw(RF_BASE + 0x220, 0xFFFF_E61C, 0);
-        let freq_cw = lo_fcal();
+        let freq_cw = lo_fcal()?;
         let idac_cw = lo_acal(&freq_cw);
 
         // 5. Write BZ TX power table & post-cal RF enables.
@@ -949,6 +1146,8 @@ mod rf {
         mmio_rmw(RF_BASE + 0x63C, 0xFFFF_0080, 0x0000_8080);
         mmio_rmw(RF_BASE + 0x02C, 0xFFFF_BFDD, 0x0000_4022); // includes bit 5 pulse!
         mmio_rmw(RF_BASE + 0x400, 0xFF7F_3CFF, 0x0080_C300);
+        // Release BTDM, ZIGBEE, BLE2, and ZIGBEE2 resets (modem_init_core leaves bits 10..11 set
+        // when Wi-Fi-only; clearing all four lets M154 drive the BZ baseband/RF FSM).
         mmio_rmw(0x2000_0540, 0xFFFF_F0FF, 0x0000_0000);
         mmio_rmw(0x2000_0544, 0xFFFF_FFFB, 0x0000_0000);
         mmio_rmw(RF_BASE + 0x220, 0xF7FF_FFFF, 0x0000_0000);
@@ -990,11 +1189,11 @@ mod rf {
         mmio_rmw(0x24C0_C018, 0xFFFF_FC00, 0x0000_0050);
         mmio_rmw(RF_BASE + 0x26C, 0xC00F_FFFF, 0x0780_0000);
 
-        CalSummary {
+        Ok(CalSummary {
             vco_freq_lo: freq_cw[0],
             vco_freq_hi: freq_cw[20],
             vco_idac_lo: idac_cw[0],
             vco_idac_hi: idac_cw[20],
-        }
+        })
     }
 }

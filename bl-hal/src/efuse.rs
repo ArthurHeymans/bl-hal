@@ -2,6 +2,7 @@
 //!
 //! Only autoloaded read-only shadow registers (`0x2005_6000..0x2005_6080`) are mapped;
 //! eFuse programming/control registers are intentionally omitted so no fuse can be blown.
+//! Shadow reads assume the BootROM has autoloaded the eFuse shadow bank into AHB-readable mode.
 
 use crate::Peri;
 use crate::pac;
@@ -16,24 +17,24 @@ pub enum Package {
     Unknown(u8),
 }
 
-/// Embedded SiP NOR flash size decoded from eFuse.
+/// Embedded SiP NOR flash size (in megabytes) decoded from eFuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashInfo {
     External,
-    Mb2,
-    Mb4,
-    Mb6,
-    Mb8,
+    Size2MB,
+    Size4MB,
+    Size6MB,
+    Size8MB,
     Unknown(u8),
 }
 
-/// Embedded SiP PSRAM size decoded from eFuse.
+/// Embedded SiP PSRAM size (in megabytes) decoded from eFuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PsramInfo {
     None,
-    Winbond4Mb,
-    Winbond8Mb,
-    Winbond16Mb,
+    Winbond4MB,
+    Winbond8MB,
+    Winbond16MB,
 }
 
 /// Chip identity and SiP memory configuration read from eFuse.
@@ -48,6 +49,19 @@ pub struct DeviceInfo {
 /// Read-only BL616/BL618 eFuse reader.
 pub struct Efuse<'d> {
     _peri: Peri<'d, EFUSE>,
+}
+
+/// Internal read-only helper for HAL drivers (e.g. `m154` RF package selection).
+pub(crate) fn read_package() -> Package {
+    critical_section::with(|_| {
+        pac::GLB.cgen_cfg1().modify(|w| w.set_ef_ctrl(true));
+    });
+    match pac::EFUSE.wifi_mac_high().read().package() {
+        0 => Package::Qfn40,
+        1 => Package::Qfn40M,
+        2 => Package::Qfn56,
+        v => Package::Unknown(v),
+    }
 }
 
 impl<'d> Efuse<'d> {
@@ -89,6 +103,26 @@ impl<'d> Efuse<'d> {
         )
     }
 
+    /// Read and parity-check MAC address slot 2 (`0x70` / `0x74`, network byte order).
+    pub fn mac_address_slot2(&self) -> Option<[u8; 6]> {
+        let low = pac::EFUSE.mac_slot2_low().read();
+        let high_raw = pac::EFUSE.mac_slot2_high().read();
+        Self::decode_mac(
+            low,
+            (high_raw & 0xffff) as u16,
+            ((high_raw >> 16) & 0x3f) as u8,
+        )
+    }
+
+    /// Read the effective manufacturing MAC address, checking slots 2, 1, then 0 (matching
+    /// `mfg_efuse_read_macaddr` in `bouffalo_sdk`).
+    pub fn effective_mac_address(&self) -> Option<[u8; 6]> {
+        self.mac_address_slot2()
+            .filter(|m| *m != [0; 6])
+            .or_else(|| self.mac_address_slot1().filter(|m| *m != [0; 6]))
+            .or_else(|| self.mac_address().filter(|m| *m != [0; 6]))
+    }
+
     fn decode_mac(low: u32, hi: u16, expected_parity: u8) -> Option<[u8; 6]> {
         let lo_b = low.to_le_bytes();
         let hi_b = hi.to_le_bytes();
@@ -112,17 +146,17 @@ impl<'d> Efuse<'d> {
         };
         let flash = match h.flash_info() {
             0 => FlashInfo::External,
-            1 => FlashInfo::Mb2,
-            2 => FlashInfo::Mb4,
-            3 => FlashInfo::Mb6,
-            4 => FlashInfo::Mb8,
+            1 => FlashInfo::Size2MB,
+            2 => FlashInfo::Size4MB,
+            3 => FlashInfo::Size6MB,
+            4 => FlashInfo::Size8MB,
             v => FlashInfo::Unknown(v),
         };
         let psram = match h.psram_info() {
             0 => PsramInfo::None,
-            1 => PsramInfo::Winbond4Mb,
-            2 => PsramInfo::Winbond8Mb,
-            _ => PsramInfo::Winbond16Mb,
+            1 => PsramInfo::Winbond4MB,
+            2 => PsramInfo::Winbond8MB,
+            _ => PsramInfo::Winbond16MB,
         };
         DeviceInfo {
             package,

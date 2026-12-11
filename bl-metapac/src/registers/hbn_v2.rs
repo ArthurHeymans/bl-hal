@@ -55,6 +55,11 @@ impl Hbn {
     pub const fn glb(self) -> crate::common::Reg<regs::HbnGlb, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x30usize) as _) }
     }
+    ///32 kHz crystal oscillator control.
+    #[inline(always)]
+    pub const fn xtal32k(self) -> crate::common::Reg<regs::Xtal32k, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0204usize) as _) }
+    }
 }
 pub mod regs {
     #[repr(transparent)]
@@ -197,6 +202,53 @@ pub mod regs {
         #[inline(always)]
         fn default() -> RtcTimeH {
             RtcTimeH(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct Xtal32k(pub u32);
+    impl Xtal32k {
+        #[inline(always)]
+        pub const fn inv_stre(&self) -> u8 {
+            let val = (self.0 >> 9usize) & 0x03;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_inv_stre(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x03 << 9usize)) | (((val as u32) & 0x03) << 9usize);
+        }
+        #[inline(always)]
+        pub const fn pu_buf(&self) -> bool {
+            let val = (self.0 >> 18usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_pu_buf(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 18usize)) | (((val as u32) & 0x01) << 18usize);
+        }
+        #[inline(always)]
+        pub const fn pu(&self) -> bool {
+            let val = (self.0 >> 19usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_pu(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 19usize)) | (((val as u32) & 0x01) << 19usize);
+        }
+        #[inline(always)]
+        pub const fn hiz_en(&self) -> bool {
+            let val = (self.0 >> 21usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_hiz_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
+        }
+    }
+    impl Default for Xtal32k {
+        #[inline(always)]
+        fn default() -> Xtal32k {
+            Xtal32k(0)
         }
     }
 }

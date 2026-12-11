@@ -11,6 +11,7 @@ block/M154:
     - name: int_clr
       description: Interrupt status clear (write 1 to clear).
       byte_offset: 0x024
+      access: Write
     - name: int_en2
       description: Secondary interrupt enable mask.
       byte_offset: 0x028
@@ -19,7 +20,7 @@ block/M154:
       byte_offset: 0x030
       access: Read
     - name: symbol_timer
-      description: Free-running MAC symbol/us timer.
+      description: Free-running MAC symbol timer (16 us per tick).
       byte_offset: 0x040
       access: Read
     - name: tx_csma

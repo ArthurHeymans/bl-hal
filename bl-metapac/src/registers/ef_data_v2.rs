@@ -61,6 +61,16 @@ impl EfData {
     pub const fn sw_usage_3(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x68usize) as _) }
     }
+    ///MAC slot 2 low 32 bits (key_slot_11_w1).
+    #[inline(always)]
+    pub const fn mac_slot2_low(self) -> crate::common::Reg<u32, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x70usize) as _) }
+    }
+    ///MAC slot 2 high 16 bits + 6-bit zero-count parity (key_slot_11_w2).
+    #[inline(always)]
+    pub const fn mac_slot2_high(self) -> crate::common::Reg<u32, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x74usize) as _) }
+    }
 }
 pub mod regs {
     #[repr(transparent)]

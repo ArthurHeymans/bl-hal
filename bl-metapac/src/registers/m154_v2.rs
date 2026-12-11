@@ -35,7 +35,7 @@ impl M154 {
     }
     ///Interrupt status clear (write 1 to clear).
     #[inline(always)]
-    pub const fn int_clr(self) -> crate::common::Reg<u32, crate::common::RW> {
+    pub const fn int_clr(self) -> crate::common::Reg<u32, crate::common::W> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x24usize) as _) }
     }
     ///Secondary interrupt enable mask.
@@ -48,7 +48,7 @@ impl M154 {
     pub const fn int_status(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x30usize) as _) }
     }
-    ///Free-running MAC symbol/us timer.
+    ///Free-running MAC symbol timer (16 us per tick).
     #[inline(always)]
     pub const fn symbol_timer(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x40usize) as _) }

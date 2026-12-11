@@ -11,7 +11,7 @@ use crate::trng::Trng;
 
 const TIMEOUT_SPINS: u32 = 2_000_000;
 
-#[repr(align(16))]
+#[repr(align(32))]
 struct AlignedBuf<const N: usize>(UnsafeCell<[u8; N]>);
 unsafe impl<const N: usize> Sync for AlignedBuf<N> {}
 
@@ -69,6 +69,7 @@ pub fn split<'d>(_peri: Peri<'d, SEC_ENG>) -> CryptoParts<'d> {
     critical_section::with(|_| {
         pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
     });
+    pac::SEC_ENG.se_sha_0_endian().write_value(1);
     CryptoParts {
         trng: Trng::new_unchecked(),
         sha: Sha256 {
@@ -109,14 +110,15 @@ impl Sha256<'_> {
     }
 
     fn feed_block(&mut self, block: &[u8; 64]) -> Result<(), Error> {
+        let regs = pac::SEC_ENG;
+        Self::wait_idle()?;
+
         let dst = uncached_addr(SHA_BLK.0.get().cast::<u8>());
         for (i, &b) in block.iter().enumerate() {
             unsafe { dst.add(i).write_volatile(b) };
         }
         fence_before_dma();
 
-        let regs = pac::SEC_ENG;
-        Self::wait_idle()?;
         regs.se_sha_0_msa().write_value(dst as u32);
         regs.se_sha_0_ctrl().modify(|w| {
             w.set_mode(0); // SHA-256
@@ -127,7 +129,13 @@ impl Sha256<'_> {
             w.set_trig_1t(false);
         });
         regs.se_sha_0_ctrl().modify(|w| w.set_trig_1t(true));
-        Self::wait_idle()?;
+        if let Err(e) = Self::wait_idle() {
+            regs.se_sha_0_ctrl().modify(|w| {
+                w.set_trig_1t(false);
+                w.set_en(false);
+            });
+            return Err(e);
+        }
         regs.se_sha_0_ctrl().modify(|w| w.set_trig_1t(false));
         self.fed = true;
         Ok(())
@@ -135,10 +143,11 @@ impl Sha256<'_> {
 
     /// Reset the hardware SHA-256 state for a new message.
     pub fn reset(&mut self) {
+        let regs = pac::SEC_ENG;
+        let _ = Self::wait_idle();
         self.buf_len = 0;
         self.total_bytes = 0;
         self.fed = false;
-        let regs = pac::SEC_ENG;
         regs.se_sha_0_endian().write_value(1); // little-endian output word order
         regs.se_sha_0_ctrl().modify(|w| {
             w.set_mode(0);
@@ -258,6 +267,7 @@ impl Aes<'_> {
         }
 
         let regs = pac::SEC_ENG;
+        Self::wait_idle()?;
         // Standard big-endian byte order for key/IV/data (matches bflb_sec_aes.c CONFIG_BFLB_AES_USE_BE).
         regs.se_aes_0_endian().write_value(0x1f);
 
@@ -289,6 +299,7 @@ impl Aes<'_> {
 
         let mut offset = 0usize;
         let mut first = true;
+        let mut result = Ok(());
         while offset < input.len() {
             let chunk_len = (input.len() - offset).min(256);
             let blocks = (chunk_len / 16) as u16;
@@ -316,7 +327,11 @@ impl Aes<'_> {
             regs.se_aes_0_msa().write_value(in_dma as u32);
             regs.se_aes_0_mda().write_value(out_dma as u32);
             regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(true));
-            Self::wait_idle()?;
+            if let Err(e) = Self::wait_idle() {
+                regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(false));
+                result = Err(e);
+                break;
+            }
             regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(false));
             fence_after_dma();
 
@@ -328,8 +343,12 @@ impl Aes<'_> {
             first = false;
         }
 
+        // Disable engine and scrub key registers on exit (success or error).
         regs.se_aes_0_ctrl().modify(|w| w.set_en(false));
-        Ok(())
+        for i in 0..8 {
+            regs.se_aes_0_key(i).write_value(0);
+        }
+        result
     }
 
     /// AES-ECB encrypt (`input.len() == output.len()`, multiple of 16 bytes).

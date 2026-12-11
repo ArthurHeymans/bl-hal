@@ -228,7 +228,16 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
             0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
             0xf2, 0x00, 0x15, 0xad,
         ];
-        let sha_pass = c.sha.digest(b"abc") == Ok(NIST_SHA256_ABC);
+        // NIST FIPS 180-4 56-byte two-block padding vector
+        const NIST_SHA256_56B: [u8; 32] = [
+            0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e,
+            0x60, 0x39, 0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4,
+            0x19, 0xdb, 0x06, 0xc1,
+        ];
+        let sha_pass = c.sha.digest(b"abc") == Ok(NIST_SHA256_ABC)
+            && c.sha
+                .digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+                == Ok(NIST_SHA256_56B);
 
         const AES128_KEY: [u8; 16] = [
             0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
@@ -242,13 +251,37 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
             0x3a, 0xd7, 0x7b, 0xb4, 0x0d, 0x7a, 0x36, 0x60, 0xa8, 0x9e, 0xca, 0xf3, 0x24, 0x66,
             0xef, 0x97,
         ];
+        // NIST SP 800-38A F.2.1 CBC-AES128 block 1
+        const CBC_IV: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        const CBC_CT: [u8; 16] = [
+            0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9,
+            0x19, 0x7d,
+        ];
         let mut ct = [0u8; 16];
         let mut pt = [0u8; 16];
         let key = bl_hal::crypto::AesKey::Aes128(&AES128_KEY);
+        // Also exercise >256-byte chunked AES-CBC IV carry-over (320 bytes = 20 blocks).
+        let mut long_pt = [0u8; 320];
+        for (i, b) in long_pt.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37);
+        }
+        let mut long_ct = [0u8; 320];
+        let mut long_rt = [0u8; 320];
         let aes_pass = c.aes.encrypt_ecb(key, &AES128_PT, &mut ct).is_ok()
             && ct == AES128_CT
             && c.aes.decrypt_ecb(key, &ct, &mut pt).is_ok()
-            && pt == AES128_PT;
+            && pt == AES128_PT
+            && c.aes.encrypt_cbc(key, &CBC_IV, &AES128_PT, &mut ct).is_ok()
+            && ct == CBC_CT
+            && c.aes.encrypt_cbc(key, &CBC_IV, &long_pt, &mut long_ct).is_ok()
+            && c.aes.decrypt_cbc(key, &CBC_IV, &long_ct, &mut long_rt).is_ok()
+            && long_rt == long_pt
+            && c.aes.apply_ctr(key, &CBC_IV, &long_pt, &mut long_ct).is_ok()
+            && c.aes.apply_ctr(key, &CBC_IV, &long_ct, &mut long_rt).is_ok()
+            && long_rt == long_pt;
 
         line.clear();
         let _ = writeln!(
@@ -382,58 +415,88 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     }
 
     // 2. GPIO loopback: P10 <-> P11 and P12 <-> P13 (optional when jumpers attached)
-    // 1l. IEEE 802.15.4 2.4 GHz radio (M154 MAC + pure-Rust RF/BZ bring-up, channel 25)
+    // 1l. IEEE 802.15.4 2.4 GHz radio (M154 MAC + pure-Rust RF/BZ bring-up + ieee802154 crate)
     {
+        use byte::{TryRead as _, TryWrite as _};
+        use ieee802154::mac::{
+            Address, FooterMode, Frame, FrameContent, FrameSerDesContext, FrameType, FrameVersion,
+            Header, PanId, ShortAddress,
+        };
+
         let cfg = bl_hal::m154::Config {
             channel: bl_hal::m154::Channel::new(25).unwrap(),
             pan_id: 0xCAFE,
             short_addr: 0x6160,
             promiscuous: true,
-            csma: false,
+            csma: true,
         };
-        let mut radio = bl_hal::m154::Radio::new(p.M154, Irqs, cfg);
+        let mut radio = bl_hal::m154::Radio::new(p.M154, Irqs, cfg).unwrap();
         let cal = radio.cal_summary();
         let mut tx_ok = 0u8;
+        let mut tx_buf = [0u8; 125];
         for seq in 1u8..=5 {
-            // IEEE 802.15.4 Data frame: FCF=0x8841 (Data, PAN compression, 16-bit dst+src)
-            let frame: [u8; 18] = [
-                0x41, 0x88, seq, 0xFE, 0xCA, 0x34, 0x12, 0x60, 0x61, b'B', b'L', b'6', b'1', b'6',
-                b'-', b'1', b'5', b'4',
-            ];
-            if radio.send(&frame).await.is_ok() {
+            let frame = Frame {
+                header: Header {
+                    ie_present: false,
+                    seq_no_suppress: false,
+                    frame_type: FrameType::Data,
+                    frame_pending: false,
+                    ack_request: false,
+                    pan_id_compress: true,
+                    version: FrameVersion::Ieee802154_2006,
+                    destination: Some(Address::Short(PanId(0xCAFE), ShortAddress(0x1234))),
+                    source: Some(Address::Short(PanId(0xCAFE), ShortAddress(0x6160))),
+                    seq,
+                    auxiliary_security_header: None,
+                },
+                content: FrameContent::Data,
+                payload: b"BL616-154",
+                footer: [0, 0],
+            };
+            let mut ctx = FrameSerDesContext::no_security(FooterMode::None);
+            let len = frame.try_write(&mut tx_buf, &mut ctx).unwrap_or(0);
+            if len > 0 && radio.send(&tx_buf[..len]).await.is_ok() {
                 tx_ok += 1;
             }
             Timer::after_millis(40).await;
         }
 
-        // Listen briefly for incoming frames (e.g., SkyConnect replies or ambient 802.15.4 traffic).
+        // Continuous RX session (4-frame ISR ring buffer) for back-to-back frames on ch25.
         let deadline = Instant::now() + Duration::from_millis(1200);
         let mut rx_cnt = 0u32;
+        let mut decoded_cnt = 0u32;
         let mut last_rssi = 0i8;
         let mut last_crc = false;
-        while Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            match embassy_time::with_timeout(rem, radio.receive()).await {
-                Ok(rx) => {
-                    rx_cnt += 1;
-                    last_rssi = rx.rssi_dbm;
-                    last_crc = rx.crc_ok;
-                    if rx_cnt >= 5 {
-                        break;
+        {
+            let mut rx = radio.rx_session();
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match embassy_time::with_timeout(rem, rx.next()).await {
+                    Ok(pkt) => {
+                        rx_cnt += 1;
+                        last_rssi = pkt.rssi_dbm;
+                        last_crc = pkt.crc_ok;
+                        if Frame::try_read(pkt.mpdu(), FooterMode::None).is_ok() {
+                            decoded_cnt += 1;
+                        }
+                        if rx_cnt >= 5 {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
         let m154_pass = tx_ok == 5;
         line.clear();
         let _ = writeln!(
             line,
-            "[1l] M154 802.15.4 ch25 (vco={:02x}..{:02x} tx={}/5 rx={} rssi={}dBm crc={}): {}\r",
+            "[1l] M154 802.15.4 ch25 (vco={:02x}..{:02x} tx={}/5 rx={}(dec={}) rssi={}dBm crc={}): {}\r",
             cal.vco_freq_lo,
             cal.vco_freq_hi,
             tx_ok,
             rx_cnt,
+            decoded_cnt,
             last_rssi,
             last_crc,
             if m154_pass { "PASS" } else { "FAIL" }
