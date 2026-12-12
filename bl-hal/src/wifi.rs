@@ -1366,6 +1366,7 @@ impl<'d> Wifi<'d> {
     /// Association ID (AID) on success.
     pub fn connect_open(&mut self, ap: &ApInfo, timeout_ms: u32) -> Result<u16, Error> {
         let aid = self.auth_and_assoc(ap, None, timeout_ms)?;
+        self.last_rx_us = mtime_now_us();
         self.associated = true;
         Ok(aid)
     }
@@ -1911,8 +1912,6 @@ impl<'d> Wifi<'d> {
         if self.bssid != [0; 6] && hdr[10..16] != self.bssid {
             return None;
         }
-        self.last_rx_us = mtime_now_us();
-
         let protected = (fc1 & 0x40) != 0;
         #[cfg(feature = "wifi-net")]
         let mut authenticated = None;
@@ -1950,6 +1949,8 @@ impl<'d> Wifi<'d> {
             body
         };
 
+        // A rejected or unauthenticated frame must not keep the link alive.
+        self.last_rx_us = mtime_now_us();
         if llc_slice.len() < 8 || llc_slice[0..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
             return None;
         }
@@ -2061,11 +2062,77 @@ mod embassy_net_impl {
     use crate::interrupt::typelevel::Binding;
     use crate::pac;
 
+    /// Application-owned association policy. The callback runs synchronously
+    /// on the network task while the link is down. Use bounded join attempts,
+    /// fresh nonces for WPA2, and do not call back into the Embassy stack.
+    #[cfg(feature = "embassy")]
+    pub trait Reassociate: Send {
+        /// Attempt one association. On failure the driver backs off and retries.
+        fn rejoin(&mut self, wifi: &mut Wifi<'_>) -> Result<(), super::Error>;
+    }
+
+    #[cfg(feature = "embassy")]
+    enum Check {
+        Health,
+        Retry { delay_secs: u64 },
+    }
+
+    #[cfg(feature = "embassy")]
+    struct Recovery<'d> {
+        policy: &'d mut dyn Reassociate,
+        check: Check,
+        due: u64,
+    }
+
+    #[cfg(feature = "embassy")]
+    impl Recovery<'_> {
+        fn poll(&mut self, wifi: &mut Wifi<'_>, cx: &Context<'_>) {
+            use embassy_time_driver::{TICK_HZ, now, schedule_wake};
+            let time = now();
+            // Publish Down for at least one poll, even if an immediate join
+            // could succeed. Embassy must discard the previous DHCP lease.
+            if !wifi.associated && matches!(self.check, Check::Health) {
+                self.check = Check::Retry { delay_secs: 1 };
+                self.due = time + TICK_HZ;
+            } else if time >= self.due {
+                match self.check {
+                    Check::Health => {
+                        if !wifi.is_link_alive(3000) && !wifi.send_null_data().unwrap_or(false) {
+                            wifi.reset_link();
+                            self.check = Check::Retry { delay_secs: 1 };
+                        }
+                    }
+                    Check::Retry { delay_secs } => {
+                        self.check = if self.policy.rejoin(wifi).is_ok() && wifi.associated {
+                            // Re-poll ingress and DHCP. The join consumed RX
+                            // descriptors directly and may have masked the IRQ.
+                            cx.waker().wake_by_ref();
+                            Check::Health
+                        } else {
+                            wifi.reset_link();
+                            Check::Retry {
+                                delay_secs: (delay_secs * 2).min(32),
+                            }
+                        };
+                    }
+                }
+                let delay = match self.check {
+                    Check::Health => 3,
+                    Check::Retry { delay_secs } => delay_secs,
+                };
+                self.due = now() + delay * TICK_HZ;
+            }
+            schedule_wake(self.due, cx.waker());
+        }
+    }
+
     /// `embassy-net` [`Driver`] adapter wrapping a connected, IRQ-backed [`Wifi`] station.
     pub struct WifiNetDriver<'d> {
         wifi: Wifi<'d>,
         rx_buf: [u8; 1536],
         rx_delivered: u8,
+        #[cfg(feature = "embassy")]
+        recovery: Option<Recovery<'d>>,
     }
 
     impl<'d> WifiNetDriver<'d> {
@@ -2080,7 +2147,21 @@ mod embassy_net_impl {
                 wifi,
                 rx_buf: [0u8; 1536],
                 rx_delivered: 0,
+                #[cfg(feature = "embassy")]
+                recovery: None,
             }
+        }
+
+        /// Monitor beacon/data activity, probe a quiet AP, and retry a lost
+        /// association with a 1 to 32 second exponential backoff.
+        #[cfg(feature = "embassy")]
+        pub fn with_recovery(mut self, policy: &'d mut dyn Reassociate) -> Self {
+            self.recovery = Some(Recovery {
+                policy,
+                check: Check::Health,
+                due: embassy_time_driver::now() + 3 * embassy_time_driver::TICK_HZ,
+            });
+            self
         }
 
         /// Yield to other tasks while both TX banks are occupied. The dedicated
@@ -2173,6 +2254,9 @@ mod embassy_net_impl {
             &mut self,
             cx: &mut Context<'_>,
         ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            if !self.wifi.associated {
+                return None;
+            }
             // smoltcp polls until receive returns None. Under sustained traffic
             // let the executor drain sockets before processing another batch.
             if self.rx_delivered == 8 {
@@ -2243,6 +2327,10 @@ mod embassy_net_impl {
                 NET_WAKER.register(cx.waker());
                 let _ = self.wifi.finish_data();
             }
+            #[cfg(feature = "embassy")]
+            if let Some(recovery) = &mut self.recovery {
+                recovery.poll(&mut self.wifi, cx);
+            }
             if self.wifi.associated {
                 LinkState::Up
             } else {
@@ -2267,6 +2355,8 @@ mod embassy_net_impl {
     }
 }
 
+#[cfg(all(feature = "wifi-net", feature = "embassy"))]
+pub use embassy_net_impl::Reassociate;
 #[cfg(feature = "wifi-net")]
 pub use embassy_net_impl::{WifiNetDriver, WifiRxToken, WifiTxToken};
 

@@ -22,6 +22,44 @@ bind_interrupts!(struct Irqs {
     MAC_INT_TX_TRIGGER => bl_hal::wifi::InterruptHandler;
 });
 
+struct Station {
+    ap: ApInfo,
+    passphrase: &'static [u8],
+    trng: bl_hal::trng::Trng<'static>,
+    sha: crypto::Sha256<'static>,
+}
+
+impl Station {
+    fn join(&mut self, wifi: &mut Wifi<'_>, timeout_ms: u32) -> Result<u16, bl_hal::wifi::Error> {
+        if self.passphrase.is_empty() {
+            return wifi.connect_open(&self.ap, timeout_ms);
+        }
+        let mut nonce = [0; 32];
+        self.trng
+            .fill_bytes(&mut nonce)
+            .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
+        wifi.connect_wpa2_with_sha(
+            &self.ap,
+            self.passphrase,
+            nonce,
+            Some(&mut self.sha),
+            timeout_ms,
+        )
+    }
+}
+
+impl bl_hal::wifi::Reassociate for Station {
+    fn rejoin(&mut self, wifi: &mut Wifi<'_>) -> Result<(), bl_hal::wifi::Error> {
+        self.join(wifi, 750)?;
+        if wifi.send_null_data()? {
+            Ok(())
+        } else {
+            Err(bl_hal::wifi::Error::ConnectFailed)
+        }
+    }
+}
+
+static STATION: StaticCell<Station> = StaticCell::new();
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 // DHCP, two echo listeners, and either UDP or two stream listeners.
 static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
@@ -94,8 +132,8 @@ async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
 #[cfg(feature = "tcp-bench")]
 #[embassy_executor::task]
 async fn spare_stream(stack: embassy_net::Stack<'static>) -> ! {
-    let mut rx = [0; 8192];
-    let mut tx = [0; 8192];
+    let mut rx = [0; 4096];
+    let mut tx = [0; 4096];
     loop {
         tcp_bench(stack, &mut rx, &mut tx).await;
     }
@@ -276,10 +314,11 @@ async fn wifi_main(spawner: Spawner) {
         .unwrap_or([0x02, 0xB6, 0x16, 0x00, 0x00, 0x01]);
 
     let mut parts = crypto::split(p.SEC_ENG);
-    let mut snonce = [0u8; 32];
-    let _ = parts.trng.fill_bytes(&mut snonce);
     let mut seed_bytes = [0u8; 8];
-    let _ = parts.trng.fill_bytes(&mut seed_bytes);
+    parts
+        .trng
+        .fill_bytes(&mut seed_bytes)
+        .expect("network seed");
     let seed = u64::from_le_bytes(seed_bytes);
 
     // Quick on-silicon benchmark of SEC_ENG hardware AES-128-CCM (1472B payload)
@@ -415,20 +454,14 @@ async fn wifi_main(spawner: Spawner) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
+    let station = STATION.init(Station {
+        ap,
+        passphrase: target_pass.as_bytes(),
+        trng: parts.trng,
+        sha: parts.sha,
+    });
     let t_conn = Instant::now();
-    let conn = if target_pass.is_empty() {
-        wifi.connect_open(&ap, 5000)
-    } else {
-        wifi.connect_wpa2_with_sha(
-            &ap,
-            target_pass.as_bytes(),
-            snonce,
-            Some(&mut parts.sha),
-            5000,
-        )
-    };
-
-    match conn {
+    match station.join(&mut wifi, 5000) {
         Ok(aid) => {
             let conn_ms = t_conn.elapsed().as_millis();
             let null_ack = wifi.send_null_data().unwrap_or(false);
@@ -443,12 +476,9 @@ async fn wifi_main(spawner: Spawner) {
         }
         Err(e) => {
             line.clear();
-            let _ = writeln!(line, "Connect failed: {:?}\r", e);
+            let _ = writeln!(line, "Connect failed: {:?}, retrying after backoff\r", e);
             let _ = console.write_all(line.as_bytes()).await;
             let _ = console.flush().await;
-            loop {
-                Timer::after_secs(10).await;
-            }
         }
     }
 
@@ -458,7 +488,7 @@ async fn wifi_main(spawner: Spawner) {
         let _ = writeln!(line, "PHY {:?}\r", wifi.mode());
         let _ = console.write_all(line.as_bytes()).await;
     }
-    let driver = WifiNetDriver::new(wifi, Irqs);
+    let driver = WifiNetDriver::new(wifi, Irqs).with_recovery(station);
     #[cfg(feature = "ht")]
     let driver = driver.with_tx_irq(Irqs);
     let config = NetConfig::dhcpv4(DhcpConfig::default());
@@ -470,7 +500,7 @@ async fn wifi_main(spawner: Spawner) {
         spawner.spawn(echo_task(stack).unwrap());
     }
 
-    for _ in 0..10 {
+    loop {
         if let Some(cfg) = stack.config_v4() {
             line.clear();
             let _ = writeln!(
