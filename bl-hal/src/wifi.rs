@@ -314,6 +314,33 @@ struct TxPolicyTbl {
     powercntrlinfo: [u32; 4],
 }
 
+#[repr(align(4))]
+struct AlignedFrame<const N: usize>([u8; N]);
+
+// SAFETY: dst must point to a word-aligned, CPU-owned WRAM slot with room
+// for the entire frame. Neither the source nor the length need be aligned.
+unsafe fn write_tx_payload(dst: *mut u32, frame: &[u8]) {
+    let (words, tail) = frame.as_chunks::<4>();
+    let src = frame.as_ptr().cast::<u32>();
+    if src.is_aligned() {
+        // E907 otherwise assembles each word with four loads and six shifts/ORs.
+        for i in 0..words.len() {
+            unsafe { dst.add(i).write_volatile(src.add(i).read()) };
+        }
+    } else {
+        for (i, word) in words.iter().enumerate() {
+            unsafe { dst.add(i).write_volatile(u32::from_ne_bytes(*word)) };
+        }
+    }
+    for (i, &byte) in tail.iter().enumerate() {
+        unsafe {
+            dst.cast::<u8>()
+                .add(words.len() * 4 + i)
+                .write_volatile(byte)
+        };
+    }
+}
+
 const TX_BUF_LEN: usize = 1600;
 #[cfg(feature = "wifi-ht")]
 const DMA_TX_LEN: usize = amsdu::MPDU;
@@ -636,10 +663,24 @@ impl RxRing {
                     out[copied + i] = unsafe { src.add(i).read_volatile() };
                     i += 1;
                 }
-                while i + 4 <= take {
-                    let word = unsafe { src.add(i).cast::<u32>().read_volatile() };
-                    out[copied + i..copied + i + 4].copy_from_slice(&word.to_ne_bytes());
-                    i += 4;
+                let dst = out[copied + i..copied + take].as_mut_ptr().cast::<u32>();
+                if dst.is_aligned() {
+                    // SAFETY: the prefix aligned src, and the bounded output
+                    // slice covers exactly the remaining segment.
+                    let words = (take - i) / 4;
+                    for j in 0..words {
+                        unsafe {
+                            dst.add(j)
+                                .write(src.add(i + j * 4).cast::<u32>().read_volatile())
+                        };
+                    }
+                    i += words * 4;
+                } else {
+                    while i + 4 <= take {
+                        let word = unsafe { src.add(i).cast::<u32>().read_volatile() };
+                        out[copied + i..copied + i + 4].copy_from_slice(&word.to_ne_bytes());
+                        i += 4;
+                    }
                 }
                 while i < take {
                     out[copied + i] = unsafe { src.add(i).read_volatile() };
@@ -1130,21 +1171,10 @@ impl<'d> Wifi<'d> {
             return Err(Error::InvalidFrame);
         }
         self.wait_idle()?;
-        // Copy frame into uncached WRAM TX buffer.
-        let dst = core::ptr::with_exposed_provenance_mut::<u8>(self.tx_buf_addr as usize);
-        // wram_uncached_addr checks word alignment. The source and frame
-        // length need not be aligned, so copy the final bytes separately.
-        let (words, tail) = frame.as_chunks::<4>();
-        for (i, word) in words.iter().enumerate() {
-            unsafe {
-                dst.cast::<u32>()
-                    .add(i)
-                    .write_volatile(u32::from_ne_bytes(*word))
-            };
-        }
-        for (i, &b) in tail.iter().enumerate() {
-            unsafe { dst.add(words.len() * 4 + i).write_volatile(b) };
-        }
+        // SAFETY: wait_idle returned the slot, the length was checked above,
+        // and wram_uncached_addr checked word alignment during initialization.
+        let dst = core::ptr::with_exposed_provenance_mut(self.tx_buf_addr as usize);
+        unsafe { write_tx_payload(dst, frame) };
 
         Ok(self.kick(frame.len(), frame[4] & 1 == 0, rate_code, kind))
     }
@@ -1814,8 +1844,9 @@ impl<'d> Wifi<'d> {
         {
             return Some(n);
         }
-        let mut mpdu = [0u8; 1600];
-        let (copied, frmlen, _, _format, status) = self.poll_mpdu(&mut mpdu)?;
+        let mut storage = AlignedFrame([0u8; 1600]);
+        let mpdu = &mut storage.0;
+        let (copied, frmlen, _, _format, status) = self.poll_mpdu(mpdu)?;
         #[cfg(not(feature = "wifi-ht"))]
         let _ = status.0;
         #[cfg(feature = "wifi-ht")]

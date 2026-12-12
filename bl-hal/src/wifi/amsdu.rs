@@ -1,6 +1,6 @@
 //! Two-MSDU TX batches. One CCMP packet, one sequence number, one ACK.
 //! No TX Block Ack agreement is required for a standalone A-MSDU.
-use super::{Error, Mode, Wifi};
+use super::{AlignedFrame, Error, Mode, Wifi};
 
 const MTU: usize = 1514;
 // DA + SA + length + LLC/SNAP + IP, with alignment between subframes.
@@ -12,7 +12,7 @@ pub(super) const MPDU: usize = BODY + 26 + 8 + 8;
 pub struct TxStorage {
     first: [u8; MTU],
     held: Option<usize>,
-    encrypted: [u8; MPDU],
+    encrypted: AlignedFrame<MPDU>,
 }
 
 impl TxStorage {
@@ -20,7 +20,7 @@ impl TxStorage {
         Self {
             first: [0; MTU],
             held: None,
-            encrypted: [0; MPDU],
+            encrypted: AlignedFrame([0; MPDU]),
         }
     }
 
@@ -33,8 +33,8 @@ impl TxStorage {
     }
 
     fn single(&mut self, wifi: &mut Wifi<'_>, n: usize) -> Result<(), Error> {
-        let len = wifi.prepare_data(&self.first[..n], &mut self.encrypted)?;
-        wifi.submit(&self.encrypted[..len], super::TxKind::Single)
+        let len = wifi.prepare_data(&self.first[..n], &mut self.encrypted.0)?;
+        wifi.submit(&self.encrypted.0[..len], super::TxKind::Single)
     }
 
     fn pair(&mut self, wifi: &mut Wifi<'_>, n: usize, eth: &[u8]) -> Result<(), Error> {
@@ -55,7 +55,7 @@ impl TxStorage {
             .encrypt_data_mpdu(
                 &hdr,
                 offset + eth.len() + 8,
-                &mut self.encrypted,
+                &mut self.encrypted.0,
                 wifi.hw_aes.as_mut(),
                 |body| {
                     Self::subframe(&mut body[..first], &self.first[..n]);
@@ -64,7 +64,7 @@ impl TxStorage {
                 },
             )
             .ok_or(Error::InvalidFrame)?;
-        wifi.submit(&self.encrypted[..len], super::TxKind::Aggregate)
+        wifi.submit(&self.encrypted.0[..len], super::TxKind::Aggregate)
     }
 }
 

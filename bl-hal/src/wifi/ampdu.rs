@@ -268,15 +268,7 @@ impl Wifi<'_> {
         // in that chain references the other bank. Each slot is CAP bytes.
         unsafe {
             let dst = addr_of_mut!((*p).payload[i]).cast::<u32>();
-            let (words, tail) = frame.as_chunks::<4>();
-            for (j, word) in words.iter().enumerate() {
-                dst.add(j).write_volatile(u32::from_ne_bytes(*word));
-            }
-            for (j, &byte) in tail.iter().enumerate() {
-                dst.cast::<u8>()
-                    .add(words.len() * 4 + j)
-                    .write_volatile(byte);
-            }
+            write_tx_payload(dst, frame);
             let hd = addr_of_mut!((*p).frames[i]);
             hd.write_volatile(TxHd {
                 upatterntx: TX_HD_PATTERN,
