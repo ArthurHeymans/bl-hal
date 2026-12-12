@@ -2025,16 +2025,17 @@ impl<'d> Wifi<'d> {
         self.set_channel(channel)?;
 
         let mut stats = ScanStats::default();
-        let mut frame = [0u8; 256];
+        let mut frame = [0u8; 1600];
         let start_us = mtime_now_us();
         let dur_us = u64::from(duration_ms).saturating_mul(1000);
 
         while mtime_now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, frmlen, rssi1)) = self.poll_rx_raw(&mut frame) {
                 stats.rx_frames = stats.rx_frames.saturating_add(1);
-                if copied >= 36
-                    && (36..=1600).contains(&frmlen)
-                    && let Some(ap) = parse_beacon_or_probe_resp(&frame[..copied], channel, rssi1)
+                if copied == frmlen
+                    && copied >= 40
+                    && let Some(ap) =
+                        parse_beacon_or_probe_resp(&frame[..copied - 4], channel, rssi1)
                 {
                     if let Some(existing) = out[..stats.aps_found]
                         .iter_mut()
@@ -2042,6 +2043,10 @@ impl<'d> Wifi<'d> {
                     {
                         if ap.rssi_dbm > existing.rssi_dbm {
                             existing.rssi_dbm = ap.rssi_dbm;
+                        }
+                        if let Some(cipher) = ap.rsn_group_cipher {
+                            existing.rsn_group_cipher = Some(cipher);
+                            existing.spp_amsdu_required |= ap.spp_amsdu_required;
                         }
                         if existing.ssid_len == 0 && ap.ssid_len > 0 {
                             existing.ssid = ap.ssid;

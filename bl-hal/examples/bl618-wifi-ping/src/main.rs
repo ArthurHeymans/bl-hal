@@ -379,6 +379,11 @@ async fn wifi_main(spawner: Spawner) {
     wifi.set_data_rate(RATE_54M_OFDM);
 
     let target_ssid = option_env!("WIFI_SSID").unwrap_or("");
+    if target_ssid.is_empty() {
+        let _ = console.write_all(b"Set WIFI_SSID at build time.\r\n").await;
+        let _ = console.flush().await;
+        return;
+    }
     let target_pass = option_env!("WIFI_PASSWORD").unwrap_or("");
     // Pin repeated benchmarks to a single radio without changing the normal
     // strongest-match policy. An invalid pin must never turn into a wildcard.
@@ -416,9 +421,10 @@ async fn wifi_main(spawner: Spawner) {
                 continue;
             };
             for ap in &aps[..stats.aps_found] {
-                if !target_ssid.is_empty()
-                    && ap.ssid_str() == target_ssid
-                    && ap.rsn_group_cipher.is_some() != target_pass.is_empty()
+                // A missing RSN element can also mean a truncated beacon.
+                // Never downgrade a configured WPA2 join to open mode.
+                if ap.ssid_str() == target_ssid
+                    && (!target_pass.is_empty() || ap.rsn_group_cipher.is_none())
                     && BSSID.is_none_or(|bssid| bssid == ap.bssid)
                     && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm)
                 {
