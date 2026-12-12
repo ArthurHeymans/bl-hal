@@ -11,6 +11,8 @@ def check(board):
     with socket.create_connection((str(board), 5003), timeout=15) as sock:
         start = time.monotonic()
         sock.sendall(payload)
+        # Initiate the close here so the board can reuse its single listener.
+        sock.shutdown(socket.SHUT_WR)
         # The board only responds after it verifies the complete upload.
         first = sock.recv(1)
         turn = time.monotonic()
