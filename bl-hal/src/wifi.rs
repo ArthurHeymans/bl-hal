@@ -204,7 +204,12 @@ pub struct ScanStats {
     pub aps_found: usize,
 }
 
-const RX_BUF1_LEN: usize = 16 * 1024;
+// Leave space for descriptors and an aggregate arriving while the CPU drains RX.
+const RX_BUF1_LEN: usize = if cfg!(feature = "wifi-ht") {
+    32 * 1024
+} else {
+    16 * 1024
+};
 const RX_BUF2_LEN: usize = 4 * 1024;
 const RXDESC_SIZE: u32 = 0x9C;
 const RX_HD_OFFSET: usize = 0x14;

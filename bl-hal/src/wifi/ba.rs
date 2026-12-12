@@ -234,10 +234,10 @@ impl Window {
 }
 
 pub(super) fn capabilities(out: &mut [u8]) -> usize {
-    // HT20, disabled SM power save, 8 KiB A-MPDU, 16 us spacing,
+    // HT20, disabled SM power save, 16 KiB A-MPDU, 16 us spacing,
     // one stream, MCS 0..7, identical TX/RX sets.
     out[..28].fill(0);
-    out[..6].copy_from_slice(&[45, 26, 12, 0, 0x1c, 255]);
+    out[..6].copy_from_slice(&[45, 26, 12, 0, 0x1d, 255]);
     out[17] = 1;
     let mut end = 28;
     #[cfg(feature = "wifi-he")]
