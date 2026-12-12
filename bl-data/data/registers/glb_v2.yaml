@@ -55,6 +55,10 @@ block/Glb:
     - name: cgen_cfg3
       description: Clock generation gate 3.
       byte_offset: 0x58c
+    - name: sram_cfg3
+      description: Wireless RAM and exchange memory partition.
+      byte_offset: 0x60c
+      fieldset: SramCfg3
     - name: wifi_pll_cfg10
       description: Wi-Fi PLL USB clock divider control.
       byte_offset: 0x838
@@ -248,6 +252,13 @@ fieldset/CgenCfg2:
       description: USB 2.0 controller AHB clock gate (GLB_CGEN_S1_EXT_USB).
       bit_offset: 19
       bit_size: 1
+
+fieldset/SramCfg3:
+  fields:
+    - name: em_sel
+      description: Exchange memory allocation (0 for 0 KiB, 3 for 32 KiB, 15 for 64 KiB).
+      bit_offset: 0
+      bit_size: 4
 
 fieldset/WifiPllCfg10:
   fields:

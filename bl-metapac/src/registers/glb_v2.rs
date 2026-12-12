@@ -107,6 +107,13 @@ impl Glb {
     pub const fn cgen_cfg3(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x058cusize) as _) }
     }
+    ///Wireless RAM and exchange memory partition.
+    #[inline(always)]
+    pub const fn sram_cfg3(
+        self,
+    ) -> crate::common::Reg<regs::SramCfg3, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x060cusize) as _) }
+    }
     ///Wi-Fi PLL USB clock divider control.
     #[inline(always)]
     pub const fn wifi_pll_cfg10(
@@ -689,6 +696,28 @@ pub mod regs {
         #[inline(always)]
         fn default() -> SpiCfg0 {
             SpiCfg0(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct SramCfg3(pub u32);
+    impl SramCfg3 {
+        ///Exchange memory allocation (0 for 0 KiB, 3 for 32 KiB, 15 for 64 KiB).
+        #[inline(always)]
+        pub const fn em_sel(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x0f;
+            val as u8
+        }
+        ///Exchange memory allocation (0 for 0 KiB, 3 for 32 KiB, 15 for 64 KiB).
+        #[inline(always)]
+        pub fn set_em_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 0usize)) | (((val as u32) & 0x0f) << 0usize);
+        }
+    }
+    impl Default for SramCfg3 {
+        #[inline(always)]
+        fn default() -> SramCfg3 {
+            SramCfg3(0)
         }
     }
     ///AHB MCU software reset configuration 0.
