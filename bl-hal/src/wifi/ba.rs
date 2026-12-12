@@ -5,7 +5,10 @@ use super::{Error, RATE_6M_OFDM, Wifi, mtime_now_us, pac};
 use crate::wifi_wpa2::{CcmpSession, RxPn};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-const WINDOW: usize = 8;
+// Reserve enough room for every full-sized frame we acknowledge. Traffic on
+// the secondary TID must never consume best-effort reorder capacity.
+const BEST_EFFORT: usize = 12;
+const OTHER: usize = 4;
 // Vendor reorder timeout: 50 ms, in the same units as schedule_wake.
 const GAP_TICKS: u64 = embassy_time_driver::TICK_HZ.div_ceil(20);
 #[cfg(feature = "wifi-he")]
@@ -31,15 +34,15 @@ struct Packet {
     len: usize,
     arrived: u64,
 }
-type Payloads = [[u8; MAX_FRAME]; WINDOW];
+type Payload = [u8; MAX_FRAME];
 
 /// Caller-owned cached payload storage. Place this in a `StaticCell`, not
 /// on the E907 stack. No DMA engine accesses these authenticated frames.
-pub struct RxStorage([Payloads; 2]);
+pub struct RxStorage([Payload; BEST_EFFORT + OTHER]);
 
 impl RxStorage {
     pub const fn new() -> Self {
-        Self([[[0; MAX_FRAME]; WINDOW]; 2])
+        Self([[0; MAX_FRAME]; BEST_EFFORT + OTHER])
     }
 }
 
@@ -105,18 +108,18 @@ enum Transition {
 pub(super) struct Window {
     agreement: Option<Agreement>,
     transition: Transition,
-    slots: [Option<Packet>; WINDOW],
+    slots: [Option<Packet>; BEST_EFFORT],
     // None on the in-order path. Only buffered frames need a gap timer.
     oldest: Option<u64>,
-    data: &'static mut Payloads,
+    data: &'static mut [Payload],
 }
 
 impl Window {
-    fn new(data: &'static mut Payloads) -> Self {
+    fn new(data: &'static mut [Payload]) -> Self {
         Self {
             agreement: None,
             transition: Transition::Steady,
-            slots: [None; WINDOW],
+            slots: [None; BEST_EFFORT],
             oldest: None,
             data,
         }
@@ -167,7 +170,10 @@ impl Window {
         }
         // Pop all ready packets before taking another MPDU from the ring.
         // There can be at most size-1 packets waiting behind a hole.
-        let Some(index) = self.slots.iter().position(Option::is_none) else {
+        let Some(index) = self.slots[..self.data.len()]
+            .iter()
+            .position(Option::is_none)
+        else {
             return;
         };
         self.data[index][..frame.len()].copy_from_slice(frame);
@@ -439,7 +445,7 @@ impl Wifi<'_> {
     /// Request HT20 and WMM on the next WPA2 association. Without storage
     /// the station stays in legacy mode and never accepts Block Ack.
     pub fn with_rx_window(mut self, storage: &'static mut RxStorage) -> Self {
-        let [best_effort, other] = &mut storage.0;
+        let (best_effort, other) = storage.0.split_at_mut(BEST_EFFORT);
         self.ba = Rx(Some([Window::new(best_effort), Window::new(other)]));
         self
     }
@@ -591,9 +597,10 @@ impl Wifi<'_> {
         let token = frame[26];
         let params = u16::from_le_bytes([frame[27], frame[28]]);
         let tid = ((params >> 2) & 15) as u8;
+        let capacity = if tid == 0 { BEST_EFFORT } else { OTHER } as u16;
         let size = match params >> 6 {
-            0 => WINDOW as u16,
-            n => n.min(WINDOW as u16),
+            0 => capacity,
+            n => n.min(capacity),
         };
         let head = u16::from_le_bytes([frame[31], frame[32]]) >> 4;
         let accept = self.associated
