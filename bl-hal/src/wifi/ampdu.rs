@@ -4,7 +4,7 @@
 use super::*;
 use core::ptr::{addr_of_mut, with_exposed_provenance_mut};
 
-const N: usize = 8;
+const N: usize = 10;
 const CAP: usize = 3104;
 const MIC_FCS: usize = 12;
 const REQUESTED: u16 = 16;
@@ -238,9 +238,10 @@ impl Wifi<'_> {
         let padded = len.next_multiple_of(4) + 4;
         let sn = u16::from_le_bytes([frame[22], frame[23]]) >> 4;
         let b = &self.batch.building;
-        // Conservative duration bound: 24 KB fits in 4.8 ms at HT20 MCS7.
+        // Ten full pairs need 30,960 bytes with delimiters. Even at
+        // HT20 MCS7, 31,000 bytes take about 3.8 ms before the preamble.
         if b.count != 0
-            && (b.bytes + padded > self.batch.peer_max.min(24000)
+            && (b.bytes + padded > self.batch.peer_max.min(31_000)
                 || sn != (b.ssn + b.count as u16) & 4095)
         {
             self.flush_batch()?;
@@ -473,15 +474,22 @@ impl Wifi<'_> {
             }
             _ => 7,
         };
+        // A missing Block Ack is one failed exchange, not ten independent
+        // rate samples. Only a received bitmap gives per-MPDU feedback.
+        if !done.acked {
+            self.rate_control.observe(&done, ceiling);
+        }
         for i in 0..frames.count {
             let lost = missing & (1 << i) != 0;
-            self.rate_control.observe(
-                &Completion {
-                    acked: done.acked,
-                    retries: u8::from(lost),
-                },
-                ceiling,
-            );
+            if done.acked {
+                self.rate_control.observe(
+                    &Completion {
+                        acked: true,
+                        retries: u8::from(lost),
+                    },
+                    ceiling,
+                );
+            }
             if !lost {
                 continue;
             }

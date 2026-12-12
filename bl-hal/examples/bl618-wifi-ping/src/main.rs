@@ -40,7 +40,7 @@ async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
 
     let mut rx = [0; 16 * 1024];
     let mut tx = [0; 16 * 1024];
-    let mut buf = [0; 4096];
+    let mut buf = [0; 2 * 1460];
     loop {
         stack.wait_config_up().await;
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -72,9 +72,8 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
     let host: core::net::Ipv4Addr = env!("UDP_PEER").parse().expect("UDP_PEER IPv4");
     let peer = embassy_net::IpEndpoint::new(host.into(), 5001);
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
-    // Keep multiple datagrams ready for a single smoltcp egress batch.
-    // Keep six MPDUs queued, including when two datagrams share each MPDU.
-    const BURST: usize = if cfg!(feature = "amsdu") { 12 } else { 6 };
+    // Fill one ten-MPDU bank, including when two datagrams share each MPDU.
+    const BURST: usize = if cfg!(feature = "amsdu") { 20 } else { 10 };
     let mut tx_meta = [PacketMetadata::EMPTY; BURST];
     let mut rx = [0; SIZE * 4];
     let mut tx = [0; SIZE * BURST];
