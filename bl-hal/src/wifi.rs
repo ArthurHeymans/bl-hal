@@ -1828,18 +1828,17 @@ impl<'d> Wifi<'d> {
             return None;
         }
         // addr1 = DA, addr2 = BSSID, addr3 = SA
-        let da = &mpdu[4..10];
+        let (hdr, body) = mpdu[..mpdu_len].split_at_mut(hdr_len);
+        let da = &hdr[4..10];
         if da != self.mac && (da[0] & 1) == 0 {
             return None;
         }
-        if self.bssid != [0; 6] && mpdu[10..16] != self.bssid {
+        if self.bssid != [0; 6] && hdr[10..16] != self.bssid {
             return None;
         }
         self.last_rx_us = mtime_now_us();
 
         let protected = (fc1 & 0x40) != 0;
-        #[cfg(feature = "wifi-net")]
-        let mut decrypted = [0u8; 1600];
         #[cfg(feature = "wifi-net")]
         let mut authenticated = None;
         let llc_slice: &[u8] = if protected {
@@ -1847,16 +1846,16 @@ impl<'d> Wifi<'d> {
             {
                 let ccmp = self.ccmp.as_mut()?;
                 match ccmp.decrypt_data_mpdu(
-                    &mpdu[..mpdu_len],
+                    hdr,
+                    body,
                     #[cfg(feature = "wifi-ht")]
                     status,
-                    &mut decrypted,
                     self.hw_aes.as_mut(),
                 ) {
-                    Some((plain_len, pn)) => {
+                    Some((plain, pn)) => {
                         authenticated = Some(pn);
                         CCMP_DECRYPT_OK.fetch_add(1, Ordering::Relaxed);
-                        &decrypted[..plain_len]
+                        plain
                     }
                     None => {
                         CCMP_DECRYPT_FAIL.fetch_add(1, Ordering::Relaxed);
@@ -1873,7 +1872,7 @@ impl<'d> Wifi<'d> {
             if self.ccmp.is_some() {
                 return None;
             }
-            &mpdu[hdr_len..mpdu_len]
+            body
         };
 
         if llc_slice.len() < 8 || llc_slice[0..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
@@ -1885,7 +1884,7 @@ impl<'d> Wifi<'d> {
             return None;
         }
         out[0..6].copy_from_slice(da);
-        out[6..12].copy_from_slice(&mpdu[16..22]);
+        out[6..12].copy_from_slice(&hdr[16..22]);
         out[12..eth_len].copy_from_slice(&llc_slice[6..]);
         #[cfg(feature = "wifi-net")]
         if let Some(pn) = authenticated {
@@ -1897,9 +1896,9 @@ impl<'d> Wifi<'d> {
             #[cfg(feature = "wifi-ht")]
             if is_qos
                 && da == self.mac
-                && let Some(w) = self.ba.active(mpdu[24] & 15)
+                && let Some(w) = self.ba.active(hdr[24] & 15)
             {
-                let seq = u16::from_le_bytes([mpdu[22], mpdu[23]]) >> 4;
+                let seq = u16::from_le_bytes([hdr[22], hdr[23]]) >> 4;
                 if w.take_head(seq) {
                     session.release(pn)?;
                     ba::RELEASED.fetch_add(1, Ordering::Relaxed);

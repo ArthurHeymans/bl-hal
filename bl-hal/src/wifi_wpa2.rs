@@ -364,28 +364,24 @@ impl CcmpSession {
         Some(total_len)
     }
 
-    /// Decrypt an incoming Protected 3-address 802.11 Data MPDU (`mpdu` without FCS) into `out`
-    /// (writing the decrypted payload starting at `out[0]`), verifying MIC and PN monotonicity.
+    /// Authenticate and decrypt the protected body of a three-address MPDU
+    /// in place. The body includes the CCMP header and MIC, but not the FCS.
     ///
     /// Uses `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`, falling back to software AES-128.
-    /// Returns the plaintext length and packet number to release in sequence order.
-    pub fn decrypt_data_mpdu(
+    /// Returns the plaintext and packet number to release in sequence order.
+    pub fn decrypt_data_mpdu<'a>(
         &mut self,
-        mpdu: &[u8],
+        hdr: &[u8],
+        body: &'a mut [u8],
         #[cfg(feature = "wifi-ht")] status: crate::wifi::RxStatus,
-        out: &mut [u8],
         hw_aes: Option<&mut crate::crypto::Aes<'_>>,
-    ) -> Option<(usize, RxPn)> {
-        if mpdu.len() < 24 + 8 + 8 {
+    ) -> Option<(&'a [u8], RxPn)> {
+        let is_qos = hdr.first()? & 0x80 != 0;
+        if hdr.len() != (if is_qos { 26 } else { 24 }) {
             return None;
         }
-        let is_qos = (mpdu[0] & 0x80) != 0;
-        let hdr_len = if is_qos { 26 } else { 24 };
-        if mpdu.len() < hdr_len + 16 {
-            return None;
-        }
-
-        let ccmp = &mpdu[hdr_len..hdr_len + 8];
+        let (ccmp, rest) = body.split_first_chunk_mut::<8>()?;
+        let (payload, tag) = rest.split_last_chunk_mut::<8>()?;
         if (ccmp[3] & 0x20) == 0 {
             return None; // ExtIV must be 1 for CCMP
         }
@@ -398,11 +394,11 @@ impl CcmpSession {
             | (u64::from(ccmp[7]) << 40);
 
         let queue = if is_qos {
-            usize::from(mpdu[24] & 15)
+            usize::from(hdr[24] & 15)
         } else {
             16
         };
-        let is_group = (mpdu[4] & 1) != 0;
+        let is_group = (hdr[4] & 1) != 0;
         let key = if is_group {
             let (gtk_id, gtk) = self.gtk?;
             if key_id != gtk_id || pn <= self.rx_gtk_pn[queue] {
@@ -416,65 +412,43 @@ impl CcmpSession {
             self.pairwise
         };
 
-        let ct_len = mpdu.len() - hdr_len - 16;
-        if out.len() < ct_len {
-            return None;
-        }
-
-        let ct_start = hdr_len + 8;
-        let ct_end = ct_start + ct_len;
-        out[..ct_len].copy_from_slice(&mpdu[ct_start..ct_end]);
+        let packet = RxPn {
+            group: is_group,
+            queue,
+            pn,
+        };
 
         #[cfg(not(feature = "wifi-ht"))]
         let Pairwise::Host(key) = key;
         #[cfg(feature = "wifi-ht")]
         let key = match key {
             Pairwise::Host(key) => key,
-            #[cfg(feature = "wifi-ht")]
-            Pairwise::Nxmac => {
-                return status.pairwise_ccmp().then_some((
-                    ct_len,
-                    RxPn {
-                        group: is_group,
-                        queue,
-                        pn,
-                    },
-                ));
-            }
+            Pairwise::Nxmac => return status.pairwise_ccmp().then_some((payload, packet)),
         };
-        let priority = if is_qos { mpdu[24] & 0x0F } else { 0 };
-        let nonce = Self::build_nonce(priority, &mpdu[10..16], pn);
-        let (aad, aad_len) = Self::build_aad(&mpdu[..hdr_len], is_qos);
+        let priority = if is_qos { hdr[24] & 0x0F } else { 0 };
+        let nonce = Self::build_nonce(priority, &hdr[10..16], pn);
+        let (aad, aad_len) = Self::build_aad(hdr, is_qos);
         if let Some(aes) = hw_aes {
-            let mut tag = [0u8; 8];
-            tag.copy_from_slice(&mpdu[ct_end..ct_end + 8]);
             if !aes
-                .ccm_decrypt_128(&key, &nonce, &aad[..aad_len], &mut out[..ct_len], &tag)
+                .ccm_decrypt_128(&key, &nonce, &aad[..aad_len], payload, tag)
                 .ok()?
             {
                 return None;
             }
         } else {
-            let tag = GenericArray::from_slice(&mpdu[ct_end..ct_end + 8]);
+            let tag = GenericArray::from_slice(tag);
             let cipher = Aes128Ccm::new(GenericArray::from_slice(&key));
             cipher
                 .decrypt_in_place_detached(
                     GenericArray::from_slice(&nonce),
                     &aad[..aad_len],
-                    &mut out[..ct_len],
+                    payload,
                     tag,
                 )
                 .ok()?;
         }
 
-        Some((
-            ct_len,
-            RxPn {
-                group: is_group,
-                queue,
-                pn,
-            },
-        ))
+        Some((payload, packet))
     }
 
     // Arrival order may differ from sequence order. Only advance the replay
