@@ -93,7 +93,8 @@ async fn tcp_bench(stack: embassy_net::Stack<'_>) {
     const BLOCKS: u32 = 8192;
     // These buffers reuse the UDP benchmark's task storage.
     let mut rx = [0; 24 * 1024];
-    let mut tx = [0; 24 * 1024];
+    // One bank holds ten pairs of full-sized TCP segments over IPv4.
+    let mut tx = [0; 20 * 1460];
     let mut block = [0; 1024];
     let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
     socket.set_timeout(Some(embassy_time::Duration::from_secs(15)));
