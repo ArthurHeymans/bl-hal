@@ -32,7 +32,30 @@ def check(board):
           f'board TX {megabits / (end - turn):.3f} Mbps')
 
 
+def mixed(board):
+    """Exercise both listeners under load, without retrying refused connects."""
+    from concurrent.futures import ThreadPoolExecutor
+    import echo
+
+    def echoes():
+        for _ in range(30):
+            for size in (1, 4097, 1024 * 1024, 1472):
+                echo.check(board, size)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        background = pool.submit(echoes)
+        for _ in range(10):
+            check(board)
+        background.result()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('board', type=ipaddress.IPv4Address)
-    check(parser.parse_args().board)
+    parser.add_argument('--mixed', action='store_true',
+                        help='run 10 transfers alongside 120 TCP echoes; requires tcp-echo')
+    args = parser.parse_args()
+    if args.mixed:
+        mixed(args.board)
+    else:
+        check(args.board)

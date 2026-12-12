@@ -23,8 +23,8 @@ bind_interrupts!(struct Irqs {
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
-// DHCP, UDP benchmark, and two TCP listeners.
-static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+// DHCP, two echo listeners, and either UDP or two stream listeners.
+static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
 
 #[cfg(feature = "profile")]
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -59,8 +59,14 @@ async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
     use embassy_net::tcp::TcpSocket;
     use embassy_time::Duration;
 
-    let mut rx = [0; 16 * 1024];
-    let mut tx = [0; 16 * 1024];
+    // Budget 16 KiB across both tasks for the spare stream listener.
+    const CAPACITY: usize = if cfg!(feature = "tcp-bench") {
+        12 * 1024
+    } else {
+        16 * 1024
+    };
+    let mut rx = [0; CAPACITY];
+    let mut tx = [0; CAPACITY];
     let mut buf = [0; 1460];
     loop {
         stack.wait_config_up().await;
@@ -83,20 +89,28 @@ async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
     }
 }
 
+// A new SYN can arrive in the same ingress poll as the previous FIN ACK.
+// Keep a second socket listening until the primary can accept again.
+#[cfg(feature = "tcp-bench")]
+#[embassy_executor::task]
+async fn spare_stream(stack: embassy_net::Stack<'static>) -> ! {
+    let mut rx = [0; 8192];
+    let mut tx = [0; 8192];
+    loop {
+        tcp_bench(stack, &mut rx, &mut tx).await;
+    }
+}
+
 // The peer times each direction separately. Require a verified upload before
 // sending the same number of bytes back, with no overlap between transfers.
 #[cfg(feature = "tcp-bench")]
-async fn tcp_bench(stack: embassy_net::Stack<'_>) {
+async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) {
     use embassy_net::tcp::TcpSocket;
     use embedded_io_async::Read as _;
 
     const BLOCKS: u32 = 8192;
-    // These buffers reuse the UDP benchmark's task storage.
-    let mut rx = [0; 24 * 1024];
-    // One bank holds ten pairs of full-sized TCP segments over IPv4.
-    let mut tx = [0; 20 * 1460];
     let mut block = [0; 1024];
-    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+    let mut socket = TcpSocket::new(stack, rx, tx);
     socket.set_timeout(Some(embassy_time::Duration::from_secs(15)));
     if socket.accept(5003).await.is_err() {
         return;
@@ -535,10 +549,18 @@ async fn wifi_main(spawner: Spawner) {
         let _ = console.flush().await;
     }
 
+    #[cfg(feature = "tcp-bench")]
+    {
+        // Reuse the UDP benchmark's storage for twenty full-size TCP segments.
+        let mut rx = [0; 24 * 1024];
+        let mut tx = [0; 20 * 1460];
+        spawner.spawn(spare_stream(stack).unwrap());
+        loop {
+            tcp_bench(stack, &mut rx, &mut tx).await;
+        }
+    }
+    #[cfg(not(feature = "tcp-bench"))]
     loop {
-        #[cfg(feature = "tcp-bench")]
-        tcp_bench(stack).await;
-        #[cfg(not(feature = "tcp-bench"))]
         Timer::after_secs(5).await;
     }
 }

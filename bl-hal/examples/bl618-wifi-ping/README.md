@@ -44,6 +44,14 @@ the first response byte and download until EOF. This includes turnaround in
 the upload time. Use only on a trusted LAN. The benchmark reuses the UDP
 benchmark's memory after its socket closes.
 
+With both TCP features enabled, run `python3 stream.py "$BOARD_IP" --mixed`
+to verify ten upload/download connections alongside 120 echo connections.
+The client does not retry refused connections. A second listener on port
+5003 accepts a new SYN while the primary waits for its last FIN ACK. The
+spare has 8 KiB per direction, so a connection that uses it can be slower.
+With both services enabled, each echo socket uses 12 KiB per direction
+instead of 16 KiB. Measure throughput without `--mixed`.
+
 ## HT20 and Wi-Fi 6
 
 Add `ht` for 802.11n or `he` for 802.11ax. Both are opt-in. For example:
