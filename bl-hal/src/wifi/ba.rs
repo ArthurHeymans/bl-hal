@@ -243,12 +243,6 @@ impl Window {
                     }
                 }
             }
-            if first.is_none() && draining {
-                if let State::Draining { next, .. } = core::mem::take(&mut self.state) {
-                    self.state = next.map_or(State::Idle, State::Active);
-                }
-                return None;
-            }
             let skip = gap.min(a.advance);
             a.head = (a.head + skip) & MASK;
             a.advance -= skip;
@@ -264,9 +258,20 @@ impl Window {
             a.advance = a.advance.saturating_sub(1);
             // An undersized caller buffer drops this MSDU, as for non-BA
             // traffic. Keep draining before taking another RX descriptor.
-            if p.len <= out.len() && session.release(p.pn).is_some() {
+            let delivered = p.len <= out.len() && session.release(p.pn).is_some();
+            if delivered {
                 out[..p.len].copy_from_slice(&self.data[index][..p.len]);
                 RELEASED.fetch_add(1, Relaxed);
+            }
+            // A paired TX can process a BAR before the next receive poll.
+            // Publish the replacement as soon as the last old slot leaves.
+            if draining && self.oldest.is_none() {
+                if let State::Draining { next, .. } = core::mem::take(&mut self.state) {
+                    self.state = next.map_or(State::Idle, State::Active);
+                }
+                return delivered.then_some(p.len);
+            }
+            if delivered {
                 return Some(p.len);
             }
         }
