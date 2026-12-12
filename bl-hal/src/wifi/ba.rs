@@ -72,14 +72,15 @@ impl Rx {
     }
     fn candidate(&mut self, tid: u8) -> Option<&mut Window> {
         let w = &mut self.0.as_mut()?[usize::from(tid != 0)];
-        let reserved = match &w.transition {
-            Transition::AwaitingKey(a) => Some(a),
-            _ => w.agreement.as_ref(),
+        let reserved = match &w.state {
+            State::Idle => None,
+            State::AwaitingKey(a) | State::Active(a) | State::Draining { old: a, .. } => Some(a),
         };
         reserved.is_none_or(|a| a.tid == tid).then_some(w)
     }
     pub(super) fn active(&mut self, tid: u8) -> Option<&mut Window> {
-        self.candidate(tid).filter(|w| w.agreement.is_some())
+        self.candidate(tid)
+            .filter(|w| matches!(w.state, State::Active(_)))
     }
     pub(super) fn pop(&mut self, session: &mut CcmpSession, out: &mut [u8]) -> Option<usize> {
         self.0
@@ -110,17 +111,33 @@ struct Agreement {
     advance: u16,
 }
 
-enum Transition {
-    Steady,
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
     // The AP may send ADDBA while EAPOL is still in progress. Do not
     // enable hardware BA until the pairwise key has been installed.
     AwaitingKey(Agreement),
-    DrainThen(Option<Agreement>),
+    Active(Agreement),
+    Draining {
+        old: Agreement,
+        next: Option<Agreement>,
+    },
+}
+
+impl State {
+    // The AP can already be using the new agreement while the old window drains.
+    fn negotiated(&self) -> Option<&Agreement> {
+        match self {
+            Self::Active(a) => Some(a),
+            Self::Draining { next, .. } => next.as_ref(),
+            Self::Idle | Self::AwaitingKey(_) => None,
+        }
+    }
 }
 
 pub(super) struct Window {
-    agreement: Option<Agreement>,
-    transition: Transition,
+    state: State,
     slots: [Option<Packet>; BEST_EFFORT],
     // None on the in-order path. Only buffered frames need a gap timer.
     oldest: Option<u64>,
@@ -130,8 +147,7 @@ pub(super) struct Window {
 impl Window {
     fn new(data: &'static mut [Payload]) -> Self {
         Self {
-            agreement: None,
-            transition: Transition::Steady,
+            state: State::Idle,
             slots: [None; BEST_EFFORT],
             oldest: None,
             data,
@@ -139,8 +155,7 @@ impl Window {
     }
 
     pub(super) fn clear(&mut self) {
-        self.agreement = None;
-        self.transition = Transition::Steady;
+        self.state = State::Idle;
         self.slots.fill(None);
         self.oldest = None;
     }
@@ -148,21 +163,21 @@ impl Window {
     // DELBA and renegotiation must deliver already acknowledged packets.
     // poll_rx_ethernet drains ready packets before taking another descriptor.
     fn replace(&mut self, next: Option<Agreement>) {
-        if self.oldest.is_none() {
-            self.agreement = next;
-            self.transition = Transition::Steady;
-        } else {
-            self.transition = Transition::DrainThen(next);
-        }
+        self.state = match core::mem::take(&mut self.state) {
+            State::Active(old) | State::Draining { old, .. } if self.oldest.is_some() => {
+                State::Draining { old, next }
+            }
+            _ => next.map_or(State::Idle, State::Active),
+        };
     }
 
     /// An authenticated frame at the head is already in the caller's
     /// Ethernet buffer. No need to round-trip it through a reorder slot.
     pub(super) fn take_head(&mut self, seq: u16) -> bool {
-        let Some(a) = &mut self.agreement else {
+        let State::Active(a) = &mut self.state else {
             return false;
         };
-        if a.head != seq || a.advance != 0 || !matches!(self.transition, Transition::Steady) {
+        if a.head != seq || a.advance != 0 {
             return false;
         }
         if self.oldest.is_some() {
@@ -173,7 +188,9 @@ impl Window {
     }
 
     pub(super) fn insert(&mut self, seq: u16, pn: RxPn, frame: &[u8]) {
-        let Some(a) = &mut self.agreement else { return };
+        let State::Active(a) = &mut self.state else {
+            return;
+        };
         let distance = seq.wrapping_sub(a.head) & MASK;
         if distance >= HALF
             || frame.len() > MAX_FRAME
@@ -205,11 +222,11 @@ impl Window {
     }
 
     pub(super) fn pop(&mut self, session: &mut CcmpSession, out: &mut [u8]) -> Option<usize> {
-        let a = self.agreement.as_mut()?;
-        if self.oldest.is_none() && a.advance == 0 && matches!(self.transition, Transition::Steady)
-        {
-            return None;
-        }
+        let (a, draining) = match &mut self.state {
+            State::Active(a) if self.oldest.is_some() || a.advance != 0 => (a, false),
+            State::Draining { old, .. } => (old, true),
+            _ => return None,
+        };
         let now = embassy_time_driver::now();
         loop {
             let mut first = None;
@@ -217,9 +234,7 @@ impl Window {
             for (index, slot) in self.slots[..self.data.len()].iter().enumerate() {
                 if let Some(p) = slot {
                     let d = p.seq.wrapping_sub(a.head) & MASK;
-                    if now.wrapping_sub(p.arrived) >= GAP_TICKS
-                        || matches!(self.transition, Transition::DrainThen(_))
-                    {
+                    if draining || now.wrapping_sub(p.arrived) >= GAP_TICKS {
                         a.advance = a.advance.max(d);
                     }
                     if d < gap {
@@ -228,11 +243,10 @@ impl Window {
                     }
                 }
             }
-            if first.is_none()
-                && let Transition::DrainThen(next) =
-                    core::mem::replace(&mut self.transition, Transition::Steady)
-            {
-                self.agreement = next;
+            if first.is_none() && draining {
+                if let State::Draining { next, .. } = core::mem::take(&mut self.state) {
+                    self.state = next.map_or(State::Idle, State::Active);
+                }
                 return None;
             }
             let skip = gap.min(a.advance);
@@ -567,7 +581,9 @@ impl Wifi<'_> {
             return;
         }
         let tid = frame[17] >> 4;
-        if let Some(a) = self.ba.active(tid).and_then(|w| w.agreement.as_mut()) {
+        if let Some(w) = self.ba.candidate(tid)
+            && let State::Active(a) = &mut w.state
+        {
             let ssn = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
             let d = ssn.wrapping_sub(a.head) & MASK;
             if d < HALF {
@@ -594,13 +610,12 @@ impl Wifi<'_> {
             && let Some(w) = self.ba.candidate(frame[27] >> 4)
         {
             w.replace(None);
-            if !self.ba.0.as_ref().is_some_and(|windows| {
-                windows.iter().any(|w| match &w.transition {
-                    Transition::Steady => w.agreement.is_some(),
-                    Transition::AwaitingKey(_) => false,
-                    Transition::DrainThen(next) => next.is_some(),
-                })
-            }) {
+            if !self
+                .ba
+                .0
+                .as_ref()
+                .is_some_and(|windows| windows.iter().any(|w| w.state.negotiated().is_some()))
+            {
                 pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(false));
             }
             return;
@@ -631,7 +646,7 @@ impl Wifi<'_> {
             && self.ccmp.is_none()
             && let Some(w) = self.ba.candidate(tid)
         {
-            w.transition = Transition::AwaitingKey(proposal);
+            w.state = State::AwaitingKey(proposal);
             return;
         }
         self.answer_addba(proposal, params & 62, frame[1] & 8 != 0);
@@ -642,10 +657,9 @@ impl Wifi<'_> {
             let Some(windows) = &mut self.ba.0 else {
                 return;
             };
-            let state = &mut windows[index].transition;
-            if matches!(state, Transition::AwaitingKey(_))
-                && let Transition::AwaitingKey(proposal) =
-                    core::mem::replace(state, Transition::Steady)
+            let state = &mut windows[index].state;
+            if matches!(state, State::AwaitingKey(_))
+                && let State::AwaitingKey(proposal) = core::mem::take(state)
                 && mtime_now_us().wrapping_sub(proposal.requested_at) < SETUP_TIMEOUT_US
             {
                 let params = (u16::from(proposal.tid) << 2) | 2;
@@ -677,8 +691,8 @@ impl Wifi<'_> {
         if accept
             && let Some(w) = self.ba.candidate(tid)
             && !w
-                .agreement
-                .as_ref()
+                .state
+                .negotiated()
                 .is_some_and(|a| retry && a.token == token)
         {
             pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(true));
