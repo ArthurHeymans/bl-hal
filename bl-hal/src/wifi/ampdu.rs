@@ -105,7 +105,7 @@ impl Building {
     }
 }
 
-struct Flight {
+pub(super) struct Flight {
     pool: u32,
     frames: Building,
     start: u64,
@@ -121,7 +121,6 @@ pub(super) struct Batch {
     pub(super) aid: u16,
     attempts: u8,
     building: Building,
-    flight: Option<Flight>,
 }
 
 impl Batch {
@@ -133,9 +132,6 @@ impl Batch {
     }
     pub(super) fn reset(&mut self) {
         *self = Self::new(self.base);
-    }
-    pub(super) fn busy(&self) -> bool {
-        self.flight.is_some()
     }
     pub(super) fn can_pair(&self) -> bool {
         !matches!(self.agreement, Agreement::Active { paired: false, .. })
@@ -316,7 +312,7 @@ impl Wifi<'_> {
                 } else {
                     TxKind::Single
                 };
-                self.pending = Some(self.start_frame(buf, rate, kind)?);
+                self.ac1 = Ac1::Single(self.start_frame(buf, rate, kind)?);
                 return Ok(());
             }
             let bar = addr_of_mut!((*p).bar);
@@ -364,13 +360,10 @@ impl Wifi<'_> {
                 macctrlinfo2: EXTRA,
                 ..Default::default()
             });
-            fence_before_dma();
-            pac::WIFI.tx_ac1_head_ptr().write_value(head as u32);
-            pac::WIFI.dma_cntrl_set().write_value(0x400);
-            self.batch.flight = Some(Flight {
+            self.ac1 = Ac1::Aggregate(Flight {
                 pool: p as u32,
                 frames,
-                start: mtime_now_us(),
+                start: self.submit_ac1(head as u32),
                 rate,
             });
             self.batch.bank ^= 1;
@@ -379,11 +372,11 @@ impl Wifi<'_> {
     }
 
     pub(super) fn poll_completion(&mut self, cx: &core::task::Context<'_>) {
-        if let Some(f) = &self.batch.flight {
+        if let Ac1::Aggregate(f) = &self.ac1 {
             let p = with_exposed_provenance_mut::<Pool>(f.pool as usize);
             // Only inspect the terminal descriptor until ownership returns.
             let status = unsafe { addr_of_mut!((*p).bar.statinfo).read_volatile() };
-            if status & TX_STAT_DONE != 0 || mtime_now_us().wrapping_sub(f.start) > 150_000 {
+            if status & TX_STAT_DONE != 0 || mtime_now_us().wrapping_sub(f.start) > TX_TIMEOUT_US {
                 let _ = self.complete_batch();
             } else {
                 // A self-wake here starves the socket producer. Let it fill
@@ -439,13 +432,15 @@ impl Wifi<'_> {
     }
 
     pub(super) fn retire_batch(&mut self, retry: bool) -> Result<(), Error> {
-        let Some(Flight {
+        let owner = core::mem::take(&mut self.ac1);
+        let Ac1::Aggregate(Flight {
             pool,
             frames,
             start,
             rate,
-        }) = self.batch.flight.take()
+        }) = owner
         else {
+            self.ac1 = owner;
             return Ok(());
         };
         let p = with_exposed_provenance_mut::<Pool>(pool as usize);

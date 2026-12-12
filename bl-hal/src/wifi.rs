@@ -282,8 +282,29 @@ const DMA_TX_LEN: usize = amsdu::MPDU;
 #[cfg(not(feature = "wifi-ht"))]
 const DMA_TX_LEN: usize = TX_BUF_LEN;
 
-// The sole AC1 descriptor owns the encrypted bytes in uncached WRAM until
-// completion. Management and Embassy submissions share this interlock.
+// AC1 can own either the single descriptor or one aggregate bank. The
+// other bank remains available for staging even during a transmission.
+#[derive(Default)]
+enum Ac1 {
+    #[default]
+    Idle,
+    Single(InFlight),
+    #[cfg(feature = "wifi-ht")]
+    Aggregate(ampdu::Flight),
+}
+
+impl Ac1 {
+    fn take_single(&mut self) -> Option<InFlight> {
+        match core::mem::take(self) {
+            Self::Single(tx) => Some(tx),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
 struct InFlight {
     started: u64,
     rate: u32,
@@ -341,6 +362,7 @@ impl RateControl {
 
 const TX_HD_PATTERN: u32 = 0xCAFE_BABE;
 const TX_POL_PATTERN: u32 = 0xBADC_AB1E;
+const TX_TIMEOUT_US: u64 = 150_000;
 const TX_STAT_DONE: u32 = 0x8000_0000;
 const TX_STAT_SUCCESS: u32 = 0x0080_0000;
 
@@ -631,7 +653,7 @@ pub struct Wifi<'d> {
     rate_control: RateControl,
     #[cfg(feature = "wifi-ht")]
     batch: ampdu::Batch,
-    pending: Option<InFlight>,
+    ac1: Ac1,
     tx_hd_addr: u32,
     tx_pol_addr: u32,
     tx_buf_addr: u32,
@@ -751,7 +773,7 @@ impl<'d> Wifi<'d> {
                 unsafe { core::ptr::addr_of_mut!((*dma_base).pool).cast::<u8>() },
                 core::mem::size_of::<[ampdu::Pool; 2]>(),
             )?),
-            pending: None,
+            ac1: Ac1::Idle,
             tx_hd_addr,
             tx_pol_addr,
             tx_buf_addr,
@@ -861,7 +883,7 @@ impl<'d> Wifi<'d> {
 
     fn reset_link(&mut self) {
         // Finish hardware ownership but never retry after a disconnect.
-        if let Some(tx) = self.pending.take() {
+        if let Some(tx) = self.ac1.take_single() {
             let _ = self.wait_tx(tx.started);
         }
         #[cfg(feature = "wifi-ht")]
@@ -991,7 +1013,7 @@ impl<'d> Wifi<'d> {
 
     fn poll_mpdu(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8, u8, RxStatus)> {
         #[cfg(feature = "wifi-ht")]
-        if self.batch.busy() {
+        if matches!(self.ac1, Ac1::Aggregate(_)) {
             return self.rx1.poll_raw(out);
         }
         self.rx1.poll_raw(out).or_else(|| self.rx2.poll_raw(out))
@@ -1002,14 +1024,19 @@ impl<'d> Wifi<'d> {
     /// Returns `Ok(true)` if the hardware reported `frmSuccessfulTx` (for unicast frames, this
     /// proves the peer AP replied with an 802.11 ACK), or `Ok(false)` if retries were exhausted.
     pub fn send_raw_80211(&mut self, frame: &[u8], rate_code: u32) -> Result<bool, Error> {
+        self.drain_ac1()?;
+        let tx = self.start_frame(frame, rate_code, TxKind::Raw)?;
+        Ok(self.wait_tx(tx.started)?.acked)
+    }
+
+    fn drain_ac1(&mut self) -> Result<(), Error> {
         #[cfg(feature = "wifi-ht")]
         {
             self.flush_batch()?;
             self.complete_batch()?;
         }
         self.finish_data()?;
-        let tx = self.start_frame(frame, rate_code, TxKind::Raw)?;
-        Ok(self.wait_tx(tx.started)?.acked)
+        Ok(())
     }
 
     fn wait_idle(&self) -> Result<(), Error> {
@@ -1031,7 +1058,7 @@ impl<'d> Wifi<'d> {
             return true;
         }
         #[cfg(feature = "wifi-ht")]
-        if self.batch.busy() {
+        if matches!(self.ac1, Ac1::Aggregate(_)) {
             return false;
         }
         self.rx2.read_wr() != self.rx2.rd
@@ -1040,15 +1067,11 @@ impl<'d> Wifi<'d> {
     #[cfg(feature = "wifi-net")]
     fn submit(&mut self, frame: &[u8], kind: TxKind) -> Result<(), Error> {
         #[cfg(feature = "wifi-ht")]
-        {
-            if self.queue_mpdu(frame, kind)? {
-                return Ok(());
-            }
-            self.flush_batch()?;
-            self.complete_batch()?;
+        if self.queue_mpdu(frame, kind)? {
+            return Ok(());
         }
-        self.finish_data()?;
-        self.pending = Some(self.start_frame(frame, self.tx_rate(), kind)?);
+        self.drain_ac1()?;
+        self.ac1 = Ac1::Single(self.start_frame(frame, self.tx_rate(), kind)?);
         Ok(())
     }
 
@@ -1156,19 +1179,23 @@ impl<'d> Wifi<'d> {
             core::ptr::addr_of_mut!((*hd).mediumtimeused).write_volatile(0);
         }
 
-        fence_before_dma();
-
-        // Trigger AC1 (BE) TX DMA head pointer.
-        pac::WIFI.tx_ac1_head_ptr().write_value(self.tx_hd_addr);
-        pac::WIFI.dma_cntrl_set().write_value(0x0000_0400);
-
         InFlight {
-            started: mtime_now_us(),
+            started: self.submit_ac1(self.tx_hd_addr),
             rate: rate_code,
             kind,
             unicast: is_unicast,
             len,
         }
+    }
+
+    /// Publish a complete descriptor chain to AC1 and start its timeout.
+    #[inline]
+    fn submit_ac1(&mut self, head: u32) -> u64 {
+        debug_assert!(matches!(self.ac1, Ac1::Idle));
+        fence_before_dma();
+        pac::WIFI.tx_ac1_head_ptr().write_value(head);
+        pac::WIFI.dma_cntrl_set().write_value(0x0000_0400);
+        mtime_now_us()
     }
 
     fn wait_tx(&mut self, tx_start: u64) -> Result<Completion, Error> {
@@ -1187,7 +1214,7 @@ impl<'d> Wifi<'d> {
                     retries: (stat >> 8) as u8, // NUM_MPDU_RETRIES
                 });
             }
-            if mtime_now_us().wrapping_sub(tx_start) > 150_000 {
+            if mtime_now_us().wrapping_sub(tx_start) > TX_TIMEOUT_US {
                 // Halt AC1 cleanly (txl_cntrl_halt_ac(1)) so DMA no longer owns tx_hd/tx_buf.
                 pac::WIFI.dma_cntrl_set().write_value(0x0002_0000);
                 let halt_start = mtime_now_us();
@@ -1643,13 +1670,8 @@ impl<'d> Wifi<'d> {
         let len = self.prepare_data(eth_frame, &mut mpdu)?;
         // Direct callers expect the ACK for this particular MPDU. Only
         // Embassy egress may defer a frame to the next aggregate.
-        #[cfg(feature = "wifi-ht")]
-        {
-            self.flush_batch()?;
-            self.complete_batch()?;
-        }
-        self.finish_data()?;
-        self.pending = Some(self.start_frame(&mpdu[..len], self.tx_rate(), TxKind::Single)?);
+        self.drain_ac1()?;
+        self.ac1 = Ac1::Single(self.start_frame(&mpdu[..len], self.tx_rate(), TxKind::Single)?);
         self.finish_data()
     }
 
@@ -1706,7 +1728,7 @@ impl<'d> Wifi<'d> {
     }
 
     fn finish_data(&mut self) -> Result<bool, Error> {
-        let Some(tx) = self.pending.take() else {
+        let Some(tx) = self.ac1.take_single() else {
             return Ok(true);
         };
         let done = self.wait_tx(tx.started)?;
@@ -1997,13 +2019,7 @@ mod embassy_net_impl {
 
         /// Unwrap and return the underlying [`Wifi`] driver.
         pub fn into_inner(mut self) -> Wifi<'d> {
-            #[cfg(feature = "wifi-ht")]
-            {
-                self.wifi.flush_held();
-                let _ = self.wifi.flush_batch();
-                let _ = self.wifi.complete_batch();
-            }
-            let _ = self.wifi.finish_data();
+            self.wifi_mut();
             self.wifi
         }
     }
