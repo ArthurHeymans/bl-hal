@@ -1845,7 +1845,12 @@ impl<'d> Wifi<'d> {
         let _ = status.0;
         #[cfg(feature = "wifi-ht")]
         if copied == frmlen && copied >= 24 && matches!(mpdu[0], 0x84 | 0xd0) {
-            self.block_ack(&mpdu[..copied - 4]);
+            let frame = &mpdu[..copied - 4];
+            if frame[0] == 0x84 {
+                self.block_ack_request(frame);
+            } else {
+                self.block_ack_action(frame);
+            }
             return self.ba.pop(self.ccmp.as_mut()?, out);
         }
         if copied < frmlen || copied < 28 {

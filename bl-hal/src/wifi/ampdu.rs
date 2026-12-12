@@ -451,7 +451,7 @@ impl Wifi<'_> {
                 continue;
             }
             if ba[0] == 0x84 {
-                self.block_ack(&ba[..len - 4]);
+                self.block_ack_request(&ba[..len - 4]);
                 continue;
             }
             // Valid immediate response, slot 8, good FCS.

@@ -535,27 +535,34 @@ impl Wifi<'_> {
         Ok(())
     }
 
-    pub(super) fn block_ack(&mut self, frame: &[u8]) {
+    // Called even while AC1 is retiring a bank. A BAR may advance an RX
+    // window, but must never enter the action-frame response path on AC1.
+    pub(super) fn block_ack_request(&mut self, frame: &[u8]) {
         if self.mode == Mode::Legacy
             || frame.len() < 20
+            || frame[0] != 0x84
             || frame[4..10] != self.mac
             || frame[10..16] != self.bssid
+            || frame[16] & 0x1e != 4
         {
             return;
         }
-        if frame[0] == 0x84 && frame[16] & 0x1e == 4 {
-            let tid = frame[17] >> 4;
-            if let Some(a) = self.ba.active(tid).and_then(|w| w.agreement.as_mut()) {
-                let ssn = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
-                let d = ssn.wrapping_sub(a.head) & MASK;
-                if d < HALF {
-                    a.advance = a.advance.max(d);
-                }
+        let tid = frame[17] >> 4;
+        if let Some(a) = self.ba.active(tid).and_then(|w| w.agreement.as_mut()) {
+            let ssn = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
+            let d = ssn.wrapping_sub(a.head) & MASK;
+            if d < HALF {
+                a.advance = a.advance.max(d);
             }
-            return;
         }
-        if frame.len() < 30
+    }
+
+    pub(super) fn block_ack_action(&mut self, frame: &[u8]) {
+        if self.mode == Mode::Legacy
+            || frame.len() < 30
             || frame[0] != 0xd0
+            || frame[4..10] != self.mac
+            || frame[10..16] != self.bssid
             || frame[1] & 0x47 != 0
             || frame[16..22] != self.bssid
             || frame[24] != 3
