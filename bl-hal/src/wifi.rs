@@ -76,6 +76,8 @@ impl Irqs {
     }
 }
 static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(feature = "embassy", feature = "wifi-net"))]
+static IDLE_PERIODS: AtomicU32 = AtomicU32::new(0);
 static CCMP_DECRYPT_OK: AtomicU32 = AtomicU32::new(0);
 static CCMP_DECRYPT_FAIL: AtomicU32 = AtomicU32::new(0);
 
@@ -83,6 +85,8 @@ static CCMP_DECRYPT_FAIL: AtomicU32 = AtomicU32::new(0);
 #[derive(Debug, Clone, Copy)]
 pub struct WifiDiag {
     pub irq_count: u32,
+    #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+    pub idle_periods: u32,
     pub ccmp_ok: u32,
     pub ccmp_fail: u32,
     #[cfg(feature = "wifi-ht")]
@@ -110,6 +114,8 @@ pub struct WifiDiag {
 pub fn diagnostics() -> WifiDiag {
     WifiDiag {
         irq_count: IRQ_COUNT.load(Ordering::Relaxed),
+        #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+        idle_periods: IDLE_PERIODS.load(Ordering::Relaxed),
         ccmp_ok: CCMP_DECRYPT_OK.load(Ordering::Relaxed),
         ccmp_fail: CCMP_DECRYPT_FAIL.load(Ordering::Relaxed),
         #[cfg(feature = "wifi-ht")]
@@ -769,6 +775,14 @@ pub struct Wifi<'d> {
     hw_aes: Option<crate::crypto::Aes<'d>>,
 }
 
+// Null Data frame control: ToDS and the station's Power Management bit.
+#[repr(u8)]
+enum StationPower {
+    Awake = 0x01,
+    #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+    BufferAtAp = 0x11,
+}
+
 impl<'d> Wifi<'d> {
     /// Power on the 2.4 GHz RF front-end, run VCO calibration, load Wi-Fi PHY + AGC microcode,
     /// and initialize the NXMAC controller in passive monitor mode on channel 1.
@@ -904,12 +918,23 @@ impl<'d> Wifi<'d> {
     /// Transmit an 802.11 Null Data frame (`fc0 = 0x48, ToDS = 1`) to the associated AP to keep
     /// the AP's station inactivity timer alive.
     pub fn send_null_data(&mut self) -> Result<bool, Error> {
+        self.send_null(StationPower::Awake)
+    }
+
+    #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+    fn wake_station(&mut self) {
+        if machw_set_state(3).is_err() || !self.send_null_data().unwrap_or(false) {
+            self.reset_link();
+        }
+    }
+
+    fn send_null(&mut self, power: StationPower) -> Result<bool, Error> {
         if !self.associated {
             return Ok(false);
         }
         let mut frame = [0u8; 24];
         frame[0] = 0x48; // Null Data (type=2, subtype=4)
-        frame[1] = 0x01; // ToDS=1
+        frame[1] = power as u8;
         frame[4..10].copy_from_slice(&self.bssid);
         frame[10..16].copy_from_slice(&self.mac);
         frame[16..22].copy_from_slice(&self.bssid);
@@ -2126,6 +2151,62 @@ mod embassy_net_impl {
         }
     }
 
+    #[cfg(feature = "embassy")]
+    enum Power {
+        AlwaysAwake,
+        AwakeUntil(u64),
+        BufferedUntil(u64),
+    }
+
+    #[cfg(feature = "embassy")]
+    impl Power {
+        fn activity(&mut self, wifi: &mut Wifi<'_>) {
+            if matches!(self, Self::BufferedUntil(_)) {
+                wifi.wake_station();
+            }
+            if !matches!(self, Self::AlwaysAwake) {
+                *self = Self::AwakeUntil(embassy_time_driver::now() + embassy_time_driver::TICK_HZ);
+            }
+        }
+
+        fn poll(&mut self, wifi: &mut Wifi<'_>, cx: &Context<'_>) -> bool {
+            use embassy_time_driver::{TICK_HZ, now, schedule_wake};
+            match *self {
+                Self::AlwaysAwake => return false,
+                Self::BufferedUntil(end) if now() >= end => {
+                    wifi.wake_station();
+                    *self = Self::AwakeUntil(now() + TICK_HZ.div_ceil(10));
+                    cx.waker().wake_by_ref();
+                }
+                Self::AwakeUntil(end) if now() >= end => {
+                    if !wifi.associated
+                        || !matches!(wifi.ac1, super::Ac1::Idle)
+                        || wifi.ingress_pending()
+                    {
+                        self.activity(wifi);
+                    } else if wifi
+                        .send_null(super::StationPower::BufferAtAp)
+                        .unwrap_or(false)
+                        && super::machw_set_state(0).is_ok()
+                    {
+                        super::IDLE_PERIODS.fetch_add(1, super::Ordering::Relaxed);
+                        *self = Self::BufferedUntil(now() + TICK_HZ.div_ceil(50));
+                    } else {
+                        // A missing ACK does not prove that the AP missed PM=1.
+                        wifi.wake_station();
+                        self.activity(wifi);
+                    }
+                }
+                _ => (),
+            }
+            match *self {
+                Self::AlwaysAwake => return false,
+                Self::BufferedUntil(end) | Self::AwakeUntil(end) => schedule_wake(end, cx.waker()),
+            }
+            matches!(self, Self::BufferedUntil(_))
+        }
+    }
+
     /// `embassy-net` [`Driver`] adapter wrapping a connected, IRQ-backed [`Wifi`] station.
     pub struct WifiNetDriver<'d> {
         wifi: Wifi<'d>,
@@ -2133,6 +2214,8 @@ mod embassy_net_impl {
         rx_delivered: u8,
         #[cfg(feature = "embassy")]
         recovery: Option<Recovery<'d>>,
+        #[cfg(feature = "embassy")]
+        power: Power,
     }
 
     impl<'d> WifiNetDriver<'d> {
@@ -2149,7 +2232,19 @@ mod embassy_net_impl {
                 rx_delivered: 0,
                 #[cfg(feature = "embassy")]
                 recovery: None,
+                #[cfg(feature = "embassy")]
+                power: Power::AlwaysAwake,
             }
+        }
+
+        /// After one second without unicast RX or local TX, ask the AP to buffer
+        /// unicast and idle NXMAC for 20 ms at a time. Stay awake for at least
+        /// 100 ms between waits. Does not power down RF or track multicast DTIM.
+        #[cfg(feature = "embassy")]
+        pub fn with_idle_power_save(mut self) -> Self {
+            self.power =
+                Power::AwakeUntil(embassy_time_driver::now() + embassy_time_driver::TICK_HZ);
+            self
         }
 
         /// Monitor beacon/data activity, probe a quiet AP, and retry a lost
@@ -2182,6 +2277,8 @@ mod embassy_net_impl {
 
         /// Access the underlying [`Wifi`] driver (for scanning, associating, etc.).
         pub fn wifi_mut(&mut self) -> &mut Wifi<'d> {
+            #[cfg(feature = "embassy")]
+            self.power.activity(&mut self.wifi);
             #[cfg(feature = "wifi-ht")]
             {
                 self.wifi.flush_held();
@@ -2257,6 +2354,10 @@ mod embassy_net_impl {
             if !self.wifi.associated {
                 return None;
             }
+            #[cfg(feature = "embassy")]
+            if matches!(self.power, Power::BufferedUntil(_)) {
+                return None;
+            }
             // smoltcp polls until receive returns None. Under sustained traffic
             // let the executor drain sockets before processing another batch.
             if self.rx_delivered == 8 {
@@ -2269,6 +2370,12 @@ mod embassy_net_impl {
             // both rings are empty.
             for _ in 0..16 {
                 if let Some(len) = self.wifi.poll_rx_ethernet(&mut self.rx_buf) {
+                    // Broadcast chatter from other stations must not keep
+                    // this station awake. A local reply still counts as TX.
+                    #[cfg(feature = "embassy")]
+                    if self.rx_buf[0] & 1 == 0 {
+                        self.power.activity(&mut self.wifi);
+                    }
                     self.rx_delivered += 1;
                     return Some((
                         WifiRxToken {
@@ -2299,6 +2406,8 @@ mod embassy_net_impl {
         }
 
         fn transmit(&mut self, _cx: &mut Context<'_>) -> Option<Self::TxToken<'_>> {
+            #[cfg(feature = "embassy")]
+            self.power.activity(&mut self.wifi);
             if !self.wifi.associated {
                 return None;
             }
@@ -2326,6 +2435,10 @@ mod embassy_net_impl {
             {
                 NET_WAKER.register(cx.waker());
                 let _ = self.wifi.finish_data();
+            }
+            #[cfg(feature = "embassy")]
+            if self.power.poll(&mut self.wifi, cx) {
+                return LinkState::Up;
             }
             #[cfg(feature = "embassy")]
             if let Some(recovery) = &mut self.recovery {

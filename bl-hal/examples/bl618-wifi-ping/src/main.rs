@@ -489,6 +489,8 @@ async fn wifi_main(spawner: Spawner) {
         let _ = console.write_all(line.as_bytes()).await;
     }
     let driver = WifiNetDriver::new(wifi, Irqs).with_recovery(station);
+    #[cfg(feature = "power-save")]
+    let driver = driver.with_idle_power_save();
     #[cfg(feature = "ht")]
     let driver = driver.with_tx_irq(Irqs);
     let config = NetConfig::dhcpv4(DhcpConfig::default());
@@ -592,5 +594,15 @@ async fn wifi_main(spawner: Spawner) {
     #[cfg(not(feature = "tcp-bench"))]
     loop {
         Timer::after_secs(5).await;
+        #[cfg(feature = "power-save")]
+        {
+            line.clear();
+            let _ = writeln!(
+                line,
+                "MAC idle periods={}\r",
+                bl_hal::wifi::diagnostics().idle_periods
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+        }
     }
 }

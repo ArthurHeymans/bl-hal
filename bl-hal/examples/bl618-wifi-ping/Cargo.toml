@@ -14,6 +14,7 @@ he = ["ht", "bl-hal/wifi-he"]
 ht = ["bl-hal/wifi-ht"]
 tcp-echo = ["embassy-net/tcp"]
 tcp-bench = ["embassy-net/tcp"]
+power-save = []
 
 [dependencies]
 bl-hal = { path = "../..", features = ["bl618", "memory-x", "wifi-net"] }

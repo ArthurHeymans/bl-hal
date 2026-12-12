@@ -48,9 +48,39 @@ With both TCP features enabled, run `python3 stream.py "$BOARD_IP" --mixed`
 to verify ten upload/download connections alongside 120 echo connections.
 The client does not retry refused connections. A second listener on port
 5003 accepts a new SYN while the primary waits for its last FIN ACK. The
-spare has 8 KiB per direction, so a connection that uses it can be slower.
+spare has 4 KiB per direction, so a connection that uses it can be slower.
 With both services enabled, each echo socket uses 12 KiB per direction
 instead of 16 KiB. Measure throughput without `--mixed`.
+
+To check for intermittent TCP stalls, run:
+
+```sh
+python3 stream.py "$BOARD_IP" --repeat 15 --max-gap-ms 100
+```
+
+This measures the longest interval between successful host reads after the
+first download byte. It excludes connection setup, upload and EOF. Host
+scheduling and the wired path can contribute to the interval. The command
+reports every transfer before checking the limit.
+
+## Association recovery and short idle periods
+
+The example retains the selected AP and credentials in the application, not
+in the HAL. `with_recovery` checks the link every three seconds. If no beacon
+or valid data arrived, the driver probes with a Null Data frame. On link loss
+it reports `Down` to Embassy, discards pending frames, then calls `Reassociate`
+with exponential backoff from one to 32 seconds. Every WPA2 attempt obtains a
+fresh nonce. The join runs synchronously on the network task. The driver does
+not preserve existing TCP sessions across a link loss.
+
+`power-save` opts into `WifiNetDriver::with_idle_power_save`. After one
+second without local TX or unicast RX the station requests AP buffering and
+idles NXMAC for 20 ms. The timer or outgoing traffic wakes it. The station
+stays awake for at least 100 ms between waits. With `tcp-bench` disabled,
+UART prints the cumulative idle count every five seconds. Test with spaced
+pings and TCP echo after DHCP. The count proves entry into MAC idle, not
+energy savings. RF clocks stay on and multicast can be missed because this
+mode does not track DTIM beacons.
 
 ## HT20 and Wi-Fi 6
 
@@ -101,7 +131,7 @@ The Block Ack bitmap determines which MPDUs to retry. The driver preserves
 the sequence and packet numbers on retry. Only Embassy egress batches data;
 `send_ethernet` still waits for the ACK for that specific frame.
 
-`amsdu` additionally enables pairing two bulk IP packets to the same MAC in
+`amsdu` enables pairing two bulk UDP datagrams to the same MAC in
 one QoS frame. Use `with_tx_storage` with a `TxStorage` in `ConstStaticCell`
 for this option. It costs about 4.5 KiB of cached RAM. Pairing is disabled
 when the Block Ack agreement disallows it. The station cannot join a network
@@ -109,8 +139,9 @@ that requires SPP A-MSDU.
 
 The HAL features are `wifi-ht` and `wifi-he`. Call `with_rx_window` before
 association with an `RxStorage` in `ConstStaticCell`. This reserves 24 KiB
-of cached RAM for two eight-frame receive windows, one for TID 0 and one
-for another TID. The example places these windows in `.wifi_bss` in cached
+of cached RAM for twelve frames on best-effort TID 0 and four frames on
+one secondary TID. Setup requests that arrive during the WPA2 handshake
+wait for installation of the pairwise key. The example places these windows in `.wifi_bss` in cached
 WRAM. Startup clears this section before enabling caches. The DMA ring uses
 a separate uncached region. HT and HE use a 32 KiB data ring and advertise
 16 KiB RX aggregates. The driver declines additional agreements. It releases
