@@ -493,7 +493,11 @@ async fn wifi_main(spawner: Spawner) {
     let driver = driver.with_idle_power_save();
     #[cfg(feature = "ht")]
     let driver = driver.with_tx_irq(Irqs);
-    let config = NetConfig::dhcpv4(DhcpConfig::default());
+    // A rejoining AP can acknowledge 802.11 frames before forwarding the
+    // first DHCP discovery. Do not spend ten seconds waiting for that offer.
+    let mut dhcp = DhcpConfig::default();
+    dhcp.retry_config.discover_timeout = core::time::Duration::from_secs(2).into();
+    let config = NetConfig::dhcpv4(dhcp);
     let (stack, runner) =
         embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
     spawner.spawn(net_task(runner).unwrap());
