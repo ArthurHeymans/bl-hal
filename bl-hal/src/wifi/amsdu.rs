@@ -105,7 +105,13 @@ impl Wifi<'_> {
             && (512..=MTU).contains(&eth.len())
             && eth[0] & 1 == 0
             && eth[6..12] == self.mac
-            && matches!(&eth[12..14], [0x08, 0] | [0x86, 0xdd]);
+            // Keep TCP segments independently retryable. Losing a pair
+            // removes two adjacent segments from the same congestion window.
+            && match &eth[12..14] {
+                [0x08, 0] => eth[23] == 17,
+                [0x86, 0xdd] => eth[20] == 17,
+                _ => false,
+            };
         let paired = if let Some(n) = buf.held.take() {
             if bulk && buf.first[..6] == eth[..6] {
                 let _ = buf.pair(self, n, eth);
