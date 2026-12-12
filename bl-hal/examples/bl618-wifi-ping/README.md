@@ -37,8 +37,8 @@ successive connections, including a 4 MiB full-duplex transfer. The rate is
 bytes echoed once divided by wall time, not the sum of both directions.
 Build with just `tcp-echo` to skip UDP, or omit both features for ping only.
 
-To measure one-way TCP, enable `tcp-bench` and run `python3 stream.py
-"$BOARD_IP"` after DHCP and any UDP run. The listener on port 5003 verifies
+To measure one-way TCP, enable `tcp-bench`. After DHCP and any UDP run,
+run `python3 stream.py "$BOARD_IP"`. The listener on port 5003 verifies
 8 MiB of numbered blocks before returning them. The host times upload until
 the first response byte and download until EOF. This includes turnaround in
 the upload time. Use only on a trusted LAN. The benchmark reuses the UDP
@@ -52,6 +52,20 @@ Add `ht` for 802.11n or `he` for 802.11ax. Both are opt-in. For example:
 cargo build --release --features he,amsdu,udp-bench,tcp-echo
 python3 peer.py "$BOARD_IP" 70
 ```
+
+For a 90 Mbps delivery check, build with `--all-features` and offer 91 Mbps
+with `peer.py`. Check delivered rates and loss in both directions. Run
+`echo.py`, `stream.py` and full-size pings on the same boot. Repeat on three
+cold boots of the same binary. A run with no RX Block Ack agreement counts
+as a failed run, even if a subsequent boot succeeds.
+
+`profile` enables `udp-bench` and measures E907 cycles spent polling the
+Embassy network runner. Divide `Runner cycles tx` by `sent` and `rx` by
+`received_in_order` to compare work per datagram. The measurements include
+interrupts and synchronous waits inside the runner, but exclude time in the
+socket task or asleep. RX includes the short end records and the 12-second
+receive window. The 32-bit cycle totals wrap after 13.42 seconds of active
+work at 320 MHz. They are not a measure of whole-system CPU utilization.
 
 On WPA2, `he` requests a single spatial stream on a 20 MHz channel. Check
 `PHY He20` on UART. The driver falls back to HT20 or legacy if the association
@@ -69,8 +83,12 @@ use the host CCMP implementation. The startup SEC_ENG timing is a self-check,
 not a measurement of HE unicast encryption.
 
 The station requests an immediate TX Block Ack agreement for TID 0. With
-an agreement, Embassy can collect up to eight MPDUs per transmission. Two
-WRAM banks allow the CPU to prepare data while the other bank transmits.
+an agreement, Embassy can collect up to ten MPDUs per transmission, subject
+to the peer's window and byte limit. Two WRAM banks allow the CPU to prepare
+data while the other bank transmits. The example binds `MAC_INT_TX_TRIGGER`
+to `wifi::InterruptHandler` and calls `with_tx_irq` for HT and HE. This lets
+the runner yield when both banks are occupied. Drivers with only the `WIFI`
+binding still use a timer to check for completion.
 The Block Ack bitmap determines which MPDUs to retry. The driver preserves
 the sequence and packet numbers on retry. Only Embassy egress batches data;
 `send_ethernet` still waits for the ACK for that specific frame.
@@ -84,7 +102,10 @@ that requires SPP A-MSDU.
 The HAL features are `wifi-ht` and `wifi-he`. Call `with_rx_window` before
 association with an `RxStorage` in `ConstStaticCell`. This reserves 24 KiB
 of cached RAM for two eight-frame receive windows, one for TID 0 and one
-for another TID. The driver declines additional agreements. It releases
+for another TID. The example places these windows in `.wifi_bss` in cached
+WRAM. Startup clears this section before enabling caches. The DMA ring uses
+a separate uncached region. HT and HE use a 32 KiB data ring and advertise
+16 KiB RX aggregates. The driver declines additional agreements. It releases
 frames in sequence order and skips unresolved gaps after 50 ms. `embassy-net`
 schedules the wakeup. Direct polling users must keep polling during gaps.
 
