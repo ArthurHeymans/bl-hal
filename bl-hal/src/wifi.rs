@@ -1710,20 +1710,20 @@ impl<'d> Wifi<'d> {
         let seq = self.next_seq_ctrl();
         hdr[22..24].copy_from_slice(&seq);
 
-        let mut plain = [0u8; TX_BUF_LEN];
-        plain[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-        let rest_len = eth_frame.len() - 12;
-        plain[6..6 + rest_len].copy_from_slice(&eth_frame[12..]);
-        let plain_len = 6 + rest_len;
+        let plain_len = eth_frame.len() - 6;
+        let write_payload = |plain: &mut [u8]| {
+            plain[..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0, 0, 0]);
+            plain[6..].copy_from_slice(&eth_frame[12..]);
+        };
 
         #[cfg(feature = "wifi-net")]
         if let Some(ref mut ccmp) = self.ccmp {
             return ccmp
-                .encrypt_data_mpdu(hdr, &plain[..plain_len], mpdu, self.hw_aes.as_mut())
+                .encrypt_data_mpdu(hdr, plain_len, mpdu, self.hw_aes.as_mut(), write_payload)
                 .ok_or(Error::InvalidFrame);
         }
         mpdu[..hdr_len].copy_from_slice(hdr);
-        mpdu[hdr_len..hdr_len + plain_len].copy_from_slice(&plain[..plain_len]);
+        write_payload(&mut mpdu[hdr_len..hdr_len + plain_len]);
         Ok(hdr_len + plain_len)
     }
 

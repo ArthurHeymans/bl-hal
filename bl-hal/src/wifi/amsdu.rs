@@ -12,7 +12,6 @@ pub(super) const MPDU: usize = BODY + 26 + 8 + 8;
 pub struct TxStorage {
     first: [u8; MTU],
     held: Option<usize>,
-    body: [u8; BODY],
     encrypted: [u8; MPDU],
 }
 
@@ -21,18 +20,16 @@ impl TxStorage {
         Self {
             first: [0; MTU],
             held: None,
-            body: [0; BODY],
             encrypted: [0; MPDU],
         }
     }
 
-    fn subframe(out: &mut [u8], eth: &[u8]) -> usize {
+    fn subframe(out: &mut [u8], eth: &[u8]) {
         let len = eth.len() + 8;
         out[..12].copy_from_slice(&eth[..12]);
         out[12..14].copy_from_slice(&((len - 14) as u16).to_be_bytes());
         out[14..20].copy_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0]);
         out[20..len].copy_from_slice(&eth[12..]);
-        len
     }
 
     fn single(&mut self, wifi: &mut Wifi<'_>, n: usize) -> Result<(), Error> {
@@ -41,10 +38,8 @@ impl TxStorage {
     }
 
     fn pair(&mut self, wifi: &mut Wifi<'_>, n: usize, eth: &[u8]) -> Result<(), Error> {
-        let first = Self::subframe(&mut self.body, &self.first[..n]);
+        let first = n + 8;
         let offset = first.next_multiple_of(4);
-        self.body[first..offset].fill(0);
-        let len = offset + Self::subframe(&mut self.body[offset..], eth);
         let mut hdr = [0; 26];
         hdr[..2].copy_from_slice(&[0x88, 1]);
         hdr[4..10].copy_from_slice(&wifi.bssid);
@@ -59,9 +54,14 @@ impl TxStorage {
             .ok_or(Error::ConnectFailed)?
             .encrypt_data_mpdu(
                 &hdr,
-                &self.body[..len],
+                offset + eth.len() + 8,
                 &mut self.encrypted,
                 wifi.hw_aes.as_mut(),
+                |body| {
+                    Self::subframe(&mut body[..first], &self.first[..n]);
+                    body[first..offset].fill(0);
+                    Self::subframe(&mut body[offset..], eth);
+                },
             )
             .ok_or(Error::InvalidFrame)?;
         wifi.submit(&self.encrypted[..len], super::TxKind::Aggregate)

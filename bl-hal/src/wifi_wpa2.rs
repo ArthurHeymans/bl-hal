@@ -284,23 +284,26 @@ impl CcmpSession {
         }
     }
 
-    /// Encrypt a 3-address 802.11 Data MPDU (`hdr` + `plaintext`) into `out` as:
-    /// `[hdr (Protected=1)] [8-byte CCMP header] [ciphertext] [8-byte MIC]`.
+    /// Build the plaintext in its final MPDU slot, then protect it in place.
+    /// NXMAC adds the MIC during transmission, so its returned length excludes it.
     ///
     /// Uses `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`, falling back to software AES-128.
     pub fn encrypt_data_mpdu(
         &mut self,
         hdr: &[u8],
-        plaintext: &[u8],
+        payload_len: usize,
         out: &mut [u8],
         hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+        write_payload: impl FnOnce(&mut [u8]),
     ) -> Option<usize> {
         let is_qos = (hdr[0] & 0x80) != 0;
         let hdr_len = if is_qos { 26 } else { 24 };
         if hdr.len() != hdr_len {
             return None;
         }
-        let total_len = hdr_len + 8 + plaintext.len() + 8;
+        let payload_start = hdr_len + 8;
+        let payload_end = payload_start + payload_len;
+        let total_len = payload_end + 8;
         if out.len() < total_len {
             return None;
         }
@@ -324,9 +327,7 @@ impl CcmpSession {
         out[hdr_len + 6] = ((pn >> 32) & 0xFF) as u8;
         out[hdr_len + 7] = ((pn >> 40) & 0xFF) as u8;
 
-        let payload_start = hdr_len + 8;
-        let payload_end = payload_start + plaintext.len();
-        out[payload_start..payload_end].copy_from_slice(plaintext);
+        write_payload(&mut out[payload_start..payload_end]);
         #[cfg(not(feature = "wifi-ht"))]
         let Pairwise::Host(tk) = &self.pairwise;
         #[cfg(feature = "wifi-ht")]

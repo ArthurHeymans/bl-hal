@@ -70,7 +70,7 @@ the sequence and packet numbers on retry. Only Embassy egress batches data;
 
 `amsdu` additionally enables pairing two bulk IP packets to the same MAC in
 one QoS frame. Use `with_tx_storage` with a `TxStorage` in `ConstStaticCell`
-for this option. It costs about 7.5 KiB of cached RAM. Pairing is disabled
+for this option. It costs about 4.5 KiB of cached RAM. Pairing is disabled
 when the Block Ack agreement disallows it. The station cannot join a network
 that requires SPP A-MSDU.
 
