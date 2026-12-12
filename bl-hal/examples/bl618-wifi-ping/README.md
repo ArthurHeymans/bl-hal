@@ -109,6 +109,15 @@ a separate uncached region. HT and HE use a 32 KiB data ring and advertise
 frames in sequence order and skips unresolved gaps after 50 ms. `embassy-net`
 schedules the wakeup. Direct polling users must keep polling during gaps.
 
+The linker describes 160 KiB of physical WRAM. The boot configuration can
+reserve part of it as exchange memory. `profile` prints `GLB SRAM_CFG3 EM_SEL`:
+`0x0`, `0x3` and `0xf` leave 160, 128 and 96 KiB respectively. The all-feature
+example uses 24,608 bytes of `.wifi_bss` and 104,096 bytes of `.wifi_ram`.
+That leaves 2,368 bytes on the 128 KiB configuration. Check these sections
+with `llvm-size -A` before growing either buffer. `Wifi::new` returns
+`InvalidDmaMemory` if the complete DMA allocation does not fit. It does not
+change the memory partition.
+
 The UDP run logs cumulative counters since boot:
 
 - `TX A-MPDU batches` counts completed aggregate transmissions. `retried`
