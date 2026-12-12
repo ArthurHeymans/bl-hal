@@ -178,6 +178,7 @@ fieldset/BssColor:
     - { name: partial, bit_offset: 9, bit_size: 1 }
 fieldset/PeerCommand:
   fields:
-    - { name: valid, bit_offset: 1, bit_size: 1 }
+    - { name: address_only, bit_offset: 1, bit_size: 1 }
+    - { name: cipher, bit_offset: 8, bit_size: 4 }
     - { name: slot, bit_offset: 16, bit_size: 8 }
     - { name: write, bit_offset: 30, bit_size: 1 }

@@ -99,6 +99,7 @@ impl Wifi<'_> {
             return false;
         };
         let bulk = self.associated
+            && self.batch.can_pair()
             && self.mode != Mode::Legacy
             && self.ccmp.is_some()
             && (512..=MTU).contains(&eth.len())

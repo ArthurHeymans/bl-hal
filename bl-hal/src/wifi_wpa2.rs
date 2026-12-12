@@ -205,10 +205,19 @@ pub fn build_rsn_ie(group_cipher: [u8; 4]) -> [u8; 22] {
     ]
 }
 
+/// Pairwise CCMP is either performed by the host or by the installed
+/// NXMAC peer slot. Never keep a second copy of the offloaded key here.
+#[derive(Clone, Copy)]
+pub(crate) enum Pairwise {
+    Host([u8; 16]),
+    #[cfg(feature = "wifi-ht")]
+    Nxmac,
+}
+
 /// Active WPA2 AES-128-CCM (CCMP) encryption/decryption session state.
 #[derive(Clone, Copy)]
 pub struct CcmpSession {
-    tk: [u8; 16],
+    pub(crate) pairwise: Pairwise,
     tx_pn: u64,
     rx_ptk_pn: [u64; 17],
     gtk: Option<(u8, [u8; 16])>,
@@ -225,9 +234,9 @@ pub(crate) struct RxPn {
 
 impl CcmpSession {
     /// Create a new CCMP session from the negotiated PTK TK and optional GTK.
-    pub fn new(tk: [u8; 16], gtk: Option<(u8, [u8; 16])>) -> Self {
+    pub fn new(pairwise: Pairwise, gtk: Option<(u8, [u8; 16])>) -> Self {
         Self {
-            tk,
+            pairwise,
             tx_pn: 0,
             rx_ptk_pn: [0; 17],
             gtk,
@@ -296,7 +305,10 @@ impl CcmpSession {
             return None;
         }
 
-        self.tx_pn = self.tx_pn.wrapping_add(1);
+        if self.tx_pn == (1 << 48) - 1 {
+            return None;
+        }
+        self.tx_pn += 1;
         let pn = self.tx_pn;
 
         out[..hdr_len].copy_from_slice(hdr);
@@ -312,18 +324,25 @@ impl CcmpSession {
         out[hdr_len + 6] = ((pn >> 32) & 0xFF) as u8;
         out[hdr_len + 7] = ((pn >> 40) & 0xFF) as u8;
 
+        let payload_start = hdr_len + 8;
+        let payload_end = payload_start + plaintext.len();
+        out[payload_start..payload_end].copy_from_slice(plaintext);
+        #[cfg(not(feature = "wifi-ht"))]
+        let Pairwise::Host(tk) = &self.pairwise;
+        #[cfg(feature = "wifi-ht")]
+        let tk = match &self.pairwise {
+            Pairwise::Host(tk) => tk,
+            #[cfg(feature = "wifi-ht")]
+            Pairwise::Nxmac => return Some(payload_end), // DMA adds the MIC
+        };
         let priority = if is_qos { hdr[24] & 0x0F } else { 0 };
         let nonce = Self::build_nonce(priority, &out[10..16], pn);
         let (aad, aad_len) = Self::build_aad(&out[..hdr_len], is_qos);
 
-        let payload_start = hdr_len + 8;
-        let payload_end = payload_start + plaintext.len();
-        out[payload_start..payload_end].copy_from_slice(plaintext);
-
         if let Some(aes) = hw_aes {
             let tag = aes
                 .ccm_encrypt_128(
-                    &self.tk,
+                    tk,
                     &nonce,
                     &aad[..aad_len],
                     &mut out[payload_start..payload_end],
@@ -331,7 +350,7 @@ impl CcmpSession {
                 .ok()?;
             out[payload_end..payload_end + 8].copy_from_slice(&tag);
         } else {
-            let cipher = Aes128Ccm::new(GenericArray::from_slice(&self.tk));
+            let cipher = Aes128Ccm::new(GenericArray::from_slice(tk));
             let tag = cipher
                 .encrypt_in_place_detached(
                     GenericArray::from_slice(&nonce),
@@ -352,6 +371,7 @@ impl CcmpSession {
     pub fn decrypt_data_mpdu(
         &mut self,
         mpdu: &[u8],
+        #[cfg(feature = "wifi-ht")] status: crate::wifi::RxStatus,
         out: &mut [u8],
         hw_aes: Option<&mut crate::crypto::Aes<'_>>,
     ) -> Option<(usize, RxPn)> {
@@ -387,12 +407,12 @@ impl CcmpSession {
             if key_id != gtk_id || pn <= self.rx_gtk_pn[queue] {
                 return None;
             }
-            gtk
+            Pairwise::Host(gtk)
         } else {
             if key_id != 0 || pn <= self.rx_ptk_pn[queue] {
                 return None;
             }
-            self.tk
+            self.pairwise
         };
 
         let ct_len = mpdu.len() - hdr_len - 16;
@@ -400,14 +420,30 @@ impl CcmpSession {
             return None;
         }
 
-        let priority = if is_qos { mpdu[24] & 0x0F } else { 0 };
-        let nonce = Self::build_nonce(priority, &mpdu[10..16], pn);
-        let (aad, aad_len) = Self::build_aad(&mpdu[..hdr_len], is_qos);
-
         let ct_start = hdr_len + 8;
         let ct_end = ct_start + ct_len;
         out[..ct_len].copy_from_slice(&mpdu[ct_start..ct_end]);
 
+        #[cfg(not(feature = "wifi-ht"))]
+        let Pairwise::Host(key) = key;
+        #[cfg(feature = "wifi-ht")]
+        let key = match key {
+            Pairwise::Host(key) => key,
+            #[cfg(feature = "wifi-ht")]
+            Pairwise::Nxmac => {
+                return status.pairwise_ccmp().then_some((
+                    ct_len,
+                    RxPn {
+                        group: is_group,
+                        queue,
+                        pn,
+                    },
+                ));
+            }
+        };
+        let priority = if is_qos { mpdu[24] & 0x0F } else { 0 };
+        let nonce = Self::build_nonce(priority, &mpdu[10..16], pn);
+        let (aad, aad_len) = Self::build_aad(&mpdu[..hdr_len], is_qos);
         if let Some(aes) = hw_aes {
             let mut tag = [0u8; 8];
             tag.copy_from_slice(&mpdu[ct_end..ct_end + 8]);

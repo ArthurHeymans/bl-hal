@@ -389,6 +389,17 @@ async fn wifi_main(spawner: Spawner) {
         let (sent, received) = bench(stack).await;
         #[cfg(feature = "ht")]
         {
+            line.clear();
+            let d = bl_hal::wifi::diagnostics();
+            let _ = writeln!(
+                line,
+                "TX A-MPDU batches={} retried={}\r",
+                d.tx_batches, d.tx_retried
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+        }
+        #[cfg(feature = "ht")]
+        {
             let d = bl_hal::wifi::diagnostics();
             line.clear();
             let _ = writeln!(

@@ -432,13 +432,22 @@ pub mod regs {
     pub struct PeerCommand(pub u32);
     impl PeerCommand {
         #[inline(always)]
-        pub const fn valid(&self) -> bool {
+        pub const fn address_only(&self) -> bool {
             let val = (self.0 >> 1usize) & 0x01;
             val != 0
         }
         #[inline(always)]
-        pub fn set_valid(&mut self, val: bool) {
+        pub fn set_address_only(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn cipher(&self) -> u8 {
+            let val = (self.0 >> 8usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_cipher(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 8usize)) | (((val as u32) & 0x0f) << 8usize);
         }
         #[inline(always)]
         pub const fn slot(&self) -> u8 {

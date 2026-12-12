@@ -308,6 +308,7 @@ pub enum Mode {
     He20 {
         color: BssColor,
         short_gi: bool,
+        ldpc: bool,
         max_mcs: HeMaxMcs,
     },
 }
@@ -339,7 +340,11 @@ pub(super) fn negotiated(ies: &[u8]) -> Mode {
                 } else {
                     HeMaxMcs::Mcs9
                 };
-                he = Some((ie[8] & 0x40 != 0, max_mcs))
+                he = Some((
+                    ie[8] & 0x40 != 0,
+                    ie[8] & 0x20 != 0 && pac::WIFI.hdm_config().read().ldpc_tx(),
+                    max_mcs,
+                ))
             }
             #[cfg(feature = "wifi-he")]
             255 if ie.len() >= 7 && ie[0] == 36 => {
@@ -358,12 +363,13 @@ pub(super) fn negotiated(ies: &[u8]) -> Mode {
         return Mode::Legacy;
     }
     #[cfg(feature = "wifi-he")]
-    if let (Some((short_gi, max_mcs)), Some(color)) = (he, operation)
+    if let (Some((short_gi, ldpc, max_mcs)), Some(color)) = (he, operation)
         && supports_he()
     {
         return Mode::He20 {
             color,
             short_gi,
+            ldpc,
             max_mcs,
         };
     }
@@ -379,6 +385,7 @@ impl Wifi<'_> {
         }
         for (id, ie) in elements(ies) {
             match id {
+                45 if ie.len() == 26 => self.batch.peer_max = (8192usize << (ie[2] & 3)) - 1,
                 221 if wmm_parameters(ie) => {
                     for ac in ie[8..].as_chunks::<4>().0 {
                         let aifsn = ac[0] & 15;
@@ -387,7 +394,7 @@ impl Wifi<'_> {
                         if ac[0] & 0x70 != 0 || aifsn < 2 || min > max {
                             continue;
                         }
-                        // AC1 always transmits a single MPDU per contention.
+                        // AC1 transmits a single PPDU per contention.
                         // Keep TXOP zero, even when the AP permits bursts.
                         let value = u32::from(aifsn) | (u32::from(ac[1]) << 4);
                         if pac::WIFI.edca_ac1().read() != value {
@@ -427,10 +434,11 @@ impl Wifi<'_> {
     // mm_sta_add -> mm_sec_machwaddr_wr: station 0, VIF 0, address-only
     // match in slot 8. This enables peer recognition for automatic BA.
     // Leave cipher selection empty: CCMP still runs on SEC_ENG.
-    pub(super) fn register_peer(&self, aid: u16, _mode: Mode) -> Result<(), Error> {
+    pub(super) fn register_peer(&mut self, aid: u16, _mode: Mode) -> Result<(), Error> {
         if !(1..=2007).contains(&aid) {
             return Err(Error::ConnectFailed);
         }
+        self.batch.aid = aid;
         if let Err(e) = Self::write_peer(Some(self.bssid)) {
             let _ = Self::write_peer(None);
             return Err(e);
@@ -465,6 +473,10 @@ impl Wifi<'_> {
     }
 
     fn write_peer(peer: Option<[u8; 6]>) -> Result<(), Error> {
+        Self::program_peer(peer, None)
+    }
+
+    pub(super) fn program_peer(peer: Option<[u8; 6]>, tk: Option<&[u8; 16]>) -> Result<(), Error> {
         Self::wait_peer_idle()?;
         let (lo, hi) = match peer {
             Some([a, b, c, d, e, f]) => (
@@ -476,15 +488,28 @@ impl Wifi<'_> {
         pac::WIFI.peer_addr_lo().write_value(lo);
         pac::WIFI.peer_addr_hi().write_value(hi);
         for i in 0..4 {
-            pac::WIFI.peer_data_lo(i).write_value(0);
+            pac::WIFI
+                .peer_data_lo(i)
+                .write_value(tk.map_or(0, |key| u32::from_le_bytes(key.as_chunks::<4>().0[i])));
             pac::WIFI.peer_data_hi(i).write_value(0);
         }
         pac::WIFI.peer_command().write(|w| {
             w.set_slot(8);
-            w.set_valid(peer.is_some());
+            // mm_sec_machwkey_wr: cipher 3, 128-bit pairwise entry.
+            if tk.is_some() {
+                w.set_cipher(3);
+            } else {
+                w.set_address_only(peer.is_some());
+            }
             w.set_write(true);
         });
-        Self::wait_peer_idle()
+        Self::wait_peer_idle()?;
+        if tk.is_some() {
+            for i in 0..4 {
+                pac::WIFI.peer_data_lo(i).write_value(0);
+            }
+        }
+        Ok(())
     }
 
     fn wait_peer_idle() -> Result<(), Error> {
@@ -524,6 +549,7 @@ impl Wifi<'_> {
         {
             return;
         }
+        self.tx_action(frame);
         if frame[25] == 2
             && frame[27] & 8 != 0
             && let Some(w) = self.ba.active(frame[27] >> 4)

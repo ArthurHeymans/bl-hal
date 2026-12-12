@@ -18,6 +18,8 @@ use crate::rf::{self, RadioClient, RadioLease};
 use crate::wifi_agcmem::AGCMEM;
 
 #[cfg(feature = "wifi-ht")]
+mod ampdu;
+#[cfg(feature = "wifi-ht")]
 mod amsdu;
 #[cfg(feature = "wifi-ht")]
 mod ba;
@@ -31,6 +33,24 @@ pub use ba::{Mode, RxStorage};
 #[cfg(feature = "wifi-he")]
 const HE_SU: u32 = 5 << 11;
 
+/// DMA status captured before returning each descriptor to NXMAC.
+#[derive(Clone, Copy)]
+pub(crate) struct RxStatus(u32);
+
+#[cfg(feature = "wifi-ht")]
+impl RxStatus {
+    pub(crate) fn pairwise_ccmp(self) -> bool {
+        // rxu_cntrl_frame_handle: successful and complete, station slot 8
+        // valid. rxu_cntrl_protected_handle: CCMP-128, not a group frame.
+        const DONE_OK: u32 = 3 << 13;
+        const VALID: u32 = 1 << 25;
+        const SLOT: u32 = 0x3ff << 15;
+        const DECRYPT: u32 = 0x7c;
+        const GROUP: u32 = 1 << 10;
+        self.0 & (DONE_OK | VALID | SLOT | DECRYPT | GROUP)
+            == (DONE_OK | VALID | (8 << 15) | (3 << 2))
+    }
+}
 static RX_WAKER: AtomicWaker = AtomicWaker::new();
 static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
 static CCMP_DECRYPT_OK: AtomicU32 = AtomicU32::new(0);
@@ -54,6 +74,10 @@ pub struct WifiDiag {
     pub he_rx: u32,
     #[cfg(feature = "wifi-ht")]
     pub he_tx: u32,
+    #[cfg(feature = "wifi-ht")]
+    pub tx_batches: u32,
+    #[cfg(feature = "wifi-ht")]
+    pub tx_retried: u32,
     pub rx1_pending: bool,
     pub rx2_pending: bool,
     pub txrx_int_status: u32,
@@ -77,6 +101,10 @@ pub fn diagnostics() -> WifiDiag {
         he_rx: ba::HE_RX.load(Ordering::Relaxed),
         #[cfg(feature = "wifi-ht")]
         he_tx: ba::HE_TX.load(Ordering::Relaxed),
+        #[cfg(feature = "wifi-ht")]
+        tx_batches: ampdu::BATCHES.load(Ordering::Relaxed),
+        #[cfg(feature = "wifi-ht")]
+        tx_retried: ampdu::RETRIED.load(Ordering::Relaxed),
         rx1_pending: pac::WIFI.rx_buf1_wr().read() != pac::WIFI.rx_buf1_rd().read(),
         rx2_pending: pac::WIFI.rx_buf2_wr().read() != pac::WIFI.rx_buf2_rd().read(),
         txrx_int_status: pac::WIFI.txrx_int_status().read(),
@@ -216,6 +244,7 @@ struct RxPbd {
 
 /// RivieraWaves NXMAC TX header descriptor (`struct tx_hd`, 68 bytes).
 #[repr(C)]
+#[derive(Default)]
 struct TxHd {
     upatterntx: u32,
     nextfrmexseq_ptr: u32,
@@ -236,6 +265,7 @@ struct TxHd {
 
 /// RivieraWaves NXMAC TX policy table (`struct tx_policy_tbl`, 52 bytes).
 #[repr(C)]
+#[derive(Default)]
 struct TxPolicyTbl {
     upatterntx: u32,
     phycntrlinfo1: u32,
@@ -263,6 +293,7 @@ struct InFlight {
 }
 #[derive(Clone, Copy)]
 enum TxKind {
+    Raw,
     Single,
     #[cfg(feature = "wifi-ht")]
     Aggregate,
@@ -367,6 +398,8 @@ struct WifiDmaMem {
     tx_hd: TxHd,
     tx_pol: TxPolicyTbl,
     tx_buf: [u8; DMA_TX_LEN],
+    #[cfg(feature = "wifi-ht")]
+    pool: [ampdu::Pool; 2],
 }
 
 struct WifiDmaCell(UnsafeCell<MaybeUninit<WifiDmaMem>>);
@@ -470,7 +503,7 @@ impl RxRing {
         self.write_rd(wr);
     }
 
-    fn poll_raw(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8, u8)> {
+    fn poll_raw(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8, u8, RxStatus)> {
         let wr = self.read_wr();
         if self.rd == wr {
             return None;
@@ -576,9 +609,10 @@ impl RxRing {
                 .cast::<u8>()
                 .read_volatile()
         } & 15;
+        let status = RxStatus(unsafe { core::ptr::addr_of!((*hd_ptr).statinfo).read_volatile() });
         self.write_rd(wrap_bit | next_rd_addr);
 
-        Some((copied, frmlen, rssi1, format))
+        Some((copied, frmlen, rssi1, format, status))
     }
 }
 
@@ -595,6 +629,8 @@ pub struct Wifi<'d> {
     amsdu: Option<&'static mut TxStorage>,
     #[cfg(feature = "wifi-ht")]
     rate_control: RateControl,
+    #[cfg(feature = "wifi-ht")]
+    batch: ampdu::Batch,
     pending: Option<InFlight>,
     tx_hd_addr: u32,
     tx_pol_addr: u32,
@@ -710,6 +746,11 @@ impl<'d> Wifi<'d> {
             amsdu: None,
             #[cfg(feature = "wifi-ht")]
             rate_control: RateControl::new(),
+            #[cfg(feature = "wifi-ht")]
+            batch: ampdu::Batch::new(wram_uncached_addr(
+                unsafe { core::ptr::addr_of_mut!((*dma_base).pool).cast::<u8>() },
+                core::mem::size_of::<[ampdu::Pool; 2]>(),
+            )?),
             pending: None,
             tx_hd_addr,
             tx_pol_addr,
@@ -825,7 +866,9 @@ impl<'d> Wifi<'d> {
         }
         #[cfg(feature = "wifi-ht")]
         {
+            let _ = self.retire_batch(false);
             self.rate_control = RateControl::new();
+            self.batch.reset();
             self.discard_held();
             self.reset_peer();
         }
@@ -943,10 +986,14 @@ impl<'d> Wifi<'d> {
     /// Returns `Some((copied_len, total_frmlen, rssi_dbm))` if a valid frame was dequeued.
     pub fn poll_rx_raw(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8)> {
         self.poll_mpdu(out)
-            .map(|(copied, len, rssi, _)| (copied, len, rssi))
+            .map(|(copied, len, rssi, _, _)| (copied, len, rssi))
     }
 
-    fn poll_mpdu(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8, u8)> {
+    fn poll_mpdu(&mut self, out: &mut [u8]) -> Option<(usize, usize, i8, u8, RxStatus)> {
+        #[cfg(feature = "wifi-ht")]
+        if self.batch.busy() {
+            return self.rx1.poll_raw(out);
+        }
         self.rx1.poll_raw(out).or_else(|| self.rx2.poll_raw(out))
     }
 
@@ -955,8 +1002,13 @@ impl<'d> Wifi<'d> {
     /// Returns `Ok(true)` if the hardware reported `frmSuccessfulTx` (for unicast frames, this
     /// proves the peer AP replied with an 802.11 ACK), or `Ok(false)` if retries were exhausted.
     pub fn send_raw_80211(&mut self, frame: &[u8], rate_code: u32) -> Result<bool, Error> {
+        #[cfg(feature = "wifi-ht")]
+        {
+            self.flush_batch()?;
+            self.complete_batch()?;
+        }
         self.finish_data()?;
-        let tx = self.start_frame(frame, rate_code, TxKind::Single)?;
+        let tx = self.start_frame(frame, rate_code, TxKind::Raw)?;
         Ok(self.wait_tx(tx.started)?.acked)
     }
 
@@ -973,7 +1025,28 @@ impl<'d> Wifi<'d> {
         Ok(())
     }
 
+    #[cfg(feature = "wifi-net")]
+    fn ingress_pending(&self) -> bool {
+        if self.rx1.read_wr() != self.rx1.rd {
+            return true;
+        }
+        #[cfg(feature = "wifi-ht")]
+        if self.batch.busy() {
+            return false;
+        }
+        self.rx2.read_wr() != self.rx2.rd
+    }
+
+    #[cfg(feature = "wifi-net")]
     fn submit(&mut self, frame: &[u8], kind: TxKind) -> Result<(), Error> {
+        #[cfg(feature = "wifi-ht")]
+        {
+            if self.queue_mpdu(frame, kind)? {
+                return Ok(());
+            }
+            self.flush_batch()?;
+            self.complete_batch()?;
+        }
         self.finish_data()?;
         self.pending = Some(self.start_frame(frame, self.tx_rate(), kind)?);
         Ok(())
@@ -986,7 +1059,7 @@ impl<'d> Wifi<'d> {
         kind: TxKind,
     ) -> Result<InFlight, Error> {
         let limit = match kind {
-            TxKind::Single => TX_BUF_LEN,
+            TxKind::Raw | TxKind::Single => TX_BUF_LEN,
             #[cfg(feature = "wifi-ht")]
             TxKind::Aggregate => DMA_TX_LEN,
         };
@@ -1013,9 +1086,7 @@ impl<'d> Wifi<'d> {
         Ok(self.kick(frame.len(), frame[4] & 1 == 0, rate_code, kind))
     }
 
-    fn kick(&mut self, len: usize, is_unicast: bool, rate_code: u32, kind: TxKind) -> InFlight {
-        // Populate TX policy table (matching txl_frame_init 2.4 GHz defaults).
-        let pol = core::ptr::with_exposed_provenance_mut::<TxPolicyTbl>(self.tx_pol_addr as usize);
+    fn tx_policy(&self, rate_code: u32, cipher: bool) -> TxPolicyTbl {
         // me_update_buffer_control_slow: antenna 0, HE-SIG-A color in 25:20.
         let phy2 = 1u32;
         #[cfg(feature = "wifi-he")]
@@ -1026,14 +1097,39 @@ impl<'d> Wifi<'d> {
             } if (rate_code >> 11) & 7 == 5 => phy2 | (u32::from(color) << 20),
             _ => phy2,
         };
+        let he = (rate_code >> 11) & 7 == 5;
+        #[cfg(feature = "wifi-he")]
+        let fec = if he && matches!(self.mode, Mode::He20 { ldpc: true, .. }) {
+            0x40
+        } else {
+            0
+        };
+        #[cfg(not(feature = "wifi-he"))]
+        let fec = 0;
+        // txl_hwdesc_config_post: 2x HE-LTF for either supported guard interval.
+        TxPolicyTbl {
+            upatterntx: TX_POL_PATTERN,
+            phycntrlinfo1: fec,
+            phycntrlinfo2: phy2,
+            maccntrlinfo1: if cipher { 8 } else { 0 },
+            maccntrlinfo2: 0xffff0704,
+            ratecntrlinfo: [rate_code, 0, 0, 0],
+            powercntrlinfo: [if he { 0x11010 } else { 0x1010 }, 0, 0, 0],
+        }
+    }
+
+    fn kick(&mut self, len: usize, is_unicast: bool, rate_code: u32, kind: TxKind) -> InFlight {
+        #[cfg(feature = "wifi-ht")]
+        let cipher = !matches!(kind, TxKind::Raw)
+            && self
+                .ccmp
+                .as_ref()
+                .is_some_and(|s| matches!(s.pairwise, crate::wifi_wpa2::Pairwise::Nxmac));
+        #[cfg(not(feature = "wifi-ht"))]
+        let cipher = false;
+        let pol = core::ptr::with_exposed_provenance_mut::<TxPolicyTbl>(self.tx_pol_addr as usize);
         unsafe {
-            core::ptr::addr_of_mut!((*pol).upatterntx).write_volatile(TX_POL_PATTERN);
-            core::ptr::addr_of_mut!((*pol).phycntrlinfo1).write_volatile(0);
-            core::ptr::addr_of_mut!((*pol).phycntrlinfo2).write_volatile(phy2);
-            core::ptr::addr_of_mut!((*pol).maccntrlinfo1).write_volatile(0);
-            core::ptr::addr_of_mut!((*pol).maccntrlinfo2).write_volatile(0xFFFF_0704);
-            core::ptr::addr_of_mut!((*pol).ratecntrlinfo).write_volatile([rate_code, 0, 0, 0]);
-            core::ptr::addr_of_mut!((*pol).powercntrlinfo).write_volatile([0x1010, 0, 0, 0]);
+            pol.write_volatile(self.tx_policy(rate_code, cipher));
         }
 
         // Normal ACK (bit 9 = 0x200) for unicast addr1, No ACK for broadcast/multicast.
@@ -1048,7 +1144,8 @@ impl<'d> Wifi<'d> {
             core::ptr::addr_of_mut!((*hd).datastartptr).write_volatile(self.tx_buf_addr);
             core::ptr::addr_of_mut!((*hd).dataendptr)
                 .write_volatile(self.tx_buf_addr + (len as u32) - 1);
-            core::ptr::addr_of_mut!((*hd).frmlen).write_volatile((len + 4) as u32);
+            core::ptr::addr_of_mut!((*hd).frmlen)
+                .write_volatile((len + 4 + if cipher { 8 } else { 0 }) as u32);
             core::ptr::addr_of_mut!((*hd).frmlifetime).write_volatile(0);
             core::ptr::addr_of_mut!((*hd).phyctrlinfo).write_volatile(0);
             core::ptr::addr_of_mut!((*hd).policyentryaddr).write_volatile(self.tx_pol_addr);
@@ -1075,7 +1172,11 @@ impl<'d> Wifi<'d> {
     }
 
     fn wait_tx(&mut self, tx_start: u64) -> Result<Completion, Error> {
-        let hd = core::ptr::with_exposed_provenance::<TxHd>(self.tx_hd_addr as usize);
+        self.wait_descriptor(self.tx_hd_addr, tx_start)
+    }
+
+    fn wait_descriptor(&self, addr: u32, tx_start: u64) -> Result<Completion, Error> {
+        let hd = core::ptr::with_exposed_provenance::<TxHd>(addr as usize);
         loop {
             let stat = unsafe { core::ptr::addr_of!((*hd).statinfo).read_volatile() };
             fence_after_dma();
@@ -1498,9 +1599,20 @@ impl<'d> Wifi<'d> {
         }
 
         // Install CCMP session keys for all subsequent Data frames.
-        self.ccmp = Some(CcmpSession::new(ptk.tk, gtk));
+        use crate::wifi_wpa2::Pairwise;
+        let pairwise = Pairwise::Host(ptk.tk);
+        #[cfg(feature = "wifi-ht")]
+        let pairwise = if self.mode != Mode::Legacy {
+            Self::program_peer(Some(self.bssid), Some(&ptk.tk))?;
+            Pairwise::Nxmac
+        } else {
+            pairwise
+        };
+        self.ccmp = Some(CcmpSession::new(pairwise, gtk));
         self.associated = true;
         self.last_rx_us = mtime_now_us();
+        #[cfg(feature = "wifi-ht")]
+        self.request_tx_ba();
         Ok(aid)
     }
 
@@ -1529,7 +1641,15 @@ impl<'d> Wifi<'d> {
     pub fn send_ethernet(&mut self, eth_frame: &[u8]) -> Result<bool, Error> {
         let mut mpdu = [0u8; TX_BUF_LEN];
         let len = self.prepare_data(eth_frame, &mut mpdu)?;
-        self.submit(&mpdu[..len], TxKind::Single)?;
+        // Direct callers expect the ACK for this particular MPDU. Only
+        // Embassy egress may defer a frame to the next aggregate.
+        #[cfg(feature = "wifi-ht")]
+        {
+            self.flush_batch()?;
+            self.complete_batch()?;
+        }
+        self.finish_data()?;
+        self.pending = Some(self.start_frame(&mpdu[..len], self.tx_rate(), TxKind::Single)?);
         self.finish_data()
     }
 
@@ -1606,7 +1726,7 @@ impl<'d> Wifi<'d> {
         }
         // An A-MSDU needs an HT-capable receiver even when short.
         let rate = match tx.kind {
-            TxKind::Single => RATE_6M_OFDM,
+            TxKind::Raw | TxKind::Single => RATE_6M_OFDM,
             #[cfg(feature = "wifi-ht")]
             TxKind::Aggregate => RATE_HT_MCS0,
         };
@@ -1633,7 +1753,9 @@ impl<'d> Wifi<'d> {
             return Some(n);
         }
         let mut mpdu = [0u8; 1600];
-        let (copied, frmlen, _, _format) = self.poll_mpdu(&mut mpdu)?;
+        let (copied, frmlen, _, _format, status) = self.poll_mpdu(&mut mpdu)?;
+        #[cfg(not(feature = "wifi-ht"))]
+        let _ = status.0;
         #[cfg(feature = "wifi-ht")]
         if copied == frmlen && copied >= 24 && matches!(mpdu[0], 0x84 | 0xd0) {
             self.block_ack(&mpdu[..copied - 4]);
@@ -1704,6 +1826,8 @@ impl<'d> Wifi<'d> {
                 let ccmp = self.ccmp.as_mut()?;
                 match ccmp.decrypt_data_mpdu(
                     &mpdu[..mpdu_len],
+                    #[cfg(feature = "wifi-ht")]
+                    status,
                     &mut decrypted,
                     self.hw_aes.as_mut(),
                 ) {
@@ -1862,7 +1986,11 @@ mod embassy_net_impl {
         /// Access the underlying [`Wifi`] driver (for scanning, associating, etc.).
         pub fn wifi_mut(&mut self) -> &mut Wifi<'d> {
             #[cfg(feature = "wifi-ht")]
-            self.wifi.flush_held();
+            {
+                self.wifi.flush_held();
+                let _ = self.wifi.flush_batch();
+                let _ = self.wifi.complete_batch();
+            }
             let _ = self.wifi.finish_data();
             &mut self.wifi
         }
@@ -1870,7 +1998,11 @@ mod embassy_net_impl {
         /// Unwrap and return the underlying [`Wifi`] driver.
         pub fn into_inner(mut self) -> Wifi<'d> {
             #[cfg(feature = "wifi-ht")]
-            self.wifi.flush_held();
+            {
+                self.wifi.flush_held();
+                let _ = self.wifi.flush_batch();
+                let _ = self.wifi.complete_batch();
+            }
             let _ = self.wifi.finish_data();
             self.wifi
         }
@@ -1953,9 +2085,7 @@ mod embassy_net_impl {
                         },
                     ));
                 }
-                if self.wifi.rx1.read_wr() == self.wifi.rx1.rd
-                    && self.wifi.rx2.read_wr() == self.wifi.rx2.rd
-                {
+                if !self.wifi.ingress_pending() {
                     break;
                 }
             }
@@ -1964,9 +2094,7 @@ mod embassy_net_impl {
             self.wifi.ba.arm(cx);
             // If the 16-frame budget was exhausted with frames still queued, schedule an immediate
             // re-poll so queued packets never stall waiting for another IRQ edge.
-            if self.wifi.rx1.read_wr() != self.wifi.rx1.rd
-                || self.wifi.rx2.read_wr() != self.wifi.rx2.rd
-            {
+            if self.wifi.ingress_pending() {
                 cx.waker().wake_by_ref();
             } else {
                 pac::WIFI.txrx_int_enable().write_value(0x8001_0000);
@@ -1988,6 +2116,10 @@ mod embassy_net_impl {
             // the tail even when no further packet arrives to trigger a retry.
             #[cfg(feature = "wifi-ht")]
             self.wifi.flush_held();
+            #[cfg(feature = "wifi-ht")]
+            let _ = self.wifi.flush_batch();
+            #[cfg(feature = "wifi-ht")]
+            self.wifi.poll_completion(cx);
             let _ = self.wifi.finish_data();
             RX_WAKER.register(cx.waker());
             if self.wifi.associated {

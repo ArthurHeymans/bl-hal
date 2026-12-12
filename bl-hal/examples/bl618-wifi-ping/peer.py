@@ -17,7 +17,7 @@ SIZE = 1472
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('board', type=ipaddress.IPv4Address)
-    parser.add_argument('mbps', type=int, nargs='?', default=20, choices=range(1, 55))
+    parser.add_argument('mbps', type=int, nargs='?', default=20, choices=range(1, 116))
     args = parser.parse_args()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(('', 5001))
