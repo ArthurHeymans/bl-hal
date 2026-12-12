@@ -43,7 +43,7 @@ Add `ht` for 802.11n or `he` for 802.11ax. Both are opt-in. For example:
 
 ```sh
 cargo build --release --features he,amsdu,udp-bench,tcp-echo
-python3 peer.py "$BOARD_IP" 32
+python3 peer.py "$BOARD_IP" 70
 ```
 
 On WPA2, `he` requests a single spatial stream on a 20 MHz channel. Check
@@ -55,14 +55,24 @@ counts to lower the rate under sustained loss and probe upward after a clean
 depending on the AP receive map. `max_mcs` is that ceiling, not a measurement
 of the instantaneous PHY rate.
 
-`amsdu` enables the optional two-packet TX path. Call `with_tx_storage` with
-a `TxStorage` in `ConstStaticCell` to use it from another Embassy application.
-It uses about 7.5 KiB of cached RAM. Two bulk unicast IP packets to the same
-MAC can share one encrypted QoS frame and one ACK. An odd tail is sent at
-the end of the Embassy egress poll. The software retry uses HT MCS0 for a
-pair and 6 Mbps OFDM for a singleton. This is A-MSDU, not TX A-MPDU: no
-transmit Block Ack agreement or per-subframe retransmission is involved.
-The station cannot join a network that requires SPP A-MSDU.
+HT/HE WPA2 installs the pairwise CCMP key in NXMAC peer slot 8. The radio
+checks each unicast MIC and encrypts the outgoing MPDUs. The driver checks
+RX status, key slot and packet numbers. Group frames and legacy links still
+use the host CCMP implementation. The startup SEC_ENG timing is a self-check,
+not a measurement of HE unicast encryption.
+
+The station requests an immediate TX Block Ack agreement for TID 0. With
+an agreement, Embassy can collect up to eight MPDUs per transmission. Two
+WRAM banks allow the CPU to prepare data while the other bank transmits.
+The Block Ack bitmap determines which MPDUs to retry. The driver preserves
+the sequence and packet numbers on retry. Only Embassy egress batches data;
+`send_ethernet` still waits for the ACK for that specific frame.
+
+`amsdu` additionally enables pairing two bulk IP packets to the same MAC in
+one QoS frame. Use `with_tx_storage` with a `TxStorage` in `ConstStaticCell`
+for this option. It costs about 7.5 KiB of cached RAM. Pairing is disabled
+when the Block Ack agreement disallows it. The station cannot join a network
+that requires SPP A-MSDU.
 
 The HAL features are `wifi-ht` and `wifi-he`. Call `with_rx_window` before
 association with an `RxStorage` in `ConstStaticCell`. This reserves 24 KiB
@@ -73,7 +83,10 @@ schedules the wakeup. Direct polling users must keep polling during gaps.
 
 The UDP run logs cumulative counters since boot:
 
+- `TX A-MPDU batches` counts completed aggregate transmissions. `retried`
+  counts MPDUs missing from the Block Ack, not UDP datagrams.
 - `accepted` counts installed receive Block Ack agreements, not active TIDs.
+  If it stays zero, report the run separately: the AP may send singletons.
 - `released` counts delivered MSDUs from those windows. `buffered` counts
   arrivals ahead of the expected sequence, `recovered` arrivals that filled
   a gap with later packets waiting.
@@ -86,4 +99,4 @@ The UDP run logs cumulative counters since boot:
 The TCP example keeps a second listener ready while the previous connection
 closes. Reopening a TCP socket does not reconnect a lost Wi-Fi association.
 This is a WPA2 station, not an access point or WPA3 supplicant. HE support
-covers single-user traffic, not trigger-based uplink or TX A-MPDU.
+covers single-user traffic, not trigger-based uplink.

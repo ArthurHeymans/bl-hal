@@ -1407,7 +1407,7 @@ impl<'d> Wifi<'d> {
 
     /// Connect to a WPA2-PSK (AES-CCMP) access point: Open Auth, Assoc with RSN IE, 4-way
     /// EAPOL-Key handshake (PBKDF2-SHA1 PMK, PRF-384 PTK, RFC 3394 GTK unwrap), and install
-    /// software AES-128-CCM CCMP keys for subsequent `send_ethernet`/`poll_rx_ethernet` frames.
+    /// CCMP keys for subsequent data frames. HT/HE stations offload pairwise CCMP to NXMAC.
     ///
     /// Pass a fresh 32-byte random `snonce` (e.g., from [`crate::trng::Trng`]).
     #[cfg(feature = "wifi-net")]

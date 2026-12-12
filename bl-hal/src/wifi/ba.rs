@@ -433,7 +433,7 @@ impl Wifi<'_> {
 
     // mm_sta_add -> mm_sec_machwaddr_wr: station 0, VIF 0, address-only
     // match in slot 8. This enables peer recognition for automatic BA.
-    // Leave cipher selection empty: CCMP still runs on SEC_ENG.
+    // Start address-only. After EAPOL M4 we install the pairwise CCMP key.
     pub(super) fn register_peer(&mut self, aid: u16, _mode: Mode) -> Result<(), Error> {
         if !(1..=2007).contains(&aid) {
             return Err(Error::ConnectFailed);
