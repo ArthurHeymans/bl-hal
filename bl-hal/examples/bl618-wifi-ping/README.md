@@ -5,6 +5,13 @@ The example scans for `WIFI_SSID`, joins the strongest match, and runs an
 An empty password selects an open network. The build embeds these settings in
 the firmware. Keep the ELF, binary and Cargo build directory private.
 
+For repeatable tests on a multi-AP network, set `WIFI_BSSID` to the selected
+radio's twelve hex digits without separators, for example `020000000001`.
+The station checks SSID and security mode as well. If the selected radio is
+absent it retries discovery rather than switching to another AP. Unset
+`WIFI_BSSID` for the strongest matching AP. UART reports the selected BSSID,
+channel and RSSI. Compare results on the same radio, not just the same SSID.
+
 ## Check UDP delivery and TCP echo
 
 Build from this directory with `WIFI_SSID` and `WIFI_PASSWORD` already in the

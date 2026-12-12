@@ -380,6 +380,22 @@ async fn wifi_main(spawner: Spawner) {
 
     let target_ssid = option_env!("WIFI_SSID").unwrap_or("");
     let target_pass = option_env!("WIFI_PASSWORD").unwrap_or("");
+    // Pin repeated benchmarks to a single radio without changing the normal
+    // strongest-match policy. An invalid pin must never turn into a wildcard.
+    const BSSID: Option<[u8; 6]> = match option_env!("WIFI_BSSID") {
+        None => None,
+        Some(value) => {
+            assert!(
+                value.len() == 12 && value.as_bytes()[0] != b'+',
+                "WIFI_BSSID: expected 12 hex digits"
+            );
+            let Ok(mac) = u64::from_str_radix(value, 16) else {
+                panic!("WIFI_BSSID: expected 12 hex digits");
+            };
+            let [_, _, a, b, c, d, e, f] = mac.to_be_bytes();
+            Some([a, b, c, d, e, f])
+        }
+    };
 
     line.clear();
     let _ = writeln!(
@@ -390,66 +406,44 @@ async fn wifi_main(spawner: Spawner) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
-    let mut aps = [ApInfo::EMPTY; 16];
-    let mut found = 0usize;
-    for ch in 1u8..=13 {
-        if found >= aps.len() {
-            break;
+    let ap = loop {
+        let mut best: Option<ApInfo> = None;
+        // Reuse the full table on each channel. A busy early channel must
+        // not prevent discovery of the selected AP on a later one.
+        let mut aps = [ApInfo::EMPTY; 16];
+        for ch in 1..=13 {
+            let Ok(stats) = wifi.scan_channel(ch, 150, &mut aps) else {
+                continue;
+            };
+            for ap in &aps[..stats.aps_found] {
+                if !target_ssid.is_empty()
+                    && ap.ssid_str() == target_ssid
+                    && ap.rsn_group_cipher.is_some() != target_pass.is_empty()
+                    && BSSID.is_none_or(|bssid| bssid == ap.bssid)
+                    && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm)
+                {
+                    best = Some(*ap);
+                }
+            }
         }
-        if let Ok(st) = wifi.scan_channel(ch, 150, &mut aps[found..]) {
-            found += st.aps_found;
+        if let Some(ap) = best {
+            break ap;
         }
-    }
-
-    let mut best: Option<ApInfo> = None;
-    for ap in &aps[..found] {
-        line.clear();
-        let _ = writeln!(
-            line,
-            "  AP ch={:2} rssi={:4}dBm rsn={} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ssid=\"{}\"\r",
-            ap.channel,
-            ap.rssi_dbm,
-            ap.rsn_group_cipher.is_some(),
-            ap.bssid[0],
-            ap.bssid[1],
-            ap.bssid[2],
-            ap.bssid[3],
-            ap.bssid[4],
-            ap.bssid[5],
-            ap.ssid_str()
-        );
-        let _ = console.write_all(line.as_bytes()).await;
-        let _ = console.flush().await;
-
-        if !target_ssid.is_empty()
-            && ap.ssid_str() == target_ssid
-            && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm)
-        {
-            best = Some(*ap);
-        }
-    }
-
-    let Some(ap) = best else {
-        line.clear();
-        let _ = writeln!(
-            line,
-            "Target SSID \"{}\" not found (pass WIFI_SSID=... WIFI_PASSWORD=... at build time).\r",
-            target_ssid
-        );
-        let _ = console.write_all(line.as_bytes()).await;
-        let _ = console.flush().await;
-        loop {
-            Timer::after_secs(10).await;
-        }
+        let _ = console
+            .write_all(b"No matching AP; retrying in 2 s\r\n")
+            .await;
+        Timer::after_secs(2).await;
     };
 
     line.clear();
     let _ = writeln!(
         line,
-        "Connecting to \"{}\" ch={} (wpa2={})...\r",
+        "Connecting to \"{}\" ch={} (wpa2={}) rssi={}dBm bssid={:02x?}\r",
         ap.ssid_str(),
         ap.channel,
-        !target_pass.is_empty()
+        !target_pass.is_empty(),
+        ap.rssi_dbm,
+        ap.bssid
     );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
