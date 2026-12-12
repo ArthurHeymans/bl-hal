@@ -2085,7 +2085,7 @@ mod embassy_net_impl {
         ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
             // smoltcp polls until receive returns None. Under sustained traffic
             // let the executor drain sockets before processing another batch.
-            if self.rx_delivered == 2 {
+            if self.rx_delivered == 8 {
                 self.rx_delivered = 0;
                 cx.waker().wake_by_ref();
                 return None;
@@ -2154,9 +2154,9 @@ mod embassy_net_impl {
             // Embassy Ethernet MTU includes the 14-byte Ethernet II header (1500 IP + 14).
             caps.max_transmission_unit = 1514;
             // smoltcp also uses this to cap the advertised TCP receive window.
-            // The 16 KiB data ring holds six full MPDUs plus descriptors and
-            // wrap slack. The single TX descriptor is recycled within a burst.
-            caps.max_burst_size = Some(6);
+            // Reserve room for descriptors and wrap slack. Doubling the HT
+            // ring lets a 16 KiB socket advertise its entire receive window.
+            caps.max_burst_size = Some(6 * super::RX_BUF1_LEN / (16 * 1024));
             caps
         }
 

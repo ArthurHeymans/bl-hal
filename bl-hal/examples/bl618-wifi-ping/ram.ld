@@ -27,8 +27,17 @@ SECTIONS {
         sbss = .;
         *(.bss .bss.* .sbss .sbss.*)
         . = ALIGN(4);
-        ebss = .;
+        ocram_bss_end = .;
     } > OCRAM
+
+    /* The startup loop zeros sbss..ebss before enabling caches. Keep the
+       CPU-only reorder storage separate from the uncached DMA region. */
+    ASSERT(ORIGIN(OCRAM) + LENGTH(OCRAM) == ORIGIN(WRAM), "noncontiguous BSS")
+    .wifi_bss (NOLOAD) : ALIGN(32) {
+        *(.wifi_bss)
+        . = ALIGN(32);
+    } > WRAM
+    ebss = SIZEOF(.wifi_bss) ? ADDR(.wifi_bss) + SIZEOF(.wifi_bss) : ocram_bss_end;
 
     .wifi_ram (NOLOAD) : ALIGN(32) {
         *(.wifi_ram .wifi_ram.*)

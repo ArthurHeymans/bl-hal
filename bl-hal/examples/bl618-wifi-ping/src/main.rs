@@ -25,9 +25,29 @@ static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 // DHCP, UDP benchmark, and two TCP listeners.
 static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
 
+#[cfg(feature = "profile")]
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[cfg(feature = "profile")]
+static NET_CYCLES: AtomicU32 = AtomicU32::new(0);
+
 #[embassy_executor::task]
 async fn net_task(mut runner: Runner<'static, WifiNetDriver<'static>>) -> ! {
-    runner.run().await
+    #[cfg(not(feature = "profile"))]
+    runner.run().await;
+    #[cfg(feature = "profile")]
+    {
+        use riscv::register::mcycle;
+        let mut run = core::pin::pin!(runner.run());
+        core::future::poll_fn(|cx| {
+            let start = mcycle::read();
+            let poll = run.as_mut().poll(cx);
+            let cycles = mcycle::read().wrapping_sub(start);
+            NET_CYCLES.fetch_add(cycles as u32, Ordering::Relaxed);
+            poll
+        })
+        .await
+    }
 }
 
 /// Keep a listener available while the previous connection waits for its
@@ -40,7 +60,7 @@ async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
 
     let mut rx = [0; 16 * 1024];
     let mut tx = [0; 16 * 1024];
-    let mut buf = [0; 2 * 1460];
+    let mut buf = [0; 1460];
     loop {
         stack.wait_config_up().await;
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -98,18 +118,20 @@ async fn tcp_bench(stack: embassy_net::Stack<'_>) {
 
 // Run peer.py on UDP_PEER before boot. Keep the destination fixed at build time.
 #[cfg(feature = "udp-bench")]
-async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
+async fn bench(stack: embassy_net::Stack<'_>) -> Bench {
     use embassy_net::udp::{PacketMetadata, UdpSocket};
     use embassy_time::{Duration, with_deadline};
 
     const SIZE: usize = 1472;
     let host: core::net::Ipv4Addr = env!("UDP_PEER").parse().expect("UDP_PEER IPv4");
     let peer = embassy_net::IpEndpoint::new(host.into(), 5001);
-    let mut rx_meta = [PacketMetadata::EMPTY; 4];
+    // Leave room for two ingress polls before the socket task runs.
+    const RX_PACKETS: usize = 16;
+    let mut rx_meta = [PacketMetadata::EMPTY; RX_PACKETS];
     // Fill one ten-MPDU bank, including when two datagrams share each MPDU.
     const BURST: usize = if cfg!(feature = "amsdu") { 20 } else { 10 };
     let mut tx_meta = [PacketMetadata::EMPTY; BURST];
-    let mut rx = [0; SIZE * 4];
+    let mut rx = [0; SIZE * RX_PACKETS];
     let mut tx = [0; SIZE * BURST];
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     socket.bind(5001).unwrap();
@@ -119,6 +141,8 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
         .await
     {}
     let mut sent = 0u32;
+    #[cfg(feature = "profile")]
+    NET_CYCLES.store(0, Ordering::Relaxed);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
         // The zeroed TX ring holds only SIZE-byte packets until the end record.
@@ -134,6 +158,8 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
     }
     socket.flush().await;
     let elapsed = start.elapsed().as_micros() as u32;
+    #[cfg(feature = "profile")]
+    let tx_cycles = NET_CYCLES.swap(0, Ordering::Relaxed);
     // Repeat the short end record in case a datagram is lost.
     let mut end = [0; 8];
     end[..4].copy_from_slice(&sent.to_be_bytes());
@@ -156,7 +182,24 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
             next = seq.saturating_add(1);
         }
     }
-    (sent, received)
+    Bench {
+        sent,
+        received,
+        #[cfg(feature = "profile")]
+        tx_cycles,
+        #[cfg(feature = "profile")]
+        rx_cycles: NET_CYCLES.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(feature = "udp-bench")]
+struct Bench {
+    sent: u32,
+    received: u32,
+    #[cfg(feature = "profile")]
+    tx_cycles: u32,
+    #[cfg(feature = "profile")]
+    rx_cycles: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -255,6 +298,8 @@ async fn wifi_main(spawner: Spawner) {
     #[cfg(feature = "ht")]
     {
         use bl_hal::wifi::RxStorage;
+        // SAFETY: ram.ld includes this zero-initialized storage in sbss..ebss.
+        #[unsafe(link_section = ".wifi_bss")]
         static WINDOW: static_cell::ConstStaticCell<RxStorage> =
             static_cell::ConstStaticCell::new(RxStorage::new());
         wifi = wifi.with_rx_window(WINDOW.take());
@@ -425,7 +470,17 @@ async fn wifi_main(spawner: Spawner) {
     #[cfg(feature = "udp-bench")]
     {
         stack.wait_config_up().await;
-        let (sent, received) = bench(stack).await;
+        let result = bench(stack).await;
+        #[cfg(feature = "profile")]
+        {
+            line.clear();
+            let _ = writeln!(
+                line,
+                "Runner cycles tx={} rx={}\r",
+                result.tx_cycles, result.rx_cycles
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+        }
         #[cfg(feature = "ht")]
         {
             line.clear();
@@ -458,7 +513,7 @@ async fn wifi_main(spawner: Spawner) {
         let _ = writeln!(
             line,
             "UDP sent={} received_in_order={} (1472B)\r",
-            sent, received
+            result.sent, result.received
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
