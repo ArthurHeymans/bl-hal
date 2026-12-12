@@ -9,6 +9,9 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 // the secondary TID must never consume best-effort reorder capacity.
 const BEST_EFFORT: usize = 12;
 const OTHER: usize = 4;
+// Match the TX ADDBA response deadline. Never install an old proposal after
+// a delayed EAPOL exchange: the AP may already have abandoned this setup.
+const SETUP_TIMEOUT_US: u64 = 500_000;
 // Vendor reorder timeout: 50 ms, in the same units as schedule_wake.
 const GAP_TICKS: u64 = embassy_time_driver::TICK_HZ.div_ceil(20);
 #[cfg(feature = "wifi-he")]
@@ -64,10 +67,11 @@ impl Rx {
     }
     fn candidate(&mut self, tid: u8) -> Option<&mut Window> {
         let w = &mut self.0.as_mut()?[usize::from(tid != 0)];
-        w.agreement
-            .as_ref()
-            .is_none_or(|a| a.tid == tid)
-            .then_some(w)
+        let reserved = match &w.transition {
+            Transition::AwaitingKey(a) => Some(a),
+            _ => w.agreement.as_ref(),
+        };
+        reserved.is_none_or(|a| a.tid == tid).then_some(w)
     }
     pub(super) fn active(&mut self, tid: u8) -> Option<&mut Window> {
         self.candidate(tid).filter(|w| w.agreement.is_some())
@@ -95,6 +99,7 @@ struct Agreement {
     tid: u8,
     token: u8,
     size: u16,
+    requested_at: u64,
     head: u16,
     // Number of positions to retire, including gaps, after BAR/window advance.
     advance: u16,
@@ -102,6 +107,9 @@ struct Agreement {
 
 enum Transition {
     Steady,
+    // The AP may send ADDBA while EAPOL is still in progress. Do not
+    // enable hardware BA until the pairwise key has been installed.
+    AwaitingKey(Agreement),
     DrainThen(Option<Agreement>),
 }
 
@@ -201,7 +209,7 @@ impl Window {
         loop {
             let mut first = None;
             let mut gap = HALF;
-            for (index, slot) in self.slots.iter().enumerate() {
+            for (index, slot) in self.slots[..self.data.len()].iter().enumerate() {
                 if let Some(p) = slot {
                     let d = p.seq.wrapping_sub(a.head) & MASK;
                     if now.wrapping_sub(p.arrived) >= GAP_TICKS
@@ -578,12 +586,13 @@ impl Wifi<'_> {
         self.tx_action(frame);
         if frame[25] == 2
             && frame[27] & 8 != 0
-            && let Some(w) = self.ba.active(frame[27] >> 4)
+            && let Some(w) = self.ba.candidate(frame[27] >> 4)
         {
             w.replace(None);
             if !self.ba.0.as_ref().is_some_and(|windows| {
                 windows.iter().any(|w| match &w.transition {
                     Transition::Steady => w.agreement.is_some(),
+                    Transition::AwaitingKey(_) => false,
                     Transition::DrainThen(next) => next.is_some(),
                 })
             }) {
@@ -597,12 +606,53 @@ impl Wifi<'_> {
         let token = frame[26];
         let params = u16::from_le_bytes([frame[27], frame[28]]);
         let tid = ((params >> 2) & 15) as u8;
-        let capacity = if tid == 0 { BEST_EFFORT } else { OTHER } as u16;
+        let capacity = self.ba.candidate(tid).map_or(0, |w| w.data.len() as u16);
         let size = match params >> 6 {
             0 => capacity,
             n => n.min(capacity),
         };
         let head = u16::from_le_bytes([frame[31], frame[32]]) >> 4;
+        let proposal = Agreement {
+            tid,
+            token,
+            size,
+            requested_at: mtime_now_us(),
+            head,
+            advance: 0,
+        };
+        let eligible = tid < 8 && params & 2 != 0;
+        if eligible
+            && !self.associated
+            && self.ccmp.is_none()
+            && let Some(w) = self.ba.candidate(tid)
+        {
+            w.transition = Transition::AwaitingKey(proposal);
+            return;
+        }
+        self.answer_addba(proposal, params & 62, frame[1] & 8 != 0);
+    }
+
+    pub(super) fn finish_rx_setup(&mut self) {
+        for index in 0..2 {
+            let Some(windows) = &mut self.ba.0 else {
+                return;
+            };
+            let state = &mut windows[index].transition;
+            if matches!(state, Transition::AwaitingKey(_))
+                && let Transition::AwaitingKey(proposal) =
+                    core::mem::replace(state, Transition::Steady)
+                && mtime_now_us().wrapping_sub(proposal.requested_at) < SETUP_TIMEOUT_US
+            {
+                let params = (u16::from(proposal.tid) << 2) | 2;
+                self.answer_addba(proposal, params, false);
+            }
+        }
+    }
+
+    fn answer_addba(&mut self, proposal: Agreement, params: u16, retry: bool) {
+        let Agreement {
+            tid, token, size, ..
+        } = proposal;
         let accept = self.associated
             && self.ccmp.is_some()
             && tid < 8
@@ -624,16 +674,10 @@ impl Wifi<'_> {
             && !w
                 .agreement
                 .as_ref()
-                .is_some_and(|a| a.token == token && frame[1] & 8 != 0)
+                .is_some_and(|a| retry && a.token == token)
         {
             pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(true));
-            w.replace(Some(Agreement {
-                tid,
-                token,
-                size,
-                head,
-                advance: 0,
-            }));
+            w.replace(Some(proposal));
             ACCEPTED.fetch_add(1, Relaxed);
         }
         let _ = self.send_raw_80211(&rsp, RATE_6M_OFDM);

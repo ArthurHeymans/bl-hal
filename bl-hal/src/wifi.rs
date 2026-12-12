@@ -1705,7 +1705,10 @@ impl<'d> Wifi<'d> {
         self.associated = true;
         self.last_rx_us = mtime_now_us();
         #[cfg(feature = "wifi-ht")]
-        self.request_tx_ba();
+        {
+            self.finish_rx_setup();
+            self.request_tx_ba();
+        }
         Ok(aid)
     }
 
