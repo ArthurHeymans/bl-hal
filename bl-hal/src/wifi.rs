@@ -175,7 +175,7 @@ pub enum Error {
     CalibrationFailed,
     /// NXMAC failed to transition state within timeout.
     MacTimeout,
-    /// `.wifi_ram` DMA buffer was not linked into BL616 WRAM (`0x6301_0000..0x6303_8000` / `0x2301_0000..0x2303_8000`).
+    /// `.wifi_ram` is misaligned or extends beyond the active WRAM partition.
     InvalidDmaMemory,
     /// Frame exceeds the 1600-byte TX buffer or is too short.
     InvalidFrame,
@@ -248,7 +248,6 @@ const RXDESC_SIZE: u32 = 0x9C;
 const RX_HD_OFFSET: usize = 0x14;
 const RX_HD_PATTERN: u32 = 0xBAAD_F00D;
 const WRAM_UNCACHED_START: u32 = 0x2301_0000;
-const WRAM_UNCACHED_END: u32 = 0x2303_8000;
 
 /// RivieraWaves NXMAC RX header descriptor (`struct rx_hd`, 68 bytes at `rxdesc + 0x14`).
 #[repr(C)]
@@ -489,6 +488,8 @@ struct WifiDmaMem {
     pool: [ampdu::Pool; 2],
 }
 
+const _: () = assert!(offset_of!(WifiDmaMem, tx_buf).is_multiple_of(align_of::<u32>()));
+
 struct WifiDmaCell(UnsafeCell<MaybeUninit<WifiDmaMem>>);
 unsafe impl Sync for WifiDmaCell {}
 
@@ -505,17 +506,28 @@ fn fence_before_dma() {
 }
 
 #[inline]
-fn wram_uncached_addr(ptr: *mut u8, len: usize) -> Result<u32, Error> {
-    let raw = ptr as usize as u32;
+fn dma_base() -> Result<u32, Error> {
+    // SRAM_CFG3 assigns the top of WRAM to radio exchange memory. Do not
+    // change the partition: another radio may already be using it.
+    let kib = match pac::GLB.sram_cfg3().read().em_sel() {
+        0 => 160,
+        3 => 128,
+        15 => 96,
+        _ => return Err(Error::InvalidDmaMemory),
+    };
+    let raw = WIFI_DMA.0.get() as usize as u32;
     let uncached = if (raw & 0xF000_0000) == 0x6000_0000 {
         raw & !0x4000_0000
     } else {
         raw
     };
     let end = uncached
-        .checked_add(len as u32)
+        .checked_add(size_of::<WifiDmaMem>() as u32)
         .ok_or(Error::InvalidDmaMemory)?;
-    if (uncached & 3) != 0 || uncached < WRAM_UNCACHED_START || end > WRAM_UNCACHED_END {
+    if !uncached.is_multiple_of(align_of::<WifiDmaMem>() as u32)
+        || uncached < WRAM_UNCACHED_START
+        || end > WRAM_UNCACHED_START + kib * 1024
+    {
         return Err(Error::InvalidDmaMemory);
     }
     Ok(uncached)
@@ -762,29 +774,14 @@ impl<'d> Wifi<'d> {
     ///
     /// Requires the linker script to place `.wifi_ram` inside BL616 WRAM (`> WRAM`).
     pub fn new(peri: Peri<'d, WIFI>) -> Result<Self, Error> {
-        let dma_base = unsafe { (*WIFI_DMA.0.get()).as_mut_ptr() };
-        let rx1_start = wram_uncached_addr(
-            unsafe { core::ptr::addr_of_mut!((*dma_base).rx_buf1).cast::<u8>() },
-            RX_BUF1_LEN,
-        )?;
+        let base = dma_base()?;
+        let rx1_start = base + offset_of!(WifiDmaMem, rx_buf1) as u32;
         let rx1_end = rx1_start + RX_BUF1_LEN as u32;
-        let rx2_start = wram_uncached_addr(
-            unsafe { core::ptr::addr_of_mut!((*dma_base).rx_buf2).cast::<u8>() },
-            RX_BUF2_LEN,
-        )?;
+        let rx2_start = base + offset_of!(WifiDmaMem, rx_buf2) as u32;
         let rx2_end = rx2_start + RX_BUF2_LEN as u32;
-        let tx_hd_addr = wram_uncached_addr(
-            unsafe { core::ptr::addr_of_mut!((*dma_base).tx_hd).cast::<u8>() },
-            core::mem::size_of::<TxHd>(),
-        )?;
-        let tx_pol_addr = wram_uncached_addr(
-            unsafe { core::ptr::addr_of_mut!((*dma_base).tx_pol).cast::<u8>() },
-            core::mem::size_of::<TxPolicyTbl>(),
-        )?;
-        let tx_buf_addr = wram_uncached_addr(
-            unsafe { core::ptr::addr_of_mut!((*dma_base).tx_buf).cast::<u8>() },
-            DMA_TX_LEN,
-        )?;
+        let tx_hd_addr = base + offset_of!(WifiDmaMem, tx_hd) as u32;
+        let tx_pol_addr = base + offset_of!(WifiDmaMem, tx_pol) as u32;
+        let tx_buf_addr = base + offset_of!(WifiDmaMem, tx_buf) as u32;
 
         // 1. Acquire shared 40 MHz RF front-end lease before touching Wi-Fi clocks/resets.
         let rf_lease = rf::acquire(RadioClient::Wifi, crate::efuse::read_package())
@@ -848,10 +845,7 @@ impl<'d> Wifi<'d> {
             #[cfg(feature = "wifi-ht")]
             rate_control: RateControl::new(),
             #[cfg(feature = "wifi-ht")]
-            batch: ampdu::Batch::new(wram_uncached_addr(
-                unsafe { core::ptr::addr_of_mut!((*dma_base).pool).cast::<u8>() },
-                core::mem::size_of::<[ampdu::Pool; 2]>(),
-            )?),
+            batch: ampdu::Batch::new(base + offset_of!(WifiDmaMem, pool) as u32),
             ac1: Ac1::Idle,
             tx_hd_addr,
             tx_pol_addr,
@@ -1172,7 +1166,7 @@ impl<'d> Wifi<'d> {
         }
         self.wait_idle()?;
         // SAFETY: wait_idle returned the slot, the length was checked above,
-        // and wram_uncached_addr checked word alignment during initialization.
+        // and tx_buf follows the word-sized TX descriptor and policy.
         let dst = core::ptr::with_exposed_provenance_mut(self.tx_buf_addr as usize);
         unsafe { write_tx_payload(dst, frame) };
 

@@ -49,6 +49,11 @@ pub(super) struct Pool {
     payload: [[u8; CAP]; N],
 }
 
+const _: () = {
+    assert!(offset_of!(Pool, payload).is_multiple_of(align_of::<u32>()));
+    assert!(CAP.is_multiple_of(align_of::<u32>()));
+};
+
 #[derive(Default)]
 struct Building {
     lengths: [u16; N],

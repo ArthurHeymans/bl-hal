@@ -247,6 +247,14 @@ async fn wifi_main(spawner: Spawner) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
+    #[cfg(feature = "profile")]
+    {
+        line.clear();
+        let em = bl_hal::pac::GLB.sram_cfg3().read().em_sel();
+        let _ = writeln!(line, "GLB SRAM_CFG3 EM_SEL={em:#x}\r");
+        let _ = console.write_all(line.as_bytes()).await;
+    }
+
     let efuse = Efuse::new(p.EFUSE);
     let mac = efuse
         .mac_address()
