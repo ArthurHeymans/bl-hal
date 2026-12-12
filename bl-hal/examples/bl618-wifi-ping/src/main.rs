@@ -80,41 +80,47 @@ async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
     let mut tx = [0; SIZE * BURST];
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     socket.bind(5001).unwrap();
-    let mut packet = [0; SIZE];
     // Let the host initiate the flow, so its UDP socket is ready before timing.
-    loop {
-        if let Ok((len, src)) = socket.recv_from(&mut packet).await
-            && src.endpoint == peer
-            && &packet[..len] == b"start"
-        {
-            break;
-        }
-    }
+    while !socket
+        .recv_from_with(|data, src| src.endpoint == peer && data == b"start")
+        .await
+    {}
     let mut sent = 0u32;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        packet[..4].copy_from_slice(&sent.to_be_bytes());
-        socket.send_to(&packet, peer).await.unwrap();
+        // The zeroed TX ring holds only SIZE-byte packets until the end record.
+        // Reuse the padding and write just the sequence number in place.
+        socket
+            .send_to_with(SIZE, peer, |data| {
+                data[..4].copy_from_slice(&sent.to_be_bytes());
+                (SIZE, ())
+            })
+            .await
+            .unwrap();
         sent += 1;
     }
     socket.flush().await;
     let elapsed = start.elapsed().as_micros() as u32;
     // Repeat the short end record in case a datagram is lost.
-    packet[..4].copy_from_slice(&sent.to_be_bytes());
-    packet[4..8].copy_from_slice(&elapsed.to_be_bytes());
+    let mut end = [0; 8];
+    end[..4].copy_from_slice(&sent.to_be_bytes());
+    end[4..].copy_from_slice(&elapsed.to_be_bytes());
     for _ in 0..3 {
-        socket.send_to(&packet[..8], peer).await.unwrap();
+        socket.send_to(&end, peer).await.unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut received = 0;
     let mut next = 0;
-    while let Ok(Ok((len, src))) = with_deadline(deadline, socket.recv_from(&mut packet)).await {
-        if src.endpoint == peer && len == SIZE {
-            let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
-            if seq >= next {
-                received += 1;
-                next = seq.saturating_add(1);
-            }
+    let sequence = |data: &[u8], src: embassy_net::udp::UdpMetadata| {
+        (src.endpoint == peer && data.len() == SIZE)
+            .then(|| u32::from_be_bytes(data[..4].try_into().unwrap()))
+    };
+    while let Ok(seq) = with_deadline(deadline, socket.recv_from_with(sequence)).await {
+        if let Some(seq) = seq
+            && seq >= next
+        {
+            received += 1;
+            next = seq.saturating_add(1);
         }
     }
     (sent, received)
