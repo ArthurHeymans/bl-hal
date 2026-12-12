@@ -2220,9 +2220,9 @@ mod embassy_net_impl {
             // Embassy Ethernet MTU includes the 14-byte Ethernet II header (1500 IP + 14).
             caps.max_transmission_unit = 1514;
             // smoltcp also uses this to cap the advertised TCP receive window.
-            // Reserve room for descriptors and wrap slack. Doubling the HT
-            // ring lets a 16 KiB socket advertise its entire receive window.
-            caps.max_burst_size = Some(6 * super::RX_BUF1_LEN / (16 * 1024));
+            // A 32 KiB HT ring holds sixteen full MPDUs including RX headers,
+            // descriptors and wrap slack. Preserve the legacy 16 KiB budget.
+            caps.max_burst_size = Some(if cfg!(feature = "wifi-ht") { 16 } else { 6 });
             caps
         }
 
