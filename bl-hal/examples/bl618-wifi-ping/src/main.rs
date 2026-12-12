@@ -19,6 +19,7 @@ use static_cell::StaticCell;
 bind_interrupts!(struct Irqs {
     UART0 => bl_hal::uart::InterruptHandler<bl_hal::peripherals::UART0>;
     WIFI => bl_hal::wifi::InterruptHandler;
+    MAC_INT_TX_TRIGGER => bl_hal::wifi::InterruptHandler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -434,6 +435,8 @@ async fn wifi_main(spawner: Spawner) {
         let _ = console.write_all(line.as_bytes()).await;
     }
     let driver = WifiNetDriver::new(wifi, Irqs);
+    #[cfg(feature = "ht")]
+    let driver = driver.with_tx_irq(Irqs);
     let config = NetConfig::dhcpv4(DhcpConfig::default());
     let (stack, runner) =
         embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
@@ -476,8 +479,11 @@ async fn wifi_main(spawner: Spawner) {
             line.clear();
             let _ = writeln!(
                 line,
-                "Runner cycles tx={} rx={}\r",
-                result.tx_cycles, result.rx_cycles
+                "Runner cycles tx={} rx={} irq={} status={:#x}\r",
+                result.tx_cycles,
+                result.rx_cycles,
+                bl_hal::wifi::diagnostics().irq_count,
+                bl_hal::wifi::diagnostics().txrx_int_status
             );
             let _ = console.write_all(line.as_bytes()).await;
         }

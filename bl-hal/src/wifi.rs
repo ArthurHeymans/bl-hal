@@ -51,7 +51,30 @@ impl RxStatus {
             == (DONE_OK | VALID | (8 << 15) | (3 << 2))
     }
 }
-static RX_WAKER: AtomicWaker = AtomicWaker::new();
+static NET_WAKER: AtomicWaker = AtomicWaker::new();
+const RX_TRIGGER: u32 = 1 << 16;
+// NXMAC TX triggers start at bit 6. Best effort uses AC1.
+const AC1_TRIGGER: u32 = 1 << 7;
+const RX_IRQS: u32 = (1 << 31) | RX_TRIGGER;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Irqs {
+    Disabled,
+    Rx,
+    #[cfg(feature = "wifi-ht")]
+    RxTx,
+}
+
+impl Irqs {
+    fn mask(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::Rx => RX_IRQS,
+            #[cfg(feature = "wifi-ht")]
+            Self::RxTx => RX_IRQS | AC1_TRIGGER,
+        }
+    }
+}
 static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
 static CCMP_DECRYPT_OK: AtomicU32 = AtomicU32::new(0);
 static CCMP_DECRYPT_FAIL: AtomicU32 = AtomicU32::new(0);
@@ -123,13 +146,23 @@ impl Handler<crate::interrupt::typelevel::WIFI> for InterruptHandler {
         pac::WIFI.txrx_int_ack().write_value(status);
         if (status & 0x00F1_0000) != 0 {
             // Mask RX trigger until software drains the ring, then wake async RX consumers.
-            pac::WIFI.txrx_int_enable().modify(|v| *v &= !0x0001_0000);
-            RX_WAKER.wake();
+            pac::WIFI.txrx_int_enable().modify(|v| *v &= !RX_TRIGGER);
+        }
+        if status & (0x00F1_0000 | AC1_TRIGGER) != 0 {
+            NET_WAKER.wake();
         }
         let gen_st = pac::WIFI.gen_int_status().read();
         if gen_st != 0 {
             pac::WIFI.gen_int_ack().write_value(gen_st);
         }
+    }
+}
+
+impl Handler<crate::interrupt::typelevel::MAC_INT_TX_TRIGGER> for InterruptHandler {
+    unsafe fn on_interrupt() {
+        IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        pac::WIFI.txrx_int_ack().write_value(AC1_TRIGGER);
+        NET_WAKER.wake();
     }
 }
 
@@ -675,7 +708,7 @@ pub struct Wifi<'d> {
     ba: ba::Rx,
     last_rx_us: u64,
     associated: bool,
-    irq_enabled: bool,
+    irqs: Irqs,
     #[cfg(feature = "wifi-net")]
     ccmp: Option<crate::wifi_wpa2::CcmpSession>,
     #[cfg(feature = "wifi-net")]
@@ -795,7 +828,7 @@ impl<'d> Wifi<'d> {
             ba: ba::Rx::default(),
             last_rx_us: mtime_now_us(),
             associated: false,
-            irq_enabled: false,
+            irqs: Irqs::Disabled,
             #[cfg(feature = "wifi-net")]
             ccmp: None,
             #[cfg(feature = "wifi-net")]
@@ -852,7 +885,7 @@ impl<'d> Wifi<'d> {
         Ok(acked)
     }
 
-    /// Enable interrupt-driven RX wakeups on CLIC IRQ 70 (`WIFI`) via the Wi-Fi INTC
+    /// Enable RX wakeups on CLIC IRQ 70 (`WIFI`) via the Wi-Fi INTC
     /// (`0x2491_0010`/`0x2491_0014`, matching `intc_init` in `libmacsw`).
     pub fn enable_irq(
         &mut self,
@@ -860,12 +893,14 @@ impl<'d> Wifi<'d> {
     ) {
         pac::WIFI.txrx_int_ack().write_value(0xFFFF_FFFF);
         pac::WIFI.gen_int_ack().write_value(0xFFFF_FFFF);
-        pac::WIFI.txrx_int_enable().write_value(0x8001_0000);
+        if self.irqs == Irqs::Disabled {
+            self.irqs = Irqs::Rx;
+        }
+        pac::WIFI.txrx_int_enable().write_value(self.irqs.mask());
         // Unmask NXMAC TX/RX/GEN lines in Wi-Fi INTC (0x2491_0010/14) so they route to CLIC IRQ 70.
         rf::mmio_write(0x2491_0010, 0xFF00_0000);
         rf::mmio_write(0x2491_0014, 0x2010_0500);
         crate::rt::enable_irq(crate::interrupt::typelevel::WIFI::IRQ);
-        self.irq_enabled = true;
     }
 
     /// True if the station is currently associated with an AP.
@@ -1179,7 +1214,7 @@ impl<'d> Wifi<'d> {
             core::ptr::addr_of_mut!((*hd).policyentryaddr).write_volatile(self.tx_pol_addr);
             core::ptr::addr_of_mut!((*hd).optlen).write_volatile([0; 3]);
             core::ptr::addr_of_mut!((*hd).macctrlinfo1).write_volatile(macctrl1);
-            core::ptr::addr_of_mut!((*hd).macctrlinfo2).write_volatile(0);
+            core::ptr::addr_of_mut!((*hd).macctrlinfo2).write_volatile(1 << 8);
             core::ptr::addr_of_mut!((*hd).statinfo).write_volatile(0);
             core::ptr::addr_of_mut!((*hd).mediumtimeused).write_volatile(0);
         }
@@ -1968,8 +2003,12 @@ impl<'d> Wifi<'d> {
 impl Drop for Wifi<'_> {
     fn drop(&mut self) {
         self.reset_link();
-        if self.irq_enabled {
+        if self.irqs != Irqs::Disabled {
             crate::rt::disable_irq(crate::interrupt::typelevel::WIFI::IRQ);
+        }
+        #[cfg(feature = "wifi-ht")]
+        if self.irqs == Irqs::RxTx {
+            crate::rt::disable_irq(crate::interrupt::typelevel::MAC_INT_TX_TRIGGER::IRQ);
         }
         let _ = machw_set_state(0);
         pac::WIFI.gen_int_enable().write_value(0);
@@ -1983,7 +2022,7 @@ mod embassy_net_impl {
 
     use embassy_net_driver::{Capabilities, Driver, HardwareAddress, LinkState, RxToken, TxToken};
 
-    use super::{InterruptHandler, RX_WAKER, TX_BUF_LEN, Wifi};
+    use super::{InterruptHandler, NET_WAKER, TX_BUF_LEN, Wifi};
     use crate::interrupt::typelevel::Binding;
     use crate::pac;
 
@@ -2007,6 +2046,22 @@ mod embassy_net_impl {
                 rx_buf: [0u8; 1536],
                 rx_delivered: 0,
             }
+        }
+
+        /// Yield to other tasks while both TX banks are occupied. The dedicated
+        /// MAC TX trigger on CLIC IRQ 76 wakes the runner when AC1 completes.
+        #[cfg(feature = "wifi-ht")]
+        pub fn with_tx_irq(
+            mut self,
+            _irq: impl Binding<crate::interrupt::typelevel::MAC_INT_TX_TRIGGER, InterruptHandler>,
+        ) -> Self {
+            use crate::interrupt::typelevel::{Interrupt as _, MAC_INT_TX_TRIGGER};
+            self.wifi.irqs = super::Irqs::RxTx;
+            pac::WIFI
+                .txrx_int_enable()
+                .write_value(self.wifi.irqs.mask());
+            crate::rt::enable_irq(MAC_INT_TX_TRIGGER::IRQ);
+            self
         }
 
         /// Access the underlying [`Wifi`] driver (for scanning, associating, etc.).
@@ -2090,7 +2145,7 @@ mod embassy_net_impl {
                 cx.waker().wake_by_ref();
                 return None;
             }
-            RX_WAKER.register(cx.waker());
+            NET_WAKER.register(cx.waker());
             // Drain non-data frames in the RX rings until either an Ethernet frame arrives or
             // both rings are empty.
             for _ in 0..16 {
@@ -2117,7 +2172,9 @@ mod embassy_net_impl {
             if self.wifi.ingress_pending() {
                 cx.waker().wake_by_ref();
             } else {
-                pac::WIFI.txrx_int_enable().write_value(0x8001_0000);
+                pac::WIFI
+                    .txrx_int_enable()
+                    .write_value(self.wifi.irqs.mask());
             }
             None
         }
@@ -2126,22 +2183,31 @@ mod embassy_net_impl {
             if !self.wifi.associated {
                 return None;
             }
+            #[cfg(feature = "wifi-ht")]
+            if self.wifi.batch.full() {
+                self.wifi.poll_egress(_cx);
+                if self.wifi.batch.full() {
+                    return None;
+                }
+            }
             Some(WifiTxToken {
                 wifi: &mut self.wifi,
             })
         }
 
         fn link_state(&mut self, cx: &mut Context<'_>) -> LinkState {
-            // Embassy checks the link after each smoltcp egress batch. Finish
+            // Embassy checks the link after each smoltcp egress batch. Submit
             // the tail even when no further packet arrives to trigger a retry.
             #[cfg(feature = "wifi-ht")]
-            self.wifi.flush_held();
-            #[cfg(feature = "wifi-ht")]
-            let _ = self.wifi.flush_batch();
-            #[cfg(feature = "wifi-ht")]
-            self.wifi.poll_completion(cx);
-            let _ = self.wifi.finish_data();
-            RX_WAKER.register(cx.waker());
+            {
+                self.wifi.flush_held();
+                self.wifi.poll_egress(cx);
+            }
+            #[cfg(not(feature = "wifi-ht"))]
+            {
+                NET_WAKER.register(cx.waker());
+                let _ = self.wifi.finish_data();
+            }
             if self.wifi.associated {
                 LinkState::Up
             } else {

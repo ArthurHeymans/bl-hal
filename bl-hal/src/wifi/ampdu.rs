@@ -54,6 +54,7 @@ struct Building {
     lengths: [u16; N],
     count: usize,
     bytes: usize,
+    rate: u32,
     ssn: u16,
 }
 
@@ -109,7 +110,6 @@ pub(super) struct Flight {
     pool: u32,
     frames: Building,
     start: u64,
-    rate: u32,
 }
 
 #[derive(Default)]
@@ -133,6 +133,10 @@ impl Batch {
     pub(super) fn reset(&mut self) {
         *self = Self::new(self.base);
     }
+    pub(super) fn full(&self) -> bool {
+        matches!(self.agreement, Agreement::Active { limit, .. } if self.building.count >= limit)
+    }
+
     pub(super) fn can_pair(&self) -> bool {
         !matches!(self.agreement, Agreement::Active { paired: false, .. })
     }
@@ -175,7 +179,7 @@ impl Wifi<'_> {
     pub(super) fn tx_action(&mut self, frame: &[u8]) {
         match frame[25] {
             1 if frame.len() >= 33
-                && matches!(self.batch.agreement,Agreement::Requested{token,..} if token==frame[26]) =>
+                && matches!(self.batch.agreement, Agreement::Requested { token, .. } if token == frame[26]) =>
             {
                 let params = u16::from_le_bytes([frame[29], frame[30]]);
                 let status = u16::from_le_bytes([frame[27], frame[28]]);
@@ -195,9 +199,10 @@ impl Wifi<'_> {
             }
             // DELBA from the recipient for TID 0.
             2 if frame[27] & 0xf8 == 0 => {
-                let _ = self.complete_batch();
-                self.batch.building = Building::default();
+                // Frames already staged have sequence and packet numbers.
+                // Send them with normal ACKs rather than leaving a hole.
                 self.batch.agreement = Agreement::Idle;
+                let _ = self.drain_ac1();
             }
             _ => (),
         }
@@ -231,9 +236,6 @@ impl Wifi<'_> {
         {
             return Ok(false);
         }
-        if self.tx_rate() & 127 < 7 {
-            return Ok(false);
-        }
         let len = frame.len() + MIC_FCS;
         let padded = len.next_multiple_of(4) + 4;
         let sn = u16::from_le_bytes([frame[22], frame[23]]) >> 4;
@@ -241,14 +243,22 @@ impl Wifi<'_> {
         // Ten full pairs need 30,960 bytes with delimiters. Even at
         // HT20 MCS7, 31,000 bytes take about 3.8 ms before the preamble.
         if b.count != 0
-            && (b.bytes + padded > self.batch.peer_max.min(31_000)
+            && (b.count >= limit
+                || b.bytes + padded > self.batch.peer_max.min(31_000)
                 || sn != (b.ssn + b.count as u16) & 4095)
         {
             self.flush_batch()?;
         }
         if self.batch.building.count == 0 {
             self.finish_data()?;
+            // Retiring either kind of transmission can change the rate. Sample
+            // after both drains, then keep the bank within its airtime bound.
+            let rate = self.tx_rate();
+            if rate & 127 < 7 {
+                return Ok(false);
+            }
             self.batch.building.ssn = sn;
+            self.batch.building.rate = rate;
         }
         let p = self.batch.staging();
         let b = &mut self.batch.building;
@@ -283,7 +293,9 @@ impl Wifi<'_> {
         b.lengths[i] = frame.len() as u16;
         b.count += 1;
         b.bytes += padded;
-        if b.count == limit {
+        // When the other bank is on air, leave this bank staged until
+        // its completion IRQ. An immediate RX reply can still force a drain.
+        if b.count == limit && (self.irqs != Irqs::RxTx || matches!(self.ac1, Ac1::Idle)) {
             self.flush_batch()?;
         }
         Ok(true)
@@ -298,22 +310,27 @@ impl Wifi<'_> {
         self.finish_data()?;
         self.wait_idle()?;
         let p = self.batch.staging();
-        let rate = self.tx_rate();
+        let rate = frames.rate;
         // SAFETY: staging is CPU-owned until NEW_HEAD. txl_agg_finish
         // links the final MPDU to a BAR, not to the next contention.
         unsafe {
             let first = addr_of_mut!((*p).frames[0]);
-            if frames.count == 1 {
-                let buf = core::slice::from_raw_parts(
-                    addr_of_mut!((*p).payload[0]).cast::<u8>(),
-                    usize::from(frames.lengths[0]),
-                );
-                let kind = if buf[24] & 128 != 0 {
-                    TxKind::Aggregate
-                } else {
-                    TxKind::Single
-                };
-                self.ac1 = Ac1::Single(self.start_frame(buf, rate, kind)?);
+            if frames.count == 1 || !matches!(self.batch.agreement, Agreement::Active { .. }) {
+                for (i, &len) in frames.lengths[..frames.count].iter().enumerate() {
+                    let buf = core::slice::from_raw_parts(
+                        addr_of_mut!((*p).payload[i]).cast::<u8>(),
+                        usize::from(len),
+                    );
+                    let kind = if buf[24] & 128 != 0 {
+                        TxKind::Aggregate
+                    } else {
+                        TxKind::Single
+                    };
+                    if i != 0 {
+                        self.finish_data()?;
+                    }
+                    self.ac1 = Ac1::Single(self.start_frame(buf, rate, kind)?);
+                }
                 return Ok(());
             }
             let bar = addr_of_mut!((*p).bar);
@@ -365,28 +382,62 @@ impl Wifi<'_> {
                 pool: p as u32,
                 frames,
                 start: self.submit_ac1(head as u32),
-                rate,
             });
             self.batch.bank ^= 1;
         }
         Ok(())
     }
 
-    pub(super) fn poll_completion(&mut self, cx: &core::task::Context<'_>) {
-        if let Ac1::Aggregate(f) = &self.ac1 {
-            let p = with_exposed_provenance_mut::<Pool>(f.pool as usize);
-            // Only inspect the terminal descriptor until ownership returns.
-            let status = unsafe { addr_of_mut!((*p).bar.statinfo).read_volatile() };
-            if status & TX_STAT_DONE != 0 || mtime_now_us().wrapping_sub(f.start) > TX_TIMEOUT_US {
-                let _ = self.complete_batch();
-            } else {
-                // A self-wake here starves the socket producer. Let it fill
-                // the alternate bank, but bound latency for an idle tail.
-                embassy_time_driver::schedule_wake(
-                    embassy_time_driver::now() + embassy_time_driver::TICK_HZ.div_ceil(500),
-                    cx.waker(),
-                );
+    pub(super) fn poll_egress(&mut self, cx: &core::task::Context<'_>) {
+        NET_WAKER.register(cx.waker());
+        if self.irqs != Irqs::RxTx {
+            // Without a TX binding, submit the tail synchronously as before.
+            let _ = self.flush_batch();
+            let _ = self.finish_data();
+        }
+        self.poll_completion(cx);
+        if matches!(self.ac1, Ac1::Idle) && self.batch.building.count != 0 {
+            let _ = self.flush_batch();
+            // Arm the new chain's timeout even if no more traffic arrives.
+            self.poll_completion(cx);
+        }
+    }
+
+    fn poll_completion(&mut self, cx: &core::task::Context<'_>) {
+        let (terminal, start) = match &self.ac1 {
+            Ac1::Idle => return,
+            Ac1::Single(tx) => (self.tx_hd_addr, tx.started),
+            Ac1::Aggregate(f) => {
+                let p = with_exposed_provenance_mut::<Pool>(f.pool as usize);
+                (unsafe { addr_of_mut!((*p).bar) } as u32, f.start)
             }
+        };
+        // The waker was registered before this read. Only inspect the terminal
+        // descriptor until the normal completion path takes ownership back.
+        let hd = core::ptr::with_exposed_provenance::<TxHd>(terminal as usize);
+        let status = unsafe { core::ptr::addr_of!((*hd).statinfo).read_volatile() };
+        let elapsed = mtime_now_us().wrapping_sub(start);
+        if status & TX_STAT_DONE != 0 || elapsed > TX_TIMEOUT_US {
+            match self.ac1 {
+                Ac1::Aggregate(_) => {
+                    let _ = self.complete_batch();
+                }
+                Ac1::Single(_) => {
+                    let _ = self.finish_data();
+                }
+                Ac1::Idle => unreachable!(),
+            }
+        } else {
+            // Only RX-only bindings need a periodic poll. With IRQ 76 the
+            // timer guards against a stuck descriptor or missed interrupt.
+            let remaining = TX_TIMEOUT_US + 1 - elapsed;
+            let delay = if self.irqs == Irqs::RxTx {
+                remaining
+            } else {
+                remaining.min(2_000)
+            };
+            let ticks = (delay * embassy_time_driver::TICK_HZ).div_ceil(1_000_000);
+            embassy_time_driver::schedule_wake(embassy_time_driver::now() + ticks, cx.waker());
         }
     }
 
@@ -438,7 +489,6 @@ impl Wifi<'_> {
             pool,
             frames,
             start,
-            rate,
         }) = owner
         else {
             self.ac1 = owner;
@@ -508,7 +558,7 @@ impl Wifi<'_> {
                 TxKind::Single
             };
             // Retry just this hole at MCS5, retaining its original PN and SN.
-            let tx = self.start_frame(buf, (rate & !127) | 5, kind)?;
+            let tx = self.start_frame(buf, (frames.rate & !127) | 5, kind)?;
             if !self.wait_tx(tx.started)?.acked {
                 self.wait_idle()?;
                 let last = self.kick(tx.len, true, RATE_HT_MCS0, kind);
