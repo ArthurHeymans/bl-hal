@@ -75,7 +75,7 @@ impl Default for TxStorage {
 }
 
 impl Wifi<'_> {
-    /// Allow the Embassy driver to aggregate bulk unicast IP traffic within
+    /// Allow the Embassy driver to aggregate bulk unicast UDP traffic within
     /// one egress poll. The last, unpaired packet is sent without waiting.
     pub fn with_tx_storage(mut self, storage: &'static mut TxStorage) -> Self {
         self.amsdu = Some(storage);

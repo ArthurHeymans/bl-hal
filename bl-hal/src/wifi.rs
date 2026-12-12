@@ -2163,6 +2163,9 @@ mod embassy_net_impl {
         fn activity(&mut self, wifi: &mut Wifi<'_>) {
             if matches!(self, Self::BufferedUntil(_)) {
                 wifi.wake_station();
+                // A frame arriving during PM entry can mask RX_TRIGGER.
+                // Re-poll the ring even if TX completion IRQs are disabled.
+                NET_WAKER.wake();
             }
             if !matches!(self, Self::AlwaysAwake) {
                 *self = Self::AwakeUntil(embassy_time_driver::now() + embassy_time_driver::TICK_HZ);
@@ -2179,7 +2182,12 @@ mod embassy_net_impl {
                     cx.waker().wake_by_ref();
                 }
                 Self::AwakeUntil(end) if now() >= end => {
+                    #[cfg(feature = "wifi-ht")]
+                    let reordering = wifi.ba.buffered();
+                    #[cfg(not(feature = "wifi-ht"))]
+                    let reordering = false;
                     if !wifi.associated
+                        || reordering
                         || !matches!(wifi.ac1, super::Ac1::Idle)
                         || wifi.ingress_pending()
                     {
@@ -2313,6 +2321,8 @@ mod embassy_net_impl {
     /// Transmit token encapsulating and sending one Ethernet II frame via NXMAC AC1.
     pub struct WifiTxToken<'a, 'd> {
         wifi: &'a mut Wifi<'d>,
+        #[cfg(feature = "embassy")]
+        power: &'a mut Power,
     }
 
     impl TxToken for WifiTxToken<'_, '_> {
@@ -2320,6 +2330,9 @@ mod embassy_net_impl {
         where
             F: FnOnce(&mut [u8]) -> R,
         {
+            // Count an actual send, including a reply through an RX token.
+            #[cfg(feature = "embassy")]
+            self.power.activity(self.wifi);
             let mut tx_buf = [0u8; 1536];
             let clamped = len.min(tx_buf.len());
             let res = f(&mut tx_buf[..clamped]);
@@ -2383,6 +2396,8 @@ mod embassy_net_impl {
                         },
                         WifiTxToken {
                             wifi: &mut self.wifi,
+                            #[cfg(feature = "embassy")]
+                            power: &mut self.power,
                         },
                     ));
                 }
@@ -2407,7 +2422,10 @@ mod embassy_net_impl {
 
         fn transmit(&mut self, _cx: &mut Context<'_>) -> Option<Self::TxToken<'_>> {
             #[cfg(feature = "embassy")]
-            self.power.activity(&mut self.wifi);
+            if matches!(self.power, Power::BufferedUntil(_)) {
+                NET_WAKER.register(_cx.waker());
+                self.power.activity(&mut self.wifi);
+            }
             if !self.wifi.associated {
                 return None;
             }
@@ -2420,6 +2438,8 @@ mod embassy_net_impl {
             }
             Some(WifiTxToken {
                 wifi: &mut self.wifi,
+                #[cfg(feature = "embassy")]
+                power: &mut self.power,
             })
         }
 
@@ -2442,7 +2462,12 @@ mod embassy_net_impl {
             }
             #[cfg(feature = "embassy")]
             if let Some(recovery) = &mut self.recovery {
+                let was_up = self.wifi.associated;
                 recovery.poll(&mut self.wifi, cx);
+                if !was_up && self.wifi.associated {
+                    // Give DHCP a full awake interval after the synchronous join.
+                    self.power.activity(&mut self.wifi);
+                }
             }
             if self.wifi.associated {
                 LinkState::Up

@@ -58,6 +58,11 @@ impl Rx {
     pub(super) fn enabled(&self) -> bool {
         self.0.is_some()
     }
+    pub(super) fn buffered(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|windows| windows.iter().any(|w| w.oldest.is_some()))
+    }
     pub(super) fn clear(&mut self) {
         if let Some(windows) = &mut self.0 {
             for w in windows {
