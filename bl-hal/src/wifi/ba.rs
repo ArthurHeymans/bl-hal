@@ -106,6 +106,8 @@ pub(super) struct Window {
     agreement: Option<Agreement>,
     transition: Transition,
     slots: [Option<Packet>; WINDOW],
+    // None on the in-order path. Only buffered frames need a gap timer.
+    oldest: Option<u64>,
     data: &'static mut Payloads,
 }
 
@@ -115,6 +117,7 @@ impl Window {
             agreement: None,
             transition: Transition::Steady,
             slots: [None; WINDOW],
+            oldest: None,
             data,
         }
     }
@@ -123,12 +126,13 @@ impl Window {
         self.agreement = None;
         self.transition = Transition::Steady;
         self.slots.fill(None);
+        self.oldest = None;
     }
 
     // DELBA and renegotiation must deliver already acknowledged packets.
     // poll_rx_ethernet drains ready packets before taking another descriptor.
     fn replace(&mut self, next: Option<Agreement>) {
-        if self.slots.iter().all(Option::is_none) {
+        if self.oldest.is_none() {
             self.agreement = next;
             self.transition = Transition::Steady;
         } else {
@@ -145,7 +149,7 @@ impl Window {
         if a.head != seq || a.advance != 0 || !matches!(self.transition, Transition::Steady) {
             return false;
         }
-        if self.slots.iter().any(Option::is_some) {
+        if self.oldest.is_some() {
             RECOVERED.fetch_add(1, Relaxed);
         }
         a.head = (a.head + 1) & MASK;
@@ -167,11 +171,13 @@ impl Window {
             return;
         };
         self.data[index][..frame.len()].copy_from_slice(frame);
+        let arrived = embassy_time_driver::now();
+        self.oldest.get_or_insert(arrived);
         self.slots[index] = Some(Packet {
             seq,
             pn,
             len: frame.len(),
-            arrived: embassy_time_driver::now(),
+            arrived,
         });
         if distance != 0 {
             BUFFERED.fetch_add(1, Relaxed);
@@ -181,6 +187,10 @@ impl Window {
 
     pub(super) fn pop(&mut self, session: &mut CcmpSession, out: &mut [u8]) -> Option<usize> {
         let a = self.agreement.as_mut()?;
+        if self.oldest.is_none() && a.advance == 0 && matches!(self.transition, Transition::Steady)
+        {
+            return None;
+        }
         let now = embassy_time_driver::now();
         loop {
             let mut first = None;
@@ -214,6 +224,9 @@ impl Window {
             }
             let index = first?;
             let p = self.slots[index].take()?;
+            if self.oldest == Some(p.arrived) {
+                self.oldest = self.slots.iter().flatten().map(|p| p.arrived).min();
+            }
             a.head = (a.head + 1) & MASK;
             a.advance = a.advance.saturating_sub(1);
             // An undersized caller buffer drops this MSDU, as for non-BA
@@ -227,7 +240,7 @@ impl Window {
     }
 
     pub(super) fn arm(&self, cx: &core::task::Context<'_>) {
-        if let Some(oldest) = self.slots.iter().flatten().map(|p| p.arrived).min() {
+        if let Some(oldest) = self.oldest {
             embassy_time_driver::schedule_wake(oldest.saturating_add(GAP_TICKS), cx.waker());
         }
     }
