@@ -12,6 +12,7 @@ amsdu = ["ht"]
 he = ["ht", "bl-hal/wifi-he"]
 ht = ["bl-hal/wifi-ht"]
 tcp-echo = ["embassy-net/tcp"]
+tcp-bench = ["embassy-net/tcp"]
 
 [dependencies]
 bl-hal = { path = "../..", features = ["bl618", "memory-x", "wifi-net"] }

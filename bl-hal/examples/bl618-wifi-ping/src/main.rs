@@ -62,6 +62,40 @@ async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
     }
 }
 
+// The peer times each direction separately. Require a verified upload before
+// sending the same number of bytes back, with no overlap between transfers.
+#[cfg(feature = "tcp-bench")]
+async fn tcp_bench(stack: embassy_net::Stack<'_>) {
+    use embassy_net::tcp::TcpSocket;
+    use embedded_io_async::Read as _;
+
+    const BLOCKS: u32 = 8192;
+    let mut rx = [0; 16 * 1024];
+    let mut tx = [0; 16 * 1024];
+    let mut block = [0; 1024];
+    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+    socket.set_timeout(Some(embassy_time::Duration::from_secs(15)));
+    if socket.accept(5003).await.is_err() {
+        return;
+    }
+    for i in 0..BLOCKS {
+        if socket.read_exact(&mut block).await.is_err()
+            || block[..4] != i.to_be_bytes()
+            || block[4..] != [0x5a; 1020]
+        {
+            return;
+        }
+    }
+    for i in 0..BLOCKS {
+        block[..4].copy_from_slice(&i.to_be_bytes());
+        if socket.write_all(&block).await.is_err() {
+            return;
+        }
+    }
+    socket.close();
+    let _ = socket.flush().await;
+}
+
 // Run peer.py on UDP_PEER before boot. Keep the destination fixed at build time.
 #[cfg(feature = "udp-bench")]
 async fn bench(stack: embassy_net::Stack<'_>) -> (u32, u32) {
@@ -431,6 +465,9 @@ async fn wifi_main(spawner: Spawner) {
     }
 
     loop {
+        #[cfg(feature = "tcp-bench")]
+        tcp_bench(stack).await;
+        #[cfg(not(feature = "tcp-bench"))]
         Timer::after_secs(5).await;
     }
 }

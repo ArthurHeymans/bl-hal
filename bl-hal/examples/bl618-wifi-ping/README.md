@@ -37,6 +37,13 @@ successive connections, including a 4 MiB full-duplex transfer. The rate is
 bytes echoed once divided by wall time, not the sum of both directions.
 Build with just `tcp-echo` to skip UDP, or omit both features for ping only.
 
+To measure one-way TCP, enable `tcp-bench` and run `python3 stream.py
+"$BOARD_IP"` after DHCP and any UDP run. The listener on port 5003 verifies
+8 MiB of numbered blocks before returning them. The host times upload until
+the first response byte and download until EOF. This includes turnaround in
+the upload time. Use only on a trusted LAN. The benchmark reuses the UDP
+benchmark's memory after its socket closes.
+
 ## HT20 and Wi-Fi 6
 
 Add `ht` for 802.11n or `he` for 802.11ax. Both are opt-in. For example:
