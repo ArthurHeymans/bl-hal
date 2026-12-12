@@ -122,9 +122,10 @@ reserve part of it as exchange memory. `profile` prints `GLB SRAM_CFG3 EM_SEL`:
 `0x0`, `0x3` and `0xf` leave 160, 128 and 96 KiB respectively. The all-feature
 example uses 24,608 bytes of `.wifi_bss` and 104,096 bytes of `.wifi_ram`.
 That leaves 2,368 bytes on the 128 KiB configuration. Check these sections
-with `llvm-size -A` before growing either buffer. `Wifi::new` returns
-`InvalidDmaMemory` if the complete DMA allocation does not fit. It does not
-change the memory partition.
+with `llvm-size -A` before growing either buffer. The example linker script
+checks the default 128 KiB budget. `Wifi::new` also checks the active partition
+and returns `InvalidDmaMemory` if the complete DMA allocation does not fit.
+Keep the partition fixed while Wi-Fi is active.
 
 The UDP run logs cumulative counters since boot:
 

@@ -509,10 +509,11 @@ fn fence_before_dma() {
 fn dma_base() -> Result<u32, Error> {
     // SRAM_CFG3 assigns the top of WRAM to radio exchange memory. Do not
     // change the partition: another radio may already be using it.
+    use pac::glb::vals::ExchangeMemory;
     let kib = match pac::GLB.sram_cfg3().read().em_sel() {
-        0 => 160,
-        3 => 128,
-        15 => 96,
+        ExchangeMemory::EM_0K => 160,
+        ExchangeMemory::EM_32K => 128,
+        ExchangeMemory::EM_64K => 96,
         _ => return Err(Error::InvalidDmaMemory),
     };
     let raw = WIFI_DMA.0.get() as usize as u32;
@@ -773,6 +774,7 @@ impl<'d> Wifi<'d> {
     /// and initialize the NXMAC controller in passive monitor mode on channel 1.
     ///
     /// Requires the linker script to place `.wifi_ram` inside BL616 WRAM (`> WRAM`).
+    /// Keep the GLB exchange memory partition fixed for the lifetime of this driver.
     pub fn new(peri: Peri<'d, WIFI>) -> Result<Self, Error> {
         let base = dma_base()?;
         let rx1_start = base + offset_of!(WifiDmaMem, rx_buf1) as u32;

@@ -253,12 +253,23 @@ fieldset/CgenCfg2:
       bit_offset: 19
       bit_size: 1
 
+enum/ExchangeMemory:
+  bit_size: 4
+  variants:
+    - name: EM_0K
+      value: 0
+    - name: EM_32K
+      value: 3
+    - name: EM_64K
+      value: 15
+
 fieldset/SramCfg3:
   fields:
     - name: em_sel
-      description: Exchange memory allocation (0 for 0 KiB, 3 for 32 KiB, 15 for 64 KiB).
+      description: Exchange memory reserved at the top of WRAM.
       bit_offset: 0
       bit_size: 4
+      enum: ExchangeMemory
 
 fieldset/WifiPllCfg10:
   fields:

@@ -702,16 +702,17 @@ pub mod regs {
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct SramCfg3(pub u32);
     impl SramCfg3 {
-        ///Exchange memory allocation (0 for 0 KiB, 3 for 32 KiB, 15 for 64 KiB).
+        ///Exchange memory reserved at the top of WRAM.
         #[inline(always)]
-        pub const fn em_sel(&self) -> u8 {
+        pub const fn em_sel(&self) -> super::vals::ExchangeMemory {
             let val = (self.0 >> 0usize) & 0x0f;
-            val as u8
+            super::vals::ExchangeMemory::from_bits(val as u8)
         }
-        ///Exchange memory allocation (0 for 0 KiB, 3 for 32 KiB, 15 for 64 KiB).
+        ///Exchange memory reserved at the top of WRAM.
         #[inline(always)]
-        pub fn set_em_sel(&mut self, val: u8) {
-            self.0 = (self.0 & !(0x0f << 0usize)) | (((val as u32) & 0x0f) << 0usize);
+        pub fn set_em_sel(&mut self, val: super::vals::ExchangeMemory) {
+            self.0 = (self.0 & !(0x0f << 0usize))
+                | (((val.to_bits() as u32) & 0x0f) << 0usize);
         }
     }
     impl Default for SramCfg3 {
@@ -931,6 +932,48 @@ pub mod regs {
     }
 }
 pub mod vals {
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum ExchangeMemory {
+        EM_0K = 0x0,
+        _RESERVED_1 = 0x01,
+        _RESERVED_2 = 0x02,
+        EM_32K = 0x03,
+        _RESERVED_4 = 0x04,
+        _RESERVED_5 = 0x05,
+        _RESERVED_6 = 0x06,
+        _RESERVED_7 = 0x07,
+        _RESERVED_8 = 0x08,
+        _RESERVED_9 = 0x09,
+        _RESERVED_a = 0x0a,
+        _RESERVED_b = 0x0b,
+        _RESERVED_c = 0x0c,
+        _RESERVED_d = 0x0d,
+        _RESERVED_e = 0x0e,
+        EM_64K = 0x0f,
+    }
+    impl ExchangeMemory {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> ExchangeMemory {
+            unsafe { core::mem::transmute(val & 0x0f) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for ExchangeMemory {
+        #[inline(always)]
+        fn from(val: u8) -> ExchangeMemory {
+            ExchangeMemory::from_bits(val)
+        }
+    }
+    impl From<ExchangeMemory> for u8 {
+        #[inline(always)]
+        fn from(val: ExchangeMemory) -> u8 {
+            ExchangeMemory::to_bits(val)
+        }
+    }
     #[repr(u8)]
     #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
     pub enum GpioFunc {
