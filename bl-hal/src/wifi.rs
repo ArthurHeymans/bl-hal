@@ -766,6 +766,8 @@ pub struct Wifi<'d> {
     qos_seq: u16,
     #[cfg(feature = "wifi-ht")]
     ba: ba::Rx,
+    #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+    dtim: Option<Dtim>,
     last_rx_us: u64,
     associated: bool,
     irqs: Irqs,
@@ -877,6 +879,8 @@ impl<'d> Wifi<'d> {
             qos_seq: 0,
             #[cfg(feature = "wifi-ht")]
             ba: ba::Rx::default(),
+            #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+            dtim: None,
             last_rx_us: mtime_now_us(),
             associated: false,
             irqs: Irqs::Disabled,
@@ -984,6 +988,10 @@ impl<'d> Wifi<'d> {
     }
 
     fn reset_link(&mut self) {
+        #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+        {
+            self.dtim = None;
+        }
         // Finish hardware ownership but never retry after a disconnect.
         if let Some(tx) = self.ac1.take_single() {
             let _ = self.wait_tx(tx.started);
@@ -1898,11 +1906,15 @@ impl<'d> Wifi<'d> {
             && mpdu[10..16] == self.bssid
             && mpdu[16..22] == self.bssid
         {
+            self.last_rx_us = mtime_now_us();
+            #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+            {
+                self.dtim = Dtim::from_beacon(&mpdu[24..mpdu_len], self.last_rx_us);
+            }
             #[cfg(feature = "wifi-ht")]
             if self.associated && mpdu_len >= 36 {
                 self.update_bss(&mpdu[36..mpdu_len]);
             }
-            self.last_rx_us = mtime_now_us();
             return None;
         }
 
@@ -2215,10 +2227,17 @@ mod embassy_net_impl {
                         || wifi.ingress_pending()
                     {
                         self.activity(wifi);
+                    } else if !wifi.dtim.as_ref().is_some_and(super::Dtim::allows_idle) {
+                        // Stay awake until we have a fresh, safe beacon schedule.
+                        *self = Self::AwakeUntil(now() + TICK_HZ.div_ceil(10));
                     } else if wifi
                         .send_null(super::StationPower::BufferAtAp)
                         .unwrap_or(false)
+                        // Contention and retries can consume the available slack.
+                        && !wifi.ingress_pending()
+                        && wifi.dtim.as_ref().is_some_and(super::Dtim::allows_idle)
                         && super::machw_set_state(0).is_ok()
+                        && wifi.dtim.as_ref().is_some_and(super::Dtim::allows_idle)
                     {
                         super::IDLE_PERIODS.fetch_add(1, super::Ordering::Relaxed);
                         *self = Self::BufferedUntil(now() + TICK_HZ.div_ceil(50));
@@ -2270,7 +2289,8 @@ mod embassy_net_impl {
 
         /// After one second without unicast RX or local TX, ask the AP to buffer
         /// unicast and idle NXMAC for 20 ms at a time. Stay awake for at least
-        /// 100 ms between waits. Does not power down RF or track multicast DTIM.
+        /// 100 ms between waits. A fresh TIM must leave room to wake before
+        /// the next DTIM. This does not power down the shared RF clocks.
         #[cfg(feature = "embassy")]
         pub fn with_idle_power_save(mut self) -> Self {
             self.power =
@@ -2522,6 +2542,56 @@ mod embassy_net_impl {
 pub use embassy_net_impl::Reassociate;
 #[cfg(feature = "wifi-net")]
 pub use embassy_net_impl::{WifiNetDriver, WifiRxToken, WifiTxToken};
+
+/// Borrow complete tagged elements only. A truncated final element has no value.
+#[cfg(all(feature = "embassy", feature = "wifi-net"))]
+fn elements(mut ies: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    core::iter::from_fn(move || {
+        let [id, n, rest @ ..] = ies else { return None };
+        let (ie, tail) = rest.split_at_checked(*n as usize)?;
+        ies = tail;
+        Some((*id, ie))
+    })
+}
+
+#[cfg(all(feature = "embassy", feature = "wifi-net"))]
+struct Dtim {
+    observed_us: u64,
+    interval_us: u64,
+    next_us: u64,
+}
+
+#[cfg(all(feature = "embassy", feature = "wifi-net"))]
+impl Dtim {
+    fn from_beacon(body: &[u8], observed_us: u64) -> Option<Self> {
+        let (fixed, ies) = body.split_first_chunk::<12>()?;
+        let interval_us = u64::from(u16::from_le_bytes([fixed[8], fixed[9]])) * 1024;
+        let (_, tim) = elements(ies).find(|(id, _)| *id == 5)?;
+        let &[count, period, control, _, ..] = tim else {
+            return None;
+        };
+        // A DTIM with buffered group traffic keeps us awake until a new beacon.
+        if interval_us == 0 || count >= period || (count == 0 && control & 1 != 0) {
+            return None;
+        }
+        let intervals = if count == 0 { period } else { count };
+        // Subtract the AP's beacon transmit delay relative to the nominal TBTT.
+        let tsf = u64::from_le_bytes(fixed[..8].try_into().ok()?);
+        let next_us = interval_us * u64::from(intervals) - tsf % interval_us;
+        Some(Self {
+            observed_us,
+            interval_us,
+            next_us,
+        })
+    }
+
+    fn allows_idle(&self) -> bool {
+        // Bound both the age of this estimate and the idle + wake budget.
+        // The extra 25 ms covers MAC activation and receive scheduling slack.
+        let age = mtime_now_us().wrapping_sub(self.observed_us);
+        age < self.interval_us && self.next_us.saturating_sub(age) > 45_000
+    }
+}
 
 fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) -> Option<ApInfo> {
     if frame.len() < 36 {

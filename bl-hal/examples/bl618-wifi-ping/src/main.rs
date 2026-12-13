@@ -160,9 +160,10 @@ async fn echo_task(stack: embassy_net::Stack<'static>) -> ! {
     use embassy_net::tcp::TcpSocket;
     use embassy_time::Duration;
 
-    // Budget 16 KiB across both tasks for the spare stream listener.
+    // Leave room for the stream listeners and diagnostics without shrinking
+    // the primary one-way benchmark's send or receive window.
     const CAPACITY: usize = if cfg!(feature = "tcp-bench") {
-        12 * 1024
+        10 * 1024
     } else {
         16 * 1024
     };

@@ -364,15 +364,7 @@ pub enum Mode {
     },
 }
 
-/// Borrow complete tagged elements only. A truncated final element has no value.
-fn elements(mut ies: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    core::iter::from_fn(move || {
-        let [id, n, rest @ ..] = ies else { return None };
-        let (ie, tail) = rest.split_at_checked(*n as usize)?;
-        ies = tail;
-        Some((*id, ie))
-    })
-}
+use super::elements;
 
 fn wmm_parameters(ie: &[u8]) -> bool {
     ie.len() == 24 && ie.starts_with(&[0, 0x50, 0xf2, 2, 1, 1])
