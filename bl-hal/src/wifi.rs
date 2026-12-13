@@ -284,7 +284,7 @@ pub struct ScanStats {
 
 // Leave space for descriptors and an aggregate arriving while the CPU drains RX.
 const RX_BUF1_LEN: usize = if cfg!(feature = "wifi-ht") {
-    32 * 1024
+    34 * 1024
 } else {
     16 * 1024
 };
@@ -2587,7 +2587,7 @@ mod embassy_net_impl {
             // Embassy Ethernet MTU includes the 14-byte Ethernet II header (1500 IP + 14).
             caps.max_transmission_unit = 1514;
             // smoltcp also uses this to cap the advertised TCP receive window.
-            // A 32 KiB HT ring holds sixteen full MPDUs including RX headers,
+            // A 34 KiB HT ring holds sixteen full MPDUs including RX headers,
             // descriptors and wrap slack. Preserve the legacy 16 KiB budget.
             caps.max_burst_size = Some(if cfg!(feature = "wifi-ht") { 16 } else { 6 });
             caps

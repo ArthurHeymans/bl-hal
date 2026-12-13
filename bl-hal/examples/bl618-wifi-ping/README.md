@@ -178,16 +178,16 @@ of cached RAM for twelve frames on best-effort TID 0 and four frames on
 one secondary TID. Setup requests that arrive during the WPA2 handshake
 wait for installation of the pairwise key. The example places these windows in `.wifi_bss` in cached
 WRAM. Startup clears this section before enabling caches. The DMA ring uses
-a separate uncached region. HT and HE use a 32 KiB data ring and advertise
-16 KiB RX aggregates. The driver declines additional agreements. It releases
+a separate uncached region. HT and HE use a 34 KiB data ring and advertise
+32 KiB RX aggregates. The driver declines additional agreements. It releases
 frames in sequence order and skips unresolved gaps after 50 ms. `embassy-net`
 schedules the wakeup. Direct polling users must keep polling during gaps.
 
 The linker describes 160 KiB of physical WRAM. The boot configuration can
 reserve part of it as exchange memory. `profile` prints `GLB SRAM_CFG3 EM_SEL`:
 `0x0`, `0x3` and `0xf` leave 160, 128 and 96 KiB respectively. The all-feature
-example uses 24,608 bytes of `.wifi_bss` and 104,096 bytes of `.wifi_ram`.
-That leaves 2,368 bytes on the 128 KiB configuration. Check these sections
+example uses 24,608 bytes of `.wifi_bss` and 106,144 bytes of `.wifi_ram`.
+That leaves 320 bytes on the 128 KiB configuration. Check these sections
 with `llvm-size -A` before growing either buffer. The example linker script
 checks the default 128 KiB budget. `Wifi::new` also checks the active partition
 and returns `InvalidDmaMemory` if the complete DMA allocation does not fit.
