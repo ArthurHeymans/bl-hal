@@ -88,7 +88,7 @@ impl Wifi<'_> {
                 && self.associated
                 && self.ccmp.is_some()
             {
-                let _ = buf.single(self, n);
+                super::account_tx(buf.single(self, n));
             }
             self.amsdu = Some(buf);
         }
@@ -114,10 +114,10 @@ impl Wifi<'_> {
             };
         let paired = if let Some(n) = buf.held.take() {
             if bulk && buf.first[..6] == eth[..6] {
-                let _ = buf.pair(self, n, eth);
+                super::account_tx(buf.pair(self, n, eth));
                 true
             } else {
-                let _ = buf.single(self, n);
+                super::account_tx(buf.single(self, n));
                 false
             }
         } else {

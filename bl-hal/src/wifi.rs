@@ -86,6 +86,19 @@ static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
 static IDLE_PERIODS: AtomicU32 = AtomicU32::new(0);
 static CCMP_DECRYPT_OK: AtomicU32 = AtomicU32::new(0);
 static CCMP_DECRYPT_FAIL: AtomicU32 = AtomicU32::new(0);
+static TX_ERRORS: AtomicU32 = AtomicU32::new(0);
+static TX_UNACKED: AtomicU32 = AtomicU32::new(0);
+static RX_RESYNCS: AtomicU32 = AtomicU32::new(0);
+static RX_NEAR_FULL: AtomicU32 = AtomicU32::new(0);
+
+// Embassy tokens cannot return a submission error to smoltcp. Count failed
+// operations separately from frames which exhausted their ACK retries.
+#[cfg(feature = "wifi-net")]
+fn account_tx<T>(result: Result<T, Error>) {
+    if result.is_err() {
+        TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Diagnostic counters for Wi-Fi IRQ and CCMP activity.
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +108,16 @@ pub struct WifiDiag {
     pub idle_periods: u32,
     pub ccmp_ok: u32,
     pub ccmp_fail: u32,
+    pub tx_errors: u32,
+    pub tx_unacked: u32,
+    pub rx_resyncs: u32,
+    pub rx_near_full: u32,
+    #[cfg(feature = "wifi-ht")]
+    pub ba_skipped: u32,
+    #[cfg(feature = "wifi-ht")]
+    pub ba_full: u32,
+    #[cfg(feature = "wifi-ht")]
+    pub tx_prefix: u32,
     #[cfg(feature = "wifi-ht")]
     pub ba_accepted: u32,
     #[cfg(feature = "wifi-ht")]
@@ -124,6 +147,16 @@ pub fn diagnostics() -> WifiDiag {
         idle_periods: IDLE_PERIODS.load(Ordering::Relaxed),
         ccmp_ok: CCMP_DECRYPT_OK.load(Ordering::Relaxed),
         ccmp_fail: CCMP_DECRYPT_FAIL.load(Ordering::Relaxed),
+        tx_errors: TX_ERRORS.load(Ordering::Relaxed),
+        tx_unacked: TX_UNACKED.load(Ordering::Relaxed),
+        rx_resyncs: RX_RESYNCS.load(Ordering::Relaxed),
+        rx_near_full: RX_NEAR_FULL.load(Ordering::Relaxed),
+        #[cfg(feature = "wifi-ht")]
+        ba_skipped: ba::SKIPPED.load(Ordering::Relaxed),
+        #[cfg(feature = "wifi-ht")]
+        ba_full: ba::FULL.load(Ordering::Relaxed),
+        #[cfg(feature = "wifi-ht")]
+        tx_prefix: ampdu::PREFIX.load(Ordering::Relaxed),
         #[cfg(feature = "wifi-ht")]
         ba_accepted: ba::ACCEPTED.load(Ordering::Relaxed),
         #[cfg(feature = "wifi-ht")]
@@ -623,6 +656,19 @@ impl RxRing {
 
         fence_after_dma();
 
+        if !self.is_buf2 {
+            let read = self.rd & 0x7fff_ffff;
+            let write = wr & 0x7fff_ffff;
+            let free = if write > read {
+                (self.end - self.start).saturating_sub(write - read)
+            } else {
+                read - write
+            };
+            // Low headroom is a pressure sample, not proof of an overrun.
+            if free < RXDESC_SIZE + 20 + 1600 {
+                RX_NEAR_FULL.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // Hardware skips the tail if fewer than 156 bytes (sizeof(rxdesc)) remain before end.
         let mut rd_addr = self.rd & 0x7FFF_FFFF;
         let mut wrap_bit = self.rd & 0x8000_0000;
@@ -635,6 +681,7 @@ impl RxRing {
         }
 
         if (rd_addr & 3) != 0 || rd_addr < self.start || rd_addr > self.end - RXDESC_SIZE {
+            RX_RESYNCS.fetch_add(1, Ordering::Relaxed);
             self.write_rd(wr);
             return None;
         }
@@ -642,6 +689,7 @@ impl RxRing {
         let hd_ptr = core::ptr::with_exposed_provenance::<RxHd>(rd_addr as usize + RX_HD_OFFSET);
         let pattern = unsafe { core::ptr::addr_of!((*hd_ptr).upatternrx).read_volatile() };
         if pattern != RX_HD_PATTERN {
+            RX_RESYNCS.fetch_add(1, Ordering::Relaxed);
             self.write_rd(wr);
             return None;
         }
@@ -1868,7 +1916,14 @@ impl<'d> Wifi<'d> {
             let flags = core::ptr::with_exposed_provenance_mut::<u8>(self.tx_buf_addr as usize + 1);
             unsafe { flags.write_volatile(flags.read_volatile() | 0x08) };
             let retry = self.kick(tx.len, true, rate, tx.kind);
-            return Ok(self.wait_tx(retry.started)?.acked);
+            let delivered = self.wait_tx(retry.started)?.acked;
+            if !delivered {
+                TX_UNACKED.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(delivered);
+        }
+        if !acked && tx.unicast {
+            TX_UNACKED.fetch_add(1, Ordering::Relaxed);
         }
         Ok(acked)
     }
@@ -2392,9 +2447,9 @@ mod embassy_net_impl {
             // Prepare in cached RAM while the previous frame is on air.
             let mut frame = [0; TX_BUF_LEN];
             let prepared = self.wifi.prepare_data(&tx_buf[..clamped], &mut frame);
-            if let Ok(len) = prepared {
-                let _ = self.wifi.submit(&frame[..len], super::TxKind::Single);
-            }
+            super::account_tx(
+                prepared.and_then(|len| self.wifi.submit(&frame[..len], super::TxKind::Single)),
+            );
             res
         }
     }
@@ -2505,7 +2560,7 @@ mod embassy_net_impl {
             #[cfg(not(feature = "wifi-ht"))]
             {
                 NET_WAKER.register(cx.waker());
-                let _ = self.wifi.finish_data();
+                super::account_tx(self.wifi.finish_data());
             }
             #[cfg(feature = "embassy")]
             if self.power.poll(&mut self.wifi, cx) {

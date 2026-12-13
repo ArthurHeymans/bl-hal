@@ -216,6 +216,9 @@ struct TxWait {
     rx: u32,
     idle: u32,
     irq: u32,
+    errors: u32,
+    unacked: u32,
+    prefix: u32,
 }
 
 #[cfg(all(feature = "tcp-bench", feature = "profile", feature = "ht"))]
@@ -232,10 +235,10 @@ async fn report_waits(
 ) -> ! {
     loop {
         let w = WAITS.receive().await;
-        let mut line: String<192> = String::new();
+        let mut line: String<256> = String::new();
         let _ = writeln!(
             line,
-            "TCP port={} wait_us={} submitted={} queued={} batches={} retries={} rx={} idle={} irq={} capacity={}\r",
+            "TCP port={} wait_us={} submitted={} queued={} batches={} retries={} rx={} idle={} irq={} capacity={} errors={} unacked={} prefix={}\r",
             w.port,
             w.micros,
             w.submitted,
@@ -245,7 +248,10 @@ async fn report_waits(
             w.rx,
             w.idle,
             w.irq,
-            w.capacity
+            w.capacity,
+            w.errors,
+            w.unacked,
+            w.prefix
         );
         let _ = console.write_all(line.as_bytes()).await;
     }
@@ -308,6 +314,9 @@ async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) 
                     rx: after.ccmp_ok.wrapping_sub(before.ccmp_ok),
                     idle: after.idle_periods.wrapping_sub(before.idle_periods),
                     irq: after.irq_count.wrapping_sub(before.irq_count),
+                    errors: after.tx_errors.wrapping_sub(before.tx_errors),
+                    unacked: after.tx_unacked.wrapping_sub(before.tx_unacked),
+                    prefix: after.tx_prefix.wrapping_sub(before.tx_prefix),
                 };
             }
         }
@@ -702,8 +711,15 @@ async fn wifi_main(spawner: Spawner) {
             let d = bl_hal::wifi::diagnostics();
             let _ = writeln!(
                 line,
-                "TX A-MPDU batches={} retried={}\r",
-                d.tx_batches, d.tx_retried
+                "TX A-MPDU batches={} retried={} prefix={} errors={} unacked={}\r",
+                d.tx_batches, d.tx_retried, d.tx_prefix, d.tx_errors, d.tx_unacked
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+            line.clear();
+            let _ = writeln!(
+                line,
+                "RX ring near_full={} resyncs={} reorder_full={} skipped={}\r",
+                d.rx_near_full, d.rx_resyncs, d.ba_full, d.ba_skipped
             );
             let _ = console.write_all(line.as_bytes()).await;
         }

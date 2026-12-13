@@ -21,6 +21,7 @@ const LAST: u32 = UNDER_BA | (7 << 19) | INTERRUPT;
 
 pub(super) static BATCHES: AtomicU32 = AtomicU32::new(0);
 pub(super) static RETRIED: AtomicU32 = AtomicU32::new(0);
+pub(super) static PREFIX: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Default)]
 enum Agreement {
@@ -67,10 +68,16 @@ impl Building {
     fn ack_bitmap(&self, body: &[u8], missing: &mut u16) {
         let sn = u16::from_le_bytes([body[0], body[1]]) >> 4;
         let bits = &body[2..];
+        let prefix = usize::from(sn.wrapping_sub(self.ssn) & 4095);
+        if (1..self.count).contains(&prefix) {
+            PREFIX.fetch_add(prefix as u32, Ordering::Relaxed);
+        }
         for i in 0..self.count {
             let off = usize::from((self.ssn + i as u16).wrapping_sub(sn) & 4095);
-            // A sequence behind the receiver's window is no longer retryable.
-            if off > 2048 || bits.get(off / 8).is_some_and(|b| b & (1 << (off % 8)) != 0) {
+            // The response can start at the first MPDU the AP decoded, not
+            // the first one sent. An omitted prefix is not an implicit ACK.
+            // Keep those holes for retry with their original SN and PN.
+            if bits.get(off / 8).is_some_and(|b| b & (1 << (off % 8)) != 0) {
                 *missing &= !(1 << i);
             }
         }
@@ -389,12 +396,12 @@ impl Wifi<'_> {
         NET_WAKER.register(cx.waker());
         if self.irqs != Irqs::RxTx {
             // Without a TX binding, submit the tail synchronously as before.
-            let _ = self.flush_batch();
-            let _ = self.finish_data();
+            account_tx(self.flush_batch());
+            account_tx(self.finish_data());
         }
         self.poll_completion(cx);
         if matches!(self.ac1, Ac1::Idle) && self.batch.building.count != 0 {
-            let _ = self.flush_batch();
+            account_tx(self.flush_batch());
             // Arm the new chain's timeout even if no more traffic arrives.
             self.poll_completion(cx);
         }
@@ -417,10 +424,10 @@ impl Wifi<'_> {
         if status & TX_STAT_DONE != 0 || elapsed > TX_TIMEOUT_US {
             match self.ac1 {
                 Ac1::Aggregate(_) => {
-                    let _ = self.complete_batch();
+                    account_tx(self.complete_batch());
                 }
                 Ac1::Single(_) => {
-                    let _ = self.finish_data();
+                    account_tx(self.finish_data());
                 }
                 Ac1::Idle => unreachable!(),
             }
@@ -559,7 +566,9 @@ impl Wifi<'_> {
             if !self.wait_tx(tx.started)?.acked {
                 self.wait_idle()?;
                 let last = self.kick(tx.len, true, RATE_HT_MCS0, kind);
-                let _ = self.wait_tx(last.started)?;
+                if !self.wait_tx(last.started)?.acked {
+                    TX_UNACKED.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         Ok(())

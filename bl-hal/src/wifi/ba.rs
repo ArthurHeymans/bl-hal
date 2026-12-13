@@ -60,6 +60,8 @@ pub(super) fn setup() -> RxSetup {
 pub(super) static RELEASED: AtomicU32 = AtomicU32::new(0);
 pub(super) static BUFFERED: AtomicU32 = AtomicU32::new(0);
 pub(super) static RECOVERED: AtomicU32 = AtomicU32::new(0);
+pub(super) static SKIPPED: AtomicU32 = AtomicU32::new(0);
+pub(super) static FULL: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct Packet {
@@ -235,6 +237,7 @@ impl Window {
             .iter()
             .position(Option::is_none)
         else {
+            FULL.fetch_add(1, Relaxed);
             return;
         };
         self.data[index][..frame.len()].copy_from_slice(frame);
@@ -275,6 +278,9 @@ impl Window {
                 }
             }
             let skip = gap.min(a.advance);
+            if skip != 0 {
+                SKIPPED.fetch_add(u32::from(skip), Relaxed);
+            }
             a.head = (a.head + skip) & MASK;
             a.advance -= skip;
             if gap > skip {
