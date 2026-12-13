@@ -26,6 +26,37 @@ const WMM: [u8; 9] = [221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0];
 pub(super) static HE_RX: AtomicU32 = AtomicU32::new(0);
 pub(super) static HE_TX: AtomicU32 = AtomicU32::new(0);
 pub(super) static ACCEPTED: AtomicU32 = AtomicU32::new(0);
+// Per-association evidence. No request, an expired request and a lost
+// response all require different follow-up when throughput falls.
+static REQUESTS: AtomicU32 = AtomicU32::new(0);
+static EXPIRED: AtomicU32 = AtomicU32::new(0);
+static DECLINED: AtomicU32 = AtomicU32::new(0);
+static UNACKED: AtomicU32 = AtomicU32::new(0);
+static UNKNOWN_BAR: AtomicU32 = AtomicU32::new(0);
+static INSTALLED: AtomicU32 = AtomicU32::new(0);
+
+/// Receive Block Ack setup since the last peer registration. The TID mask
+/// records installations, not currently active agreements.
+#[derive(Debug, Clone, Copy)]
+pub struct RxSetup {
+    pub requests: u32,
+    pub expired: u32,
+    pub declined: u32,
+    pub unacked_responses: u32,
+    pub unknown_bars: u32,
+    pub installed_tids: u32,
+}
+
+pub(super) fn setup() -> RxSetup {
+    RxSetup {
+        requests: REQUESTS.load(Relaxed),
+        expired: EXPIRED.load(Relaxed),
+        declined: DECLINED.load(Relaxed),
+        unacked_responses: UNACKED.load(Relaxed),
+        unknown_bars: UNKNOWN_BAR.load(Relaxed),
+        installed_tids: INSTALLED.load(Relaxed),
+    }
+}
 pub(super) static RELEASED: AtomicU32 = AtomicU32::new(0);
 pub(super) static BUFFERED: AtomicU32 = AtomicU32::new(0);
 pub(super) static RECOVERED: AtomicU32 = AtomicU32::new(0);
@@ -481,6 +512,16 @@ impl Wifi<'_> {
         if !(1..=2007).contains(&aid) {
             return Err(Error::ConnectFailed);
         }
+        for count in [
+            &REQUESTS,
+            &EXPIRED,
+            &DECLINED,
+            &UNACKED,
+            &UNKNOWN_BAR,
+            &INSTALLED,
+        ] {
+            count.store(0, Relaxed);
+        }
         self.batch.aid = aid;
         if let Err(e) = Self::write_peer(Some(self.bssid)) {
             let _ = Self::write_peer(None);
@@ -578,14 +619,20 @@ impl Wifi<'_> {
             return;
         }
         let tid = frame[17] >> 4;
-        if let Some(w) = self.ba.candidate(tid)
-            && let State::Active(a) = &mut w.state
-        {
-            let ssn = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
-            let d = ssn.wrapping_sub(a.head) & MASK;
-            if d < HALF {
-                a.advance = a.advance.max(d);
-            }
+        // A BAR can arrive on RX2 while we drain the old agreement. It
+        // belongs to the negotiated replacement, not the retired window.
+        let agreement = self.ba.candidate(tid).and_then(|w| match &mut w.state {
+            State::Active(a) | State::Draining { next: Some(a), .. } => Some(a),
+            _ => None,
+        });
+        let Some(a) = agreement else {
+            UNKNOWN_BAR.fetch_add(1, Relaxed);
+            return;
+        };
+        let ssn = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
+        let d = ssn.wrapping_sub(a.head) & MASK;
+        if d < HALF {
+            a.advance = a.advance.max(d);
         }
     }
 
@@ -620,6 +667,7 @@ impl Wifi<'_> {
         if frame[25] != 0 || frame.len() < 33 {
             return;
         }
+        REQUESTS.fetch_add(1, Relaxed);
         let token = frame[26];
         let params = u16::from_le_bytes([frame[27], frame[28]]);
         let tid = ((params >> 2) & 15) as u8;
@@ -657,8 +705,11 @@ impl Wifi<'_> {
             let state = &mut windows[index].state;
             if matches!(state, State::AwaitingKey(_))
                 && let State::AwaitingKey(proposal) = core::mem::take(state)
-                && mtime_now_us().wrapping_sub(proposal.requested_at) < SETUP_TIMEOUT_US
             {
+                if mtime_now_us().wrapping_sub(proposal.requested_at) >= SETUP_TIMEOUT_US {
+                    EXPIRED.fetch_add(1, Relaxed);
+                    continue;
+                }
                 let params = (u16::from(proposal.tid) << 2) | 2;
                 self.answer_addba(proposal, params, false);
             }
@@ -695,7 +746,12 @@ impl Wifi<'_> {
             pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(true));
             w.replace(Some(proposal));
             ACCEPTED.fetch_add(1, Relaxed);
+            INSTALLED.fetch_or(1 << tid, Relaxed);
+        } else if !accept {
+            DECLINED.fetch_add(1, Relaxed);
         }
-        let _ = self.send_raw_80211(&rsp, RATE_6M_OFDM);
+        if !self.send_raw_80211(&rsp, RATE_6M_OFDM).unwrap_or(false) {
+            UNACKED.fetch_add(1, Relaxed);
+        }
     }
 }

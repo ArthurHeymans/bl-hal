@@ -28,7 +28,13 @@ pub use amsdu::TxStorage;
 #[cfg(feature = "wifi-he")]
 pub use ba::{BssColor, HeMaxMcs};
 #[cfg(feature = "wifi-ht")]
-pub use ba::{Mode, RxStorage};
+pub use ba::{Mode, RxSetup, RxStorage};
+
+/// Snapshot receive agreement negotiation separately from the traffic counters.
+#[cfg(feature = "wifi-ht")]
+pub fn rx_setup() -> RxSetup {
+    ba::setup()
+}
 // fhost_rc_rate_ctrl_info: format 5 = HE SU, BW 0 = 20 MHz.
 #[cfg(feature = "wifi-he")]
 const HE_SU: u32 = 5 << 11;

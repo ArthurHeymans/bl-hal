@@ -604,6 +604,19 @@ async fn wifi_main(spawner: Spawner) {
         #[cfg(feature = "ht")]
         {
             line.clear();
+            let setup = bl_hal::wifi::rx_setup();
+            let _ = writeln!(
+                line,
+                "RX setup requests={} expired={} declined={} unacked={} unknown_bar={} tids={:#x}\r",
+                setup.requests,
+                setup.expired,
+                setup.declined,
+                setup.unacked_responses,
+                setup.unknown_bars,
+                setup.installed_tids
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+            line.clear();
             let d = bl_hal::wifi::diagnostics();
             let _ = writeln!(
                 line,
