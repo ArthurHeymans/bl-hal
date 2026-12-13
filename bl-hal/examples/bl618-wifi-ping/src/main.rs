@@ -22,16 +22,53 @@ bind_interrupts!(struct Irqs {
     MAC_INT_TX_TRIGGER => bl_hal::wifi::InterruptHandler;
 });
 
+#[derive(Clone, Copy)]
+struct Target {
+    ssid: &'static str,
+    bssid: Option<[u8; 6]>,
+    passphrase: &'static [u8],
+}
+
+impl Target {
+    fn scan(self, wifi: &mut Wifi<'_>, channel: u8, best: &mut Option<ApInfo>) {
+        let mut aps = [ApInfo::EMPTY; 16];
+        let Ok(stats) = wifi.scan_channel(channel, 150, &mut aps) else {
+            return;
+        };
+        for ap in &aps[..stats.aps_found] {
+            if ap.ssid_str() == self.ssid
+                && (1..=13).contains(&ap.channel)
+                && (!self.passphrase.is_empty() || ap.rsn_group_cipher.is_none())
+                && self.bssid.is_none_or(|bssid| bssid == ap.bssid)
+                && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm)
+            {
+                *best = Some(*ap);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+enum Discovery {
+    #[default]
+    RetryKnown,
+    Scanning {
+        channel: u8,
+        best: Option<ApInfo>,
+    },
+}
+
 struct Station {
     ap: ApInfo,
-    passphrase: &'static [u8],
+    discovery: Discovery,
+    target: Target,
     trng: bl_hal::trng::Trng<'static>,
     sha: crypto::Sha256<'static>,
 }
 
 impl Station {
     fn join(&mut self, wifi: &mut Wifi<'_>, timeout_ms: u32) -> Result<u16, bl_hal::wifi::Error> {
-        if self.passphrase.is_empty() {
+        if self.target.passphrase.is_empty() {
             return wifi.connect_open(&self.ap, timeout_ms);
         }
         let mut nonce = [0; 32];
@@ -40,7 +77,7 @@ impl Station {
             .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
         wifi.connect_wpa2_with_sha(
             &self.ap,
-            self.passphrase,
+            self.target.passphrase,
             nonce,
             Some(&mut self.sha),
             timeout_ms,
@@ -49,13 +86,39 @@ impl Station {
 }
 
 impl bl_hal::wifi::Reassociate for Station {
-    fn rejoin(&mut self, wifi: &mut Wifi<'_>) -> Result<(), bl_hal::wifi::Error> {
-        self.join(wifi, 750)?;
-        if wifi.send_null_data()? {
-            Ok(())
-        } else {
-            Err(bl_hal::wifi::Error::ConnectFailed)
+    fn poll_discovery(
+        &mut self,
+        wifi: &mut Wifi<'_>,
+    ) -> core::task::Poll<Result<(), bl_hal::wifi::Error>> {
+        use core::task::Poll;
+        let Discovery::Scanning { channel, best } = &mut self.discovery else {
+            return Poll::Ready(Ok(()));
+        };
+        self.target.scan(wifi, *channel, best);
+        if *channel < 13 {
+            *channel += 1;
+            return Poll::Pending;
         }
+        *channel = 1;
+        let Some(ap) = best.take() else {
+            return Poll::Ready(Err(bl_hal::wifi::Error::ConnectFailed));
+        };
+        self.ap = ap;
+        Poll::Ready(Ok(()))
+    }
+
+    fn rejoin(&mut self, wifi: &mut Wifi<'_>) -> Result<(), bl_hal::wifi::Error> {
+        // Retry the last channel once. A failed join schedules discovery.
+        self.discovery = Discovery::Scanning {
+            channel: 1,
+            best: None,
+        };
+        self.join(wifi, 750)?;
+        if !wifi.send_null_data()? {
+            return Err(bl_hal::wifi::Error::ConnectFailed);
+        }
+        self.discovery = Discovery::RetryKnown;
+        Ok(())
     }
 }
 
@@ -411,26 +474,15 @@ async fn wifi_main(spawner: Spawner) {
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
+    let target = Target {
+        ssid: target_ssid,
+        passphrase: target_pass.as_bytes(),
+        bssid: BSSID,
+    };
     let ap = loop {
-        let mut best: Option<ApInfo> = None;
-        // Reuse the full table on each channel. A busy early channel must
-        // not prevent discovery of the selected AP on a later one.
-        let mut aps = [ApInfo::EMPTY; 16];
+        let mut best = None;
         for ch in 1..=13 {
-            let Ok(stats) = wifi.scan_channel(ch, 150, &mut aps) else {
-                continue;
-            };
-            for ap in &aps[..stats.aps_found] {
-                // A missing RSN element can also mean a truncated beacon.
-                // Never downgrade a configured WPA2 join to open mode.
-                if ap.ssid_str() == target_ssid
-                    && (!target_pass.is_empty() || ap.rsn_group_cipher.is_none())
-                    && BSSID.is_none_or(|bssid| bssid == ap.bssid)
-                    && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm)
-                {
-                    best = Some(*ap);
-                }
-            }
+            target.scan(&mut wifi, ch, &mut best);
         }
         if let Some(ap) = best {
             break ap;
@@ -456,7 +508,8 @@ async fn wifi_main(spawner: Spawner) {
 
     let station = STATION.init(Station {
         ap,
-        passphrase: target_pass.as_bytes(),
+        target,
+        discovery: Discovery::RetryKnown,
         trng: parts.trng,
         sha: parts.sha,
     });

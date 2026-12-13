@@ -2097,6 +2097,15 @@ mod embassy_net_impl {
     /// fresh nonces for WPA2, and do not call back into the Embassy stack.
     #[cfg(feature = "embassy")]
     pub trait Reassociate: Send {
+        /// Optionally refresh the target while disconnected. Return `Pending`
+        /// to yield between channels. The runner schedules the next step.
+        fn poll_discovery(
+            &mut self,
+            _wifi: &mut Wifi<'_>,
+        ) -> core::task::Poll<Result<(), super::Error>> {
+            core::task::Poll::Ready(Ok(()))
+        }
+
         /// Attempt one association. On failure the driver backs off and retries.
         fn rejoin(&mut self, wifi: &mut Wifi<'_>) -> Result<(), super::Error>;
     }
@@ -2133,7 +2142,16 @@ mod embassy_net_impl {
                         }
                     }
                     Check::Retry { delay_secs } => {
-                        self.check = if self.policy.rejoin(wifi).is_ok() && wifi.associated {
+                        let core::task::Poll::Ready(target) = self.policy.poll_discovery(wifi)
+                        else {
+                            self.due = now() + TICK_HZ.div_ceil(100);
+                            schedule_wake(self.due, cx.waker());
+                            return;
+                        };
+                        self.check = if target.is_ok()
+                            && self.policy.rejoin(wifi).is_ok()
+                            && wifi.associated
+                        {
                             // Re-poll ingress and DHCP. The join consumed RX
                             // descriptors directly and may have masked the IRQ.
                             cx.waker().wake_by_ref();
@@ -2370,6 +2388,8 @@ mod embassy_net_impl {
             cx: &mut Context<'_>,
         ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
             if !self.wifi.associated {
+                // A failed join can leave the MAC in monitor mode. Never
+                // hand those frames to the network stack during discovery.
                 return None;
             }
             #[cfg(feature = "embassy")]
