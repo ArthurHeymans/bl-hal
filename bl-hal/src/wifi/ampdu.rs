@@ -118,6 +118,21 @@ impl Building {
     }
 }
 
+#[test]
+fn a_late_bitmap_start_does_not_ack_the_missing_prefix() {
+    // Captured compressed BA: starting sequence control and bitmap only.
+    // The AP acknowledged SN 1666, not the seven preceding MPDUs.
+    let body = include_bytes!("../../tests/data/ba-1666.bin");
+    let frames = Building {
+        ssn: 1659,
+        count: 10,
+        ..Building::default()
+    };
+    let mut missing = (1 << frames.count) - 1;
+    frames.ack_bitmap(body, &mut missing);
+    assert_eq!(missing, 0b11_0111_1111);
+}
+
 pub(super) struct Flight {
     pool: u32,
     frames: Building,
