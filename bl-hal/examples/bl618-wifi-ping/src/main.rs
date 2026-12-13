@@ -199,14 +199,31 @@ async fn spare_stream(stack: embassy_net::Stack<'static>) -> ! {
     let mut rx = [0; 4096];
     let mut tx = [0; 4096];
     loop {
-        tcp_bench(stack, &mut rx, &mut tx).await;
+        let _ = tcp_bench(stack, &mut rx, &mut tx).await;
     }
 }
+
+#[cfg(all(feature = "tcp-bench", feature = "profile", feature = "ht"))]
+#[derive(Default)]
+struct TxWait {
+    port: u16,
+    micros: u64,
+    submitted: u32,
+    queued: usize,
+    batches: u32,
+    retries: u32,
+    rx: u32,
+    idle: u32,
+    irq: u32,
+}
+
+#[cfg(all(feature = "tcp-bench", not(all(feature = "profile", feature = "ht"))))]
+type TxWait = ();
 
 // The peer times each direction separately. Require a verified upload before
 // sending the same number of bytes back, with no overlap between transfers.
 #[cfg(feature = "tcp-bench")]
-async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) {
+async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) -> Option<TxWait> {
     use embassy_net::tcp::TcpSocket;
     use embedded_io_async::Read as _;
 
@@ -214,25 +231,58 @@ async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) 
     let mut block = [0; 1024];
     let mut socket = TcpSocket::new(stack, rx, tx);
     socket.set_timeout(Some(embassy_time::Duration::from_secs(15)));
-    if socket.accept(5003).await.is_err() {
-        return;
-    }
+    socket.accept(5003).await.ok()?;
     for i in 0..BLOCKS {
         if socket.read_exact(&mut block).await.is_err()
             || block[..4] != i.to_be_bytes()
             || block[4..] != [0x5a; 1020]
         {
-            return;
+            return None;
         }
     }
-    for i in 0..BLOCKS {
-        block[..4].copy_from_slice(&i.to_be_bytes());
-        if socket.write_all(&block).await.is_err() {
-            return;
+    #[cfg(all(feature = "profile", feature = "ht"))]
+    let mut worst = TxWait {
+        port: socket.remote_endpoint()?.port,
+        ..TxWait::default()
+    };
+    // Include the last ACK wait. A lost tail may never block a write.
+    for i in 0..=BLOCKS {
+        #[cfg(all(feature = "profile", feature = "ht"))]
+        let (queued, before, start) = (
+            socket.send_queue(),
+            bl_hal::wifi::diagnostics(),
+            Instant::now(),
+        );
+        if i == BLOCKS {
+            socket.close();
+            socket.flush().await.ok()?;
+        } else {
+            block[..4].copy_from_slice(&i.to_be_bytes());
+            socket.write_all(&block).await.ok()?;
+        }
+        #[cfg(all(feature = "profile", feature = "ht"))]
+        {
+            let micros = start.elapsed().as_micros();
+            if micros > worst.micros {
+                let after = bl_hal::wifi::diagnostics();
+                worst = TxWait {
+                    port: worst.port,
+                    micros,
+                    submitted: i * 1024,
+                    queued,
+                    batches: after.tx_batches.wrapping_sub(before.tx_batches),
+                    retries: after.tx_retried.wrapping_sub(before.tx_retried),
+                    rx: after.ccmp_ok.wrapping_sub(before.ccmp_ok),
+                    idle: after.idle_periods.wrapping_sub(before.idle_periods),
+                    irq: after.irq_count.wrapping_sub(before.irq_count),
+                };
+            }
         }
     }
-    socket.close();
-    let _ = socket.flush().await;
+    #[cfg(all(feature = "profile", feature = "ht"))]
+    return Some(worst);
+    #[cfg(not(all(feature = "profile", feature = "ht")))]
+    Some(())
 }
 
 // Run peer.py on UDP_PEER before boot. Keep the destination fixed at build time.
@@ -654,12 +704,29 @@ async fn wifi_main(spawner: Spawner) {
 
     #[cfg(feature = "tcp-bench")]
     {
-        // Reuse the UDP benchmark's storage for twenty full-size TCP segments.
-        let mut rx = [0; 24 * 1024];
-        let mut tx = [0; 20 * 1460];
         spawner.spawn(spare_stream(stack).unwrap());
         loop {
-            tcp_bench(stack, &mut rx, &mut tx).await;
+            // End both buffer lifetimes before awaiting UART. Otherwise the
+            // executor reserves a second 53 KiB alongside the UDP buffers.
+            let _result = tcp_bench(stack, &mut [0; 24 * 1024], &mut [0; 20 * 1460]).await;
+            #[cfg(all(feature = "profile", feature = "ht"))]
+            if let Some(w) = _result {
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "TCP port={} wait_us={} submitted={} queued={} batches={} retries={} rx={} idle={} irq={}\r",
+                    w.port,
+                    w.micros,
+                    w.submitted,
+                    w.queued,
+                    w.batches,
+                    w.retries,
+                    w.rx,
+                    w.idle,
+                    w.irq
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+            }
         }
     }
     #[cfg(not(feature = "tcp-bench"))]

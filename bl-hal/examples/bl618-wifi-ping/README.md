@@ -56,7 +56,7 @@ to verify ten upload/download connections alongside 120 echo connections.
 The client does not retry refused connections. A second listener on port
 5003 accepts a new SYN while the primary waits for its last FIN ACK. The
 spare has 4 KiB per direction, so a connection that uses it can be slower.
-With both services enabled, each echo socket uses 12 KiB per direction
+With both services enabled, each echo socket uses 10 KiB per direction
 instead of 16 KiB. Measure throughput without `--mixed`.
 
 To check for intermittent TCP stalls, run:
@@ -70,15 +70,36 @@ first download byte. It excludes connection setup, upload and EOF. Host
 scheduling and the wired path can contribute to the interval. The command
 reports every transfer before checking the limit.
 
+On Linux, add `--trace` to sample `TCP_INFO` during waits of at least 50 ms.
+The host prints the local port, received byte offset, time since the last
+successful read, and kernel counters. `data_in` and `ooo` count incoming data
+segments and out-of-order packets. If both increase during a read gap, data
+is reaching the host out of order. Unchanged counters alone cannot distinguish
+a sender pause from a path outage. `rcv_wnd` is the local receive window in
+bytes. Older kernels omit some counters. Trace mode also logs waits for EOF.
+
+Build with `profile,he,tcp-bench` and keep UART open through the stream test.
+The primary listener prints its longest write or final flush wait after each
+transfer. Match `port` to the host port. `submitted - queued` estimates the
+acknowledged offset at the start of the wait. `batches`, `retries`, `rx`,
+`idle` and `irq` are differences in the device-wide aggregate, MPDU retry,
+authenticated RX, idle entry and IRQ counters across the wait. They include
+other traffic. A blocked write is not necessarily the host's longest read
+gap. The spare listener does not log to UART. Compare with profiling off
+before attributing any change in throughput to the driver.
+
 ## Association recovery and short idle periods
 
 The example retains the selected AP and credentials in the application, not
 in the HAL. `with_recovery` checks the link every three seconds. If no beacon
 or valid data arrived, the driver probes with a Null Data frame. On link loss
 it reports `Down` to Embassy, discards pending frames, then calls `Reassociate`
-with exponential backoff from one to 32 seconds. Every WPA2 attempt obtains a
-fresh nonce. The join runs synchronously on the network task. The driver does
-not preserve existing TCP sessions across a link loss.
+with exponential backoff from one to 32 seconds. The first attempt uses the
+last known AP and channel. After a failure the example rescans channels 1 to
+13, yielding between 150 ms dwells. A pinned BSSID can move channels but
+cannot be replaced by another AP. Unpinned stations choose the strongest
+match. Every WPA2 attempt obtains a fresh nonce. Each dwell and join runs
+synchronously on the network task. TCP sessions do not survive link loss.
 
 `power-save` opts into `WifiNetDriver::with_idle_power_save`. After one
 second without local TX or unicast RX the station requests AP buffering and
@@ -86,8 +107,10 @@ idles NXMAC for 20 ms. The timer or outgoing traffic wakes it. The station
 stays awake for at least 100 ms between waits. With `tcp-bench` disabled,
 UART prints the cumulative idle count every five seconds. Test with spaced
 pings and TCP echo after DHCP. The count proves entry into MAC idle, not
-energy savings. RF clocks stay on and multicast can be missed because this
-mode does not track DTIM beacons.
+energy savings. The driver requires a fresh TIM and at least 45 ms until
+the estimated next DTIM, including a 25 ms wake margin. A DTIM indicating
+buffered group traffic keeps the MAC awake until a new beacon. RF clocks stay
+on. Scheduling delays or a missed beacon can still cause multicast loss.
 
 ## HT20 and Wi-Fi 6
 
@@ -169,6 +192,10 @@ The UDP run logs cumulative counters since boot:
 
 - `TX A-MPDU batches` counts completed aggregate transmissions. `retried`
   counts MPDUs missing from the Block Ack, not UDP datagrams.
+- `RX setup` counts requests, expired pre-key proposals, declines, responses
+  without an ACK and BARs for unknown windows since the last peer registration.
+  `tids` is the mask of installed TIDs, not a count. Record the selected BSSID
+  and this line together before classifying a zero-agreement run.
 - `accepted` counts installed receive Block Ack agreements, not active TIDs.
   If it stays zero, report the run separately: the AP may send singletons.
 - `released` counts delivered MSDUs from those windows. `buffered` counts
