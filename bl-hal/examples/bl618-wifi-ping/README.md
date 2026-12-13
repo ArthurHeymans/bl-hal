@@ -79,13 +79,16 @@ a sender pause from a path outage. `rcv_wnd` is the local receive window in
 bytes. Older kernels omit some counters. Trace mode also logs waits for EOF.
 
 Build with `profile,he,tcp-bench` and keep UART open through the stream test.
-The primary listener prints its longest write or final flush wait after each
-transfer. Match `port` to the host port. `submitted - queued` estimates the
+Both listeners queue the longest write or final flush wait after each
+transfer. A separate UART task prints the sample so logging cannot delay
+reopening the socket. Match `port` to the host port and use `capacity` to
+distinguish the primary and spare send buffers. `submitted - queued` estimates the
 acknowledged offset at the start of the wait. `batches`, `retries`, `rx`,
 `idle` and `irq` are differences in the device-wide aggregate, MPDU retry,
 authenticated RX, idle entry and IRQ counters across the wait. They include
 other traffic. A blocked write is not necessarily the host's longest read
-gap. The spare listener does not log to UART. Compare with profiling off
+gap. If the two-entry report queue fills, diagnostics drop rather than
+blocking the network. Compare with profiling off
 before attributing any change in throughput to the driver.
 
 ## Association recovery and short idle periods

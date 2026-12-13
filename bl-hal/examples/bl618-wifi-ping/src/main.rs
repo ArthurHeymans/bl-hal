@@ -199,7 +199,7 @@ async fn spare_stream(stack: embassy_net::Stack<'static>) -> ! {
     let mut rx = [0; 4096];
     let mut tx = [0; 4096];
     loop {
-        let _ = tcp_bench(stack, &mut rx, &mut tx).await;
+        tcp_bench(stack, &mut rx, &mut tx).await;
     }
 }
 
@@ -207,6 +207,7 @@ async fn spare_stream(stack: embassy_net::Stack<'static>) -> ! {
 #[derive(Default)]
 struct TxWait {
     port: u16,
+    capacity: usize,
     micros: u64,
     submitted: u32,
     queued: usize,
@@ -217,13 +218,43 @@ struct TxWait {
     irq: u32,
 }
 
-#[cfg(all(feature = "tcp-bench", not(all(feature = "profile", feature = "ht"))))]
-type TxWait = ();
+#[cfg(all(feature = "tcp-bench", feature = "profile", feature = "ht"))]
+static WAITS: embassy_sync::channel::Channel<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    TxWait,
+    2,
+> = embassy_sync::channel::Channel::new();
+
+#[cfg(all(feature = "tcp-bench", feature = "profile", feature = "ht"))]
+#[embassy_executor::task]
+async fn report_waits(
+    mut console: Uart<'static, bl_hal::peripherals::UART0, bl_hal::mode::Async>,
+) -> ! {
+    loop {
+        let w = WAITS.receive().await;
+        let mut line: String<192> = String::new();
+        let _ = writeln!(
+            line,
+            "TCP port={} wait_us={} submitted={} queued={} batches={} retries={} rx={} idle={} irq={} capacity={}\r",
+            w.port,
+            w.micros,
+            w.submitted,
+            w.queued,
+            w.batches,
+            w.retries,
+            w.rx,
+            w.idle,
+            w.irq,
+            w.capacity
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+    }
+}
 
 // The peer times each direction separately. Require a verified upload before
 // sending the same number of bytes back, with no overlap between transfers.
 #[cfg(feature = "tcp-bench")]
-async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) -> Option<TxWait> {
+async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) -> Option<()> {
     use embassy_net::tcp::TcpSocket;
     use embedded_io_async::Read as _;
 
@@ -243,6 +274,7 @@ async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) 
     #[cfg(all(feature = "profile", feature = "ht"))]
     let mut worst = TxWait {
         port: socket.remote_endpoint()?.port,
+        capacity: socket.send_capacity(),
         ..TxWait::default()
     };
     // Include the last ACK wait. A lost tail may never block a write.
@@ -267,6 +299,7 @@ async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) 
                 let after = bl_hal::wifi::diagnostics();
                 worst = TxWait {
                     port: worst.port,
+                    capacity: worst.capacity,
                     micros,
                     submitted: i * 1024,
                     queued,
@@ -280,8 +313,7 @@ async fn tcp_bench(stack: embassy_net::Stack<'_>, rx: &mut [u8], tx: &mut [u8]) 
         }
     }
     #[cfg(all(feature = "profile", feature = "ht"))]
-    return Some(worst);
-    #[cfg(not(all(feature = "profile", feature = "ht")))]
+    let _ = WAITS.try_send(worst);
     Some(())
 }
 
@@ -704,29 +736,15 @@ async fn wifi_main(spawner: Spawner) {
 
     #[cfg(feature = "tcp-bench")]
     {
+        // Never delay re-arming the primary listener for a UART write. Doing
+        // so steers the next connection to the smaller spare socket.
+        #[cfg(all(feature = "profile", feature = "ht"))]
+        spawner.spawn(report_waits(console).unwrap());
+        let mut rx = [0; 24 * 1024];
+        let mut tx = [0; 20 * 1460];
         spawner.spawn(spare_stream(stack).unwrap());
         loop {
-            // End both buffer lifetimes before awaiting UART. Otherwise the
-            // executor reserves a second 53 KiB alongside the UDP buffers.
-            let _result = tcp_bench(stack, &mut [0; 24 * 1024], &mut [0; 20 * 1460]).await;
-            #[cfg(all(feature = "profile", feature = "ht"))]
-            if let Some(w) = _result {
-                line.clear();
-                let _ = writeln!(
-                    line,
-                    "TCP port={} wait_us={} submitted={} queued={} batches={} retries={} rx={} idle={} irq={}\r",
-                    w.port,
-                    w.micros,
-                    w.submitted,
-                    w.queued,
-                    w.batches,
-                    w.retries,
-                    w.rx,
-                    w.idle,
-                    w.irq
-                );
-                let _ = console.write_all(line.as_bytes()).await;
-            }
+            tcp_bench(stack, &mut rx, &mut tx).await;
         }
     }
     #[cfg(not(feature = "tcp-bench"))]
