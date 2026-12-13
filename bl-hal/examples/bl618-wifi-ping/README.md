@@ -126,7 +126,9 @@ python3 peer.py "$BOARD_IP" 70
 
 For a 90 Mbps delivery check, build with `--all-features` and offer 91 Mbps
 with `peer.py`. Check delivered rates and loss in both directions. Run
-`echo.py`, `stream.py` and full-size pings on the same boot. Repeat on three
+`echo.py`, `stream.py` and full-size pings on the same boot. The peer requests
+a 4 MiB receive buffer. Linux reports its effective size and, when available,
+the UDP socket's drop count. Drops remain in the measured loss. Repeat on three
 cold boots of the same binary. A run with no RX Block Ack agreement counts
 as a failed run, even if a subsequent boot succeeds.
 
@@ -194,7 +196,16 @@ Keep the partition fixed while Wi-Fi is active.
 The UDP run logs cumulative counters since boot:
 
 - `TX A-MPDU batches` counts completed aggregate transmissions. `retried`
-  counts MPDUs missing from the Block Ack, not UDP datagrams.
+  counts MPDUs missing from the Block Ack, not UDP datagrams. `prefix` counts
+  sequence numbers preceding a bitmap whose start falls inside the batch.
+  A missing prefix is retried, not treated as an implicit acknowledgement.
+  `errors` counts failed asynchronous TX operations. `unacked` counts unicast
+  MPDUs still unacknowledged after the final retry.
+- `near_full` samples the RX data ring with less than one full frame of
+  headroom, not hardware overflows. `resyncs` counts invalid ring positions
+  and descriptor markers on either ring. `reorder_full` counts failed slot
+  allocations. `skipped` counts missing sequence positions skipped during
+  reordering, not necessarily lost IP packets.
 - `RX setup` counts requests, expired pre-key proposals, declines, responses
   without an ACK and BARs for unknown windows since the last peer registration.
   `tids` is the mask of installed TIDs, not a count. Record the selected BSSID

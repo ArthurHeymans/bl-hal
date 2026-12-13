@@ -7,11 +7,29 @@ UART received_in_order count with the host's offered packet count.
 
 import argparse
 import ipaddress
+import os
 import socket
 import struct
 import time
 
 SIZE = 1472
+
+
+def receive_drops(sock):
+    # Read once after the transfer. System-wide UDP counters include other
+    # sockets, and sampling ancillary data on every packet costs CPU time.
+    try:
+        inode = str(os.fstat(sock.fileno()).st_ino)
+        with open('/proc/self/net/udp', encoding='ascii') as table:
+            if next(table, '').split()[-1:] != ['drops']:
+                return None
+            for row in table:
+                fields = row.split()
+                if len(fields) >= 13 and fields[9] == inode:
+                    return int(fields[-1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def main():
@@ -20,6 +38,9 @@ def main():
     parser.add_argument('mbps', type=int, nargs='?', default=20, choices=range(1, 116))
     args = parser.parse_args()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        # Absorb scheduler delays on the peer without changing the offered
+        # load or crediting any dropped datagram as delivered.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         sock.bind(('', 5001))
         sock.connect((str(args.board), 5001))
         sock.settimeout(0.25)
@@ -39,6 +60,9 @@ def main():
             elif len(data) == 8 and seen:
                 sent, us = struct.unpack('!II', data)
                 break
+        drops = receive_drops(sock)
+        print(f'Host UDP: receive_buffer={sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)} '
+              f'drops={drops if drops is not None else "unavailable"}')
         received = sum(seq < sent for seq in seen)
         print(f'Board TX: {received}/{sent} packets, {received * SIZE * 8 / us:.3f} Mbps')
 
