@@ -175,6 +175,16 @@ impl Drop for CancelGuard {
                 w.set_tx_fifo_clr(true);
                 w.set_rx_fifo_clr(true);
             });
+            for _ in 0..10_000 {
+                if !self.regs.bus_busy().read().busy() {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            self.regs.fifo_config_0().modify(|w| {
+                w.set_tx_fifo_clr(true);
+                w.set_rx_fifo_clr(true);
+            });
         }
     }
 }
@@ -188,6 +198,16 @@ impl Drop for SpiDmaGuard {
         self.regs.fifo_config_0().modify(|w| {
             w.set_dma_tx_en(false);
             w.set_dma_rx_en(false);
+            w.set_tx_fifo_clr(true);
+            w.set_rx_fifo_clr(true);
+        });
+        for _ in 0..10_000 {
+            if !self.regs.bus_busy().read().busy() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        self.regs.fifo_config_0().modify(|w| {
             w.set_tx_fifo_clr(true);
             w.set_rx_fifo_clr(true);
         });
@@ -476,18 +496,9 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         Ok(())
     }
 
-    /// Wait until the SPI bus is idle.
+    /// Wait until the SPI TX FIFO has drained and the bus is idle.
     pub async fn flush(&mut self) -> Result<(), Error> {
-        let regs = T::regs();
-        let mut spins = 0u32;
-        while regs.bus_busy().read().busy() {
-            spins += 1;
-            if spins >= TIMEOUT_SPINS {
-                return Err(Error::Timeout);
-            }
-            embassy_futures::yield_now().await;
-        }
-        Ok(())
+        Self::wait_bus_idle_async(T::regs()).await
     }
 }
 
@@ -643,11 +654,13 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
         })
     }
 
-    /// Blocking wait until the SPI bus is idle.
+    /// Blocking wait until the SPI TX FIFO has drained and the bus is idle.
     pub fn blocking_flush(&mut self) -> Result<(), Error> {
         let regs = T::regs();
         let mut spins = 0u32;
-        while regs.bus_busy().read().busy() {
+        while usize::from(regs.fifo_config_1().read().tx_fifo_cnt()) < SPI_FIFO_DEPTH
+            || regs.bus_busy().read().busy()
+        {
             spins += 1;
             if spins >= TIMEOUT_SPINS {
                 return Err(Error::Timeout);

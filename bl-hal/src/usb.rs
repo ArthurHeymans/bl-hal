@@ -212,6 +212,11 @@ impl Handler<UsbIrq> for InterruptHandler {
                 // Mask CX_SETUP_INT until ControlPipe::setup() consumes SETUP_BUF so a
                 // back-to-back SETUP cannot race on the 8-byte buffer.
                 usb.dev_misg0().modify(|w| *w |= CX_SETUP_INT);
+                // Stop any in-flight CXF data VDMA before reading the new 8-byte SETUP packet.
+                usb.vdma_cxfps1().modify(|w| w.set_start(false));
+                EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel);
+                EP0_XFER_LEN.store(0, Ordering::Release);
+                EP0_ACTUAL_LEN.store(0, Ordering::Release);
                 // Read 8-byte SETUP packet synchronously via CXF VDMA into uncached SETUP_BUF.
                 let setup_dma = uncached_addr(SETUP_BUF.0.get().cast::<u8>()) as u32;
                 vdma_start_cxf(setup_dma, 8, false);
@@ -710,6 +715,35 @@ pub struct ControlPipe<'d> {
     _lifetime: PhantomData<&'d ()>,
 }
 
+struct CxfVdmaGuard {
+    armed: bool,
+}
+
+impl CxfVdmaGuard {
+    fn new() -> Self {
+        Self { armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CxfVdmaGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            critical_section::with(|_| {
+                let usb = pac::USB;
+                usb.vdma_cxfps1().modify(|w| w.set_start(false));
+                usb.dev_isg3().write_value(VDMA_CMPLT_CXF);
+                EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel);
+                EP0_XFER_LEN.store(0, Ordering::Release);
+                EP0_ACTUAL_LEN.store(0, Ordering::Release);
+            });
+        }
+    }
+}
+
 impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
     fn max_packet_size(&self) -> usize {
         self.max_packet_size
@@ -746,9 +780,10 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
         EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel);
         EP0_XFER_LEN.store(len as u32, Ordering::Release);
         let dma_ptr = uncached_addr(EP0_BUF.0.get().cast::<u8>()) as u32;
+        let mut guard = CxfVdmaGuard::new();
         vdma_start_cxf(dma_ptr, len as u32, false);
 
-        poll_fn(|cx| {
+        let res = poll_fn(|cx| {
             EP0_WAKER.register(cx.waker());
             let st = EP0_STATE.load(Ordering::Acquire);
             if (st & (EP0_SETUP_READY | EP0_RESET_ABORT)) != 0 {
@@ -762,7 +797,11 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
             }
             Poll::Pending
         })
-        .await
+        .await;
+        if res.is_ok() {
+            guard.disarm();
+        }
+        res
     }
 
     async fn data_in(
@@ -776,9 +815,10 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
             let dma_ptr = unsafe { write_uncached_buf(&EP0_BUF, &data[..len]) };
             EP0_STATE.fetch_and(!EP0_VDMA_DONE, Ordering::AcqRel);
             EP0_XFER_LEN.store(len as u32, Ordering::Release);
+            let mut guard = CxfVdmaGuard::new();
             vdma_start_cxf(dma_ptr, len as u32, true);
 
-            poll_fn(|cx| {
+            let res = poll_fn(|cx| {
                 EP0_WAKER.register(cx.waker());
                 let st = EP0_STATE.load(Ordering::Acquire);
                 if (st & (EP0_SETUP_READY | EP0_RESET_ABORT)) != 0 {
@@ -789,7 +829,11 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
                 }
                 Poll::Pending
             })
-            .await?;
+            .await;
+            if res.is_ok() {
+                guard.disarm();
+            }
+            res?;
         }
         if last {
             pac::USB.dev_cxcfe().modify(|w| w.set_cx_done(true));

@@ -77,6 +77,8 @@ pub(crate) fn configure_pad(pin: u8, func: GpioFunc, pull: Pull, dir: PadDirecti
     };
     critical_section::with(|_| {
         pac::GLB.gpio_cfg(usize::from(pin)).modify(|w| {
+            w.set_int_mask(true);
+            w.set_int_clr(true);
             w.set_func_sel(func);
             w.set_ie(input);
             w.set_oe(output);
@@ -85,6 +87,9 @@ pub(crate) fn configure_pad(pin: u8, func: GpioFunc, pull: Pull, dir: PadDirecti
             w.set_pu(pull == Pull::Up);
             w.set_pd(pull == Pull::Down);
             w.set_mode(GpioMode::SET_CLEAR);
+        });
+        pac::GLB.gpio_cfg(usize::from(pin)).modify(|w| {
+            w.set_int_clr(false);
         });
     });
 }

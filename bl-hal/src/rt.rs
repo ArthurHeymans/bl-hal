@@ -130,6 +130,7 @@ mod e907 {
         unsafe {
             for irq in &clic.interrupts[..count] {
                 irq.int_ie.modify(|v| v.disable());
+                irq.int_ip.modify(|v| v.clear_pending());
             }
             clic.cfg
                 .modify(|cfg| cfg.set_nlbits(info.clicctlbits()).disable_vector_mode());
