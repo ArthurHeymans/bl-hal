@@ -43,9 +43,9 @@ SECTIONS {
         *(.wifi_ram .wifi_ram.*)
     } > WRAM
 
-    /* The default BL616 partition reserves 32 KiB of WRAM for exchange memory. */
-    ASSERT(ADDR(.wifi_ram) + SIZEOF(.wifi_ram) <= ORIGIN(WRAM) + 128K,
-           "Wi-Fi buffers exceed the default 128 KiB WRAM partition")
+    /* Reclaim the 32 KiB exchange memory partition in main() before Wifi::new(). */
+    ASSERT(ADDR(.wifi_ram) + SIZEOF(.wifi_ram) <= ORIGIN(WRAM) + 160K,
+           "Wi-Fi buffers exceed the 160 KiB WRAM partition")
 
     /DISCARD/ : { *(.eh_frame .eh_frame.*) }
 }

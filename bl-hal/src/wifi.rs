@@ -284,7 +284,7 @@ pub struct ScanStats {
 
 // Leave space for descriptors and an aggregate arriving while the CPU drains RX.
 const RX_BUF1_LEN: usize = if cfg!(feature = "wifi-ht") {
-    34 * 1024
+    38 * 1024
 } else {
     16 * 1024
 };

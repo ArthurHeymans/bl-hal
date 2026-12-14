@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 // Reserve enough room for every full-sized frame we acknowledge. Traffic on
 // the secondary TID must never consume best-effort reorder capacity.
-const BEST_EFFORT: usize = 12;
+const BEST_EFFORT: usize = 24;
 const OTHER: usize = 4;
 // Match the TX ADDBA response deadline. Never install an old proposal after
 // a delayed EAPOL exchange: the AP may already have abandoned this setup.
@@ -65,20 +65,26 @@ pub(super) static FULL: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct Packet {
-    seq: u16,
     pn: RxPn,
-    len: usize,
-    arrived: u64,
+    arrived: u32,
+    seq: u16,
+    len: u16,
 }
 type Payload = [u8; MAX_FRAME];
 
 /// Caller-owned cached payload storage. Place this in a `StaticCell`, not
 /// on the E907 stack. No DMA engine accesses these authenticated frames.
-pub struct RxStorage([Payload; BEST_EFFORT + OTHER]);
+pub struct RxStorage {
+    slots: [Option<Packet>; BEST_EFFORT + OTHER],
+    data: [Payload; BEST_EFFORT + OTHER],
+}
 
 impl RxStorage {
     pub const fn new() -> Self {
-        Self([[0; MAX_FRAME]; BEST_EFFORT + OTHER])
+        Self {
+            slots: [None; BEST_EFFORT + OTHER],
+            data: [[0; MAX_FRAME]; BEST_EFFORT + OTHER],
+        }
     }
 }
 
@@ -171,17 +177,17 @@ impl State {
 
 pub(super) struct Window {
     state: State,
-    slots: [Option<Packet>; BEST_EFFORT],
+    slots: &'static mut [Option<Packet>],
     // None on the in-order path. Only buffered frames need a gap timer.
     oldest: Option<u64>,
     data: &'static mut [Payload],
 }
 
 impl Window {
-    fn new(data: &'static mut [Payload]) -> Self {
+    fn new(slots: &'static mut [Option<Packet>], data: &'static mut [Payload]) -> Self {
         Self {
             state: State::Idle,
-            slots: [None; BEST_EFFORT],
+            slots,
             oldest: None,
             data,
         }
@@ -244,10 +250,10 @@ impl Window {
         let arrived = embassy_time_driver::now();
         self.oldest.get_or_insert(arrived);
         self.slots[index] = Some(Packet {
-            seq,
             pn,
-            len: frame.len(),
-            arrived,
+            arrived: arrived as u32,
+            seq,
+            len: frame.len() as u16,
         });
         if distance != 0 {
             BUFFERED.fetch_add(1, Relaxed);
@@ -262,13 +268,14 @@ impl Window {
             _ => return None,
         };
         let now = embassy_time_driver::now();
+        let now32 = now as u32;
         loop {
             let mut first = None;
             let mut gap = HALF;
             for (index, slot) in self.slots[..self.data.len()].iter().enumerate() {
                 if let Some(p) = slot {
                     let d = p.seq.wrapping_sub(a.head) & MASK;
-                    if draining || now.wrapping_sub(p.arrived) >= GAP_TICKS {
+                    if draining || u64::from(now32.wrapping_sub(p.arrived)) >= GAP_TICKS {
                         a.advance = a.advance.max(d);
                     }
                     if d < gap {
@@ -288,16 +295,22 @@ impl Window {
             }
             let index = first?;
             let p = self.slots[index].take()?;
-            if self.oldest == Some(p.arrived) {
-                self.oldest = self.slots.iter().flatten().map(|p| p.arrived).min();
+            if self.oldest.is_some_and(|o| o as u32 == p.arrived) {
+                self.oldest = self
+                    .slots
+                    .iter()
+                    .flatten()
+                    .map(|p| now.wrapping_sub(u64::from(now32.wrapping_sub(p.arrived))))
+                    .min();
             }
             a.head = (a.head + 1) & MASK;
             a.advance = a.advance.saturating_sub(1);
             // An undersized caller buffer drops this MSDU, as for non-BA
             // traffic. Keep draining before taking another RX descriptor.
-            let delivered = p.len <= out.len() && session.release(p.pn).is_some();
+            let len = usize::from(p.len);
+            let delivered = len <= out.len() && session.release(p.pn).is_some();
             if delivered {
-                out[..p.len].copy_from_slice(&self.data[index][..p.len]);
+                out[..len].copy_from_slice(&self.data[index][..len]);
                 RELEASED.fetch_add(1, Relaxed);
             }
             // A paired TX can process a BAR before the next receive poll.
@@ -306,10 +319,10 @@ impl Window {
                 if let State::Draining { next, .. } = core::mem::take(&mut self.state) {
                     self.state = next.map_or(State::Idle, State::Active);
                 }
-                return delivered.then_some(p.len);
+                return delivered.then_some(len);
             }
             if delivered {
-                return Some(p.len);
+                return Some(len);
             }
         }
     }
@@ -322,10 +335,10 @@ impl Window {
 }
 
 pub(super) fn capabilities(out: &mut [u8]) -> usize {
-    // HT20, disabled SM power save, 32 KiB A-MPDU, 16 us spacing,
+    // HT20, disabled SM power save, 64 KiB A-MPDU, 16 us spacing,
     // one stream, MCS 0..7, identical TX/RX sets.
     out[..28].fill(0);
-    out[..6].copy_from_slice(&[45, 26, 12, 0, 0x1e, 255]);
+    out[..6].copy_from_slice(&[45, 26, 12, 0, 0x1f, 255]);
     out[17] = 1;
     let mut end = 28;
     #[cfg(feature = "wifi-he")]
@@ -506,8 +519,12 @@ impl Wifi<'_> {
     /// Request HT20 and WMM on the next WPA2 association. Without storage
     /// the station stays in legacy mode and never accepts Block Ack.
     pub fn with_rx_window(mut self, storage: &'static mut RxStorage) -> Self {
-        let (best_effort, other) = storage.0.split_at_mut(BEST_EFFORT);
-        self.ba = Rx(Some([Window::new(best_effort), Window::new(other)]));
+        let (be_slots, other_slots) = storage.slots.split_at_mut(BEST_EFFORT);
+        let (be_data, other_data) = storage.data.split_at_mut(BEST_EFFORT);
+        self.ba = Rx(Some([
+            Window::new(be_slots, be_data),
+            Window::new(other_slots, other_data),
+        ]));
         self
     }
 
