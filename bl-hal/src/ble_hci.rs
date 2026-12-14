@@ -394,14 +394,19 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
     }
 
     async fn run_connection(&mut self, req: ConnectRequest) {
-        self.state
-            .to_host
-            .send(encode_le_conn_complete(CONN_HANDLE, &req))
-            .await;
-
         let state = self.state;
         let cfg = &mut self.cfg;
         let mut conn = self.ble.accept_connection(&req);
+        if state
+            .to_host
+            .try_send(encode_le_conn_complete(CONN_HANDLE, &req))
+            .is_err()
+        {
+            state
+                .to_host
+                .send(encode_le_conn_complete(CONN_HANDLE, &req))
+                .await;
+        }
         let mut local_disconnect = false;
         let mut pending_acl_tx: Option<(u8, u16, [u8; MAX_DATA_PDU_LEN])> = None;
 
@@ -559,11 +564,11 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                                 .await;
                         }
                     }
-                } else {
-                    // Invalid/ignored ACL frame: return credit so host does not leak buffers.
+                } else if handle == CONN_HANDLE {
+                    // Invalid/ignored ACL frame for active handle: return credit so host does not leak.
                     state
                         .to_host
-                        .send(encode_num_completed_packets(handle, 1))
+                        .send(encode_num_completed_packets(CONN_HANDLE, 1))
                         .await;
                 }
                 false
@@ -598,7 +603,10 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
         match opcode {
             // HCI_Disconnect (AsyncCmd -> Command Status)
             0x0406 if params.len() >= 3 => {
-                if let Some(c) = conn {
+                let req_handle = u16::from_le_bytes([params[0], params[1]]);
+                if req_handle == CONN_HANDLE
+                    && let Some(c) = conn
+                {
                     let reason = params[2];
                     c.disconnect(reason);
                     state.to_host.send(encode_cmd_status(opcode, 0x00)).await;
@@ -784,14 +792,15 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 ret[1..9].copy_from_slice(&r);
                 state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
             }
-            // LE_Read_Supported_States: bits 0..3 (non-conn/scannable/connectable adv + passive scan)
-            // and bits 8..9 (peripheral connection states).
+            // LE_Read_Supported_States (Core Spec Vol 4, Part E, §7.8.27):
+            // Byte 0 (0x97): bits 0..2 (non-conn/scannable/connectable adv), bit 4 (passive scan),
+            // bit 7 (peripheral connection). Byte 1 (0x07): bits 8..10 (adv + passive scan combos).
             0x201C => {
                 state
                     .to_host
                     .send(encode_cmd_complete(
                         opcode,
-                        &[0x00, 0x0F, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        &[0x00, 0x97, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
                     ))
                     .await;
             }

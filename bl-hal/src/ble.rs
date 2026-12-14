@@ -705,9 +705,17 @@ impl<'d> Ble<'d> {
         let start = mtime_us();
         while mtime_us().wrapping_sub(start) < 25_000 {
             self.drain_adv_rx_for_connect(&mut connect_req);
+            if connect_req.is_some() {
+                self.cancel_et(et_idx);
+                return Ok(connect_req);
+            }
             if let Some(fifo) = self.poll_fifo_event() {
                 if fifo.rx_int() {
                     self.drain_adv_rx_for_connect(&mut connect_req);
+                    if connect_req.is_some() {
+                        self.cancel_et(et_idx);
+                        return Ok(connect_req);
+                    }
                 }
                 if (fifo.skip_act() && fifo.skip_et_idx() == et_idx)
                     || (fifo.end_act() && fifo.curr_et_idx() == et_idx)
@@ -737,9 +745,17 @@ impl<'d> Ble<'d> {
         let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_micros(25_000);
         while embassy_time::Instant::now() < deadline {
             self.drain_adv_rx_for_connect(&mut connect_req);
+            if connect_req.is_some() {
+                self.cancel_et(et_idx);
+                return Ok(connect_req);
+            }
             if let Some(fifo) = self.poll_fifo_event() {
                 if fifo.rx_int() {
                     self.drain_adv_rx_for_connect(&mut connect_req);
+                    if connect_req.is_some() {
+                        self.cancel_et(et_idx);
+                        return Ok(connect_req);
+                    }
                 }
                 if (fifo.skip_act() && fifo.skip_et_idx() == et_idx)
                     || (fifo.end_act() && fifo.curr_et_idx() == et_idx)
@@ -1175,11 +1191,11 @@ impl BleConnection<'_, '_> {
         }
         let slot = self.tx_wr_idx;
         let desc = EM_CON_TXDESC_BASE + slot * 0x10;
+        fence_i_r();
         let txcntl = em::read_u16(desc);
         if txcntl & 0x8000 == 0 {
             return Err(BleError::TxQueueFull);
         }
-        fence_i_r();
         // If this completed slot previously held a host ACL PDU whose credit was not yet
         // reclaimed, preserve the credit before overwriting the slot (e.g. for an LLCP reply).
         if self.acl_tx_pending[slot] {
