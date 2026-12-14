@@ -38,10 +38,17 @@ const EM_RXDESC_WORD_BASE: u16 = (EM_RXDESC_BASE / 4) as u16; // 0x0182
 const EM_TXDESC_BASE: usize = 0x0708;
 const EM_TXDESC_WORD_BASE: u16 = (EM_TXDESC_BASE / 4) as u16; // 0x01C2
 
-/// Advertising TX payload buffer (`0x0800`, 64 bytes) and RX payload buffers (`0x0900`, 8 × 256 B).
+/// Advertising TX payload buffer (`0x0800`, 64 bytes), scan response buffer (`0x0840`, 64 bytes),
+/// RX payload buffers (`0x0900`, 8 × 256 B), and connection TX payload buffers (`0x1200`, 4 × 256 B).
 const EM_ADV_TXBUF_OFFSET: u16 = 0x0800;
+const EM_SCAN_RSP_TXBUF_OFFSET: u16 = 0x0840;
 const EM_RXBUF_BASE: u16 = 0x0900;
 const EM_RXBUF_STRIDE: u16 = 0x0100;
+const EM_CON_TXDESC_BASE: usize = EM_TXDESC_BASE + 2 * 0x10; // 0x0728
+const EM_CON_TXDESC_WORD_BASE: u16 = (EM_CON_TXDESC_BASE / 4) as u16; // 0x01CA
+const EM_CON_TXDESC_COUNT: usize = 4;
+const EM_CON_TXBUF_BASE: u16 = 0x1200;
+const EM_CON_TXBUF_STRIDE: u16 = 0x0100;
 
 /// Advertising Access Address (`0x8E89BED6`) and CRC-24 init (`0x555555`).
 const ADV_ACCESS_ADDR_LO: u16 = 0xBED6;
@@ -50,6 +57,7 @@ const ADV_CRC_INIT_LO: u16 = 0x5555;
 const ADV_CRC_INIT_HI: u16 = 0x0055;
 
 /// RW-BLE Control Structure formats (`CS + 0x00`, bits 4:0).
+const CS_FMT_SLV_CON: u16 = 0x03;
 const CS_FMT_ADV: u16 = 0x04;
 const CS_FMT_PASSIVE_SCAN: u16 = 0x08;
 
@@ -58,6 +66,13 @@ const RXSTAT_ERR_MASK: u16 = 0x002D;
 
 /// Maximum legacy advertising payload length (excluding the 6-byte AdvA).
 pub const MAX_ADV_DATA_LEN: usize = 31;
+/// Maximum BLE 5.x data-channel PDU payload length.
+pub const MAX_DATA_PDU_LEN: usize = 251;
+
+/// BLE Link Layer Data Channel LLID values.
+pub const LLID_CONT_OR_EMPTY: u8 = 0x01;
+pub const LLID_START: u8 = 0x02;
+pub const LLID_CTRL: u8 = 0x03;
 
 /// BLE device address in little-endian wire order (`addr[0]` is LSB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +183,34 @@ pub struct ScanStats {
     pub skipped: bool,
 }
 
+/// Parsed `CONNECT_IND` request received during connectable advertising.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectRequest {
+    pub init_addr: BdAddr,
+    pub init_addr_type: AddrType,
+    pub access_addr: u32,
+    pub crc_init: u32,
+    pub win_size: u8,
+    pub win_offset: u16,
+    pub interval: u16,
+    pub latency: u16,
+    pub timeout: u16,
+    pub ch_map: [u8; 5],
+    pub hop: u8,
+    pub ch_sel_2: bool,
+    pub rx_hs: u32,
+    pub rx_hus: u16,
+}
+
+/// Result summary for a single connection event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnEventStats {
+    pub rx_packets: u16,
+    pub rx_errors: u16,
+    pub synced: bool,
+    pub terminated: bool,
+}
+
 /// BLE driver error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BleError {
@@ -175,6 +218,8 @@ pub enum BleError {
     ResetTimeout,
     PayloadTooLong,
     EventTimeout,
+    TxQueueFull,
+    Disconnected,
 }
 
 impl From<RfError> for BleError {
@@ -231,7 +276,7 @@ impl<'d> Ble<'d> {
         pac::BLE.ble_int_ack0().write_value(0xFFFF_FFFF);
 
         // 3. Zero the working Exchange Memory region (ET + CS + WL + RAL + RX/TX descs + bufs).
-        em::zero(0, 0x1200);
+        em::zero(0, 0x1600);
 
         // Mark all 16 Exchange Table slots as TERM_NORMAL (status = 3, bits 5:3 = 0x18).
         for i in 0..ET_COUNT {
@@ -410,6 +455,188 @@ impl<'d> Ble<'d> {
         Err(BleError::EventTimeout)
     }
 
+    /// Transmit one connectable `ADV_IND` event (with optional `SCAN_RSP`) across `channels`.
+    ///
+    /// Returns `Ok(Some(ConnectRequest))` if a central responded with `CONNECT_IND`, or
+    /// `Ok(None)` if no connection request arrived during this advertising event.
+    pub fn advertise_connectable_once(
+        &mut self,
+        addr_type: AddrType,
+        adv_data: &[u8],
+        scan_rsp_data: &[u8],
+        channels: AdvChannels,
+    ) -> Result<Option<ConnectRequest>, BleError> {
+        if adv_data.len() > MAX_ADV_DATA_LEN || scan_rsp_data.len() > MAX_ADV_DATA_LEN {
+            return Err(BleError::PayloadTooLong);
+        }
+
+        em::write_bytes(EM_ADV_TXBUF_OFFSET as usize, adv_data);
+        em::write_bytes(EM_SCAN_RSP_TXBUF_OFFSET as usize, scan_rsp_data);
+
+        // TXDESC[0]: ADV_IND (NEXTPTR -> TXDESC[1] for automatic hardware SCAN_RSP).
+        let scan_rsp_word = EM_TXDESC_WORD_BASE + 4; // 0x718 / 4
+        let adv_ph = (((6 + adv_data.len()) as u16) << 8)
+            | ((addr_type as u16) << 6)
+            | (1u16 << 5) // ChSel #2 supported
+            | (AdvPduType::AdvInd as u16);
+        em::write_u16(EM_TXDESC_BASE, scan_rsp_word);
+        em::write_u16(EM_TXDESC_BASE + 0x02, adv_ph);
+        em::write_u16(
+            EM_TXDESC_BASE + 0x04,
+            if adv_data.is_empty() { 0 } else { EM_ADV_TXBUF_OFFSET },
+        );
+
+        // TXDESC[1]: SCAN_RSP (NEXTPTR -> 0).
+        let rsp_ph = (((6 + scan_rsp_data.len()) as u16) << 8)
+            | ((addr_type as u16) << 6)
+            | (AdvPduType::ScanRsp as u16);
+        em::write_u16(EM_TXDESC_BASE + 0x10, 0x0000);
+        em::write_u16(EM_TXDESC_BASE + 0x12, rsp_ph);
+        em::write_u16(
+            EM_TXDESC_BASE + 0x14,
+            if scan_rsp_data.is_empty() {
+                0
+            } else {
+                EM_SCAN_RSP_TXBUF_OFFSET
+            },
+        );
+
+        let cs_idx: u16 = 0;
+        let cs = EM_CS_BASE + (cs_idx as usize) * EM_CS_STRIDE;
+        em::zero(cs, EM_CS_STRIDE);
+        em::write_u16(cs, CS_FMT_ADV);
+        em::write_u16(cs + 0x02, (cs_idx << 8) | 0x0020 | (addr_type as u16));
+        em::write_u16(cs + 0x06, 0x0000); // 1M PHY
+        em::write_u16(cs + 0x08, u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]));
+        em::write_u16(cs + 0x0A, u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]));
+        em::write_u16(cs + 0x0C, u16::from_le_bytes([self.bd_addr.0[4], self.bd_addr.0[5]]));
+        em::write_u16(cs + 0x0E, ADV_ACCESS_ADDR_LO);
+        em::write_u16(cs + 0x10, ADV_ACCESS_ADDR_HI);
+        em::write_u16(cs + 0x12, ADV_CRC_INIT_LO);
+        em::write_u16(cs + 0x14, ADV_CRC_INIT_HI);
+        em::write_u16(cs + 0x16, 0x0000);
+        em::write_u16(cs + 0x18, 0x8027);
+        em::write_u16(cs + 0x1A, ((self.tx_power_dbm as u16) << 2) & 0x7F);
+        em::write_u16(cs + 0x24, EM_TXDESC_WORD_BASE);
+        em::write_u16(cs + 0x36, (channels.bits() as u16) << 5);
+
+        let (hs, _) = self.sample_clock();
+        let target_hs = hs.wrapping_add(3) & 0x0FFF_FFFF;
+        self.push_et(cs_idx, target_hs, 0, 5_000);
+
+        let mut connect_req: Option<ConnectRequest> = None;
+        let start = mtime_us();
+        while mtime_us().wrapping_sub(start) < 25_000 {
+            self.drain_adv_rx_for_connect(&mut connect_req);
+            if let Some(fifo) = self.poll_fifo_event() {
+                if fifo.rx_int() {
+                    self.drain_adv_rx_for_connect(&mut connect_req);
+                }
+                if fifo.skip_act() || fifo.end_act() {
+                    self.drain_adv_rx_for_connect(&mut connect_req);
+                    return Ok(connect_req);
+                }
+            }
+            self.clear_ble_err_irqs();
+            core::hint::spin_loop();
+        }
+        Err(BleError::EventTimeout)
+    }
+
+    /// Enter a peripheral BLE connection from a received [`ConnectRequest`].
+    pub fn accept_connection<'a>(&'a mut self, req: &ConnectRequest) -> BleConnection<'a, 'd> {
+        let cs_idx: u16 = 2;
+        let cs = EM_CS_BASE + (cs_idx as usize) * EM_CS_STRIDE;
+        em::zero(cs, EM_CS_STRIDE);
+
+        // Initialize 4-slot circular data TX descriptor ring at 0x0728 (all TXDONE = 1 initially).
+        for i in 0..EM_CON_TXDESC_COUNT {
+            let desc = EM_CON_TXDESC_BASE + i * 0x10;
+            let next_word = EM_CON_TXDESC_WORD_BASE + (((i + 1) % EM_CON_TXDESC_COUNT) * 4) as u16;
+            em::write_u16(desc, 0x8000 | next_word);
+            em::write_u16(desc + 0x02, 0x0000);
+            em::write_u16(desc + 0x04, 0x0000);
+        }
+
+        em::write_u16(cs, CS_FMT_SLV_CON);
+        em::write_u16(cs + 0x02, cs_idx << 8);
+        em::write_u16(cs + 0x06, 0x1100); // 1M PHY, rxthr=1
+        em::write_u16(cs + 0x0E, (req.access_addr & 0xFFFF) as u16);
+        em::write_u16(cs + 0x10, (req.access_addr >> 16) as u16);
+        em::write_u16(cs + 0x12, (req.crc_init & 0xFFFF) as u16);
+        em::write_u16(cs + 0x14, ((req.crc_init >> 16) & 0xFF) as u16);
+        let hopcntl = 0x8000
+            | (if req.ch_sel_2 { 1u16 << 13 } else { 0 })
+            | (((req.hop & 0x1F) as u16) << 8);
+        em::write_u16(cs + 0x18, hopcntl);
+        em::write_u16(cs + 0x1A, ((self.tx_power_dbm as u16) << 2) & 0x7F);
+        em::write_u16(cs + 0x1C, 0x0001); // TXDESC_CNT = 1
+        em::write_u16(cs + 0x24, EM_CON_TXDESC_WORD_BASE);
+        em::write_u16(cs + 0x32, u16::from_le_bytes([req.ch_map[0], req.ch_map[1]]));
+        em::write_u16(cs + 0x34, u16::from_le_bytes([req.ch_map[2], req.ch_map[3]]));
+        em::write_u16(cs + 0x36, (req.ch_map[4] & 0x1F) as u16);
+        em::write_u16(cs + 0x38, MAX_DATA_PDU_LEN as u16);
+        em::write_u16(cs + 0x3A, 0x0000);
+
+        // Compute first connection event anchor from CONNECT_IND RX sync timestamp:
+        // CONNECT_IND on 1M PHY = 344 us after sync word (~1 half-slot + 63 hus),
+        // then transmitWindowOffset starts 1.25 ms (4 hs) + win_offset * 4 hs later.
+        let (mut anchor_hs, mut anchor_hus) = add_ble_time(req.rx_hs, req.rx_hus, 1, 63);
+        (anchor_hs, anchor_hus) =
+            add_ble_time(anchor_hs, anchor_hus, 4 + u32::from(req.win_offset) * 4, 0);
+
+        BleConnection {
+            ble: self,
+            cs_idx,
+            interval_hs: u32::from(req.interval) * 4,
+            win_size_us: u32::from(req.win_size.max(1)) * 1_250,
+            timeout_us: u64::from(req.timeout.max(10)) * 10_000,
+            anchor_hs,
+            anchor_hus,
+            hop: req.hop & 0x1F,
+            ch_sel_2: req.ch_sel_2,
+            unmapped_ch: 0,
+            evt_cnt: 0,
+            tx_wr_idx: 0,
+            first_event: true,
+            missed_events: 0,
+            last_rx_us: mtime_us(),
+            terminated: false,
+        }
+    }
+
+    fn drain_adv_rx_for_connect(&mut self, out: &mut Option<ConnectRequest>) {
+        for _ in 0..EM_RXDESC_COUNT {
+            let desc = EM_RXDESC_BASE + (self.rx_idx as usize) * EM_RXDESC_STRIDE;
+            let rxcntl = em::read_u16(desc);
+            if rxcntl & 0x8000 == 0 {
+                break;
+            }
+            let rxstat = em::read_u16(desc + 0x02);
+            let rxphadv = em::read_u16(desc + 0x04);
+            let clk0 = em::read_u16(desc + 0x08);
+            let clk1 = em::read_u16(desc + 0x0A);
+            let fcnt = em::read_u16(desc + 0x0C);
+            let rxdataptr = em::read_u16(desc + 0x14);
+
+            if rxstat & RXSTAT_ERR_MASK == 0
+                && AdvPduType::from_bits((rxphadv & 0x0F) as u8) == Some(AdvPduType::ConnectInd)
+            {
+                let total_len = (rxphadv >> 8) as usize;
+                if total_len == 34 {
+                    let mut raw = [0u8; 34];
+                    em::read_bytes(rxdataptr as usize, &mut raw);
+                    let rx_hs = (u32::from(clk0) | (u32::from(clk1) << 16)) & 0x0FFF_FFFF;
+                    let rx_hus = 624u16.saturating_sub(fcnt & 0x03FF);
+                    *out = parse_connect_ind(rxphadv, &raw, rx_hs, rx_hus);
+                }
+            }
+
+            em::write_u16(desc, rxcntl & 0x7FFF);
+            self.rx_idx = ((self.rx_idx as usize + 1) % EM_RXDESC_COUNT) as u8;
+        }
+    }
+
     /// Run a passive BLE scan window (`window_ms`, clamped to `1..=500` ms) on primary
     /// advertising channels and invoke `on_report` for each valid advertising packet received.
     pub fn scan_passive(
@@ -568,6 +795,300 @@ impl Drop for Ble<'_> {
     }
 }
 
+/// Active BLE peripheral connection borrowing [`Ble`].
+pub struct BleConnection<'a, 'd> {
+    ble: &'a mut Ble<'d>,
+    cs_idx: u16,
+    interval_hs: u32,
+    win_size_us: u32,
+    timeout_us: u64,
+    anchor_hs: u32,
+    anchor_hus: u16,
+    hop: u8,
+    ch_sel_2: bool,
+    unmapped_ch: u8,
+    evt_cnt: u16,
+    tx_wr_idx: usize,
+    first_event: bool,
+    missed_events: u32,
+    last_rx_us: u64,
+    terminated: bool,
+}
+
+impl BleConnection<'_, '_> {
+    /// Queue a raw BLE Data Channel PDU (`LLID_START`, `LLID_CONT_OR_EMPTY`, or `LLID_CTRL`).
+    pub fn queue_tx(&mut self, llid: u8, payload: &[u8]) -> Result<(), BleError> {
+        if payload.len() > MAX_DATA_PDU_LEN {
+            return Err(BleError::PayloadTooLong);
+        }
+        let desc = EM_CON_TXDESC_BASE + self.tx_wr_idx * 0x10;
+        let txcntl = em::read_u16(desc);
+        if txcntl & 0x8000 == 0 {
+            return Err(BleError::TxQueueFull);
+        }
+        let buf_off = EM_CON_TXBUF_BASE + (self.tx_wr_idx as u16) * EM_CON_TXBUF_STRIDE;
+        em::write_bytes(buf_off as usize, payload);
+        let txphce = ((payload.len() as u16) << 8) | u16::from(llid & 0x03);
+        em::write_u16(desc + 0x02, txphce);
+        em::write_u16(desc + 0x04, if payload.is_empty() { 0 } else { buf_off });
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // Clear TXDONE (bit 15) to hand descriptor to RW-BLE hardware.
+        em::write_u16(desc, txcntl & 0x7FFF);
+        self.tx_wr_idx = (self.tx_wr_idx + 1) % EM_CON_TXDESC_COUNT;
+        Ok(())
+    }
+
+    /// Frame and queue an L2CAP SDU (`cid = 0x0004` for ATT) as a single `LLID_START` PDU.
+    pub fn send_l2cap(&mut self, cid: u16, sdu: &[u8]) -> Result<(), BleError> {
+        if sdu.len() + 4 > MAX_DATA_PDU_LEN {
+            return Err(BleError::PayloadTooLong);
+        }
+        let mut pdu = [0u8; MAX_DATA_PDU_LEN];
+        pdu[0..2].copy_from_slice(&(sdu.len() as u16).to_le_bytes());
+        pdu[2..4].copy_from_slice(&cid.to_le_bytes());
+        pdu[4..4 + sdu.len()].copy_from_slice(sdu);
+        self.queue_tx(LLID_START, &pdu[..4 + sdu.len()])
+    }
+
+    /// Execute the next scheduled connection event, automatically handling core LLCP
+    /// control PDUs and invoking `on_acl_rx(llid, payload)` for non-empty ACL data PDUs.
+    pub fn poll_event(
+        &mut self,
+        mut on_acl_rx: impl FnMut(u8, &[u8]),
+    ) -> Result<ConnEventStats, BleError> {
+        if self.terminated {
+            return Err(BleError::Disconnected);
+        }
+        if mtime_us().wrapping_sub(self.last_rx_us) > self.timeout_us {
+            self.terminated = true;
+            return Err(BleError::Disconnected);
+        }
+
+        // Compute RX window widening and start time slightly before the expected anchor.
+        let win_us = if self.first_event {
+            self.win_size_us + 2_000
+        } else {
+            (800 + self.missed_events * 600).min(12_000)
+        };
+        let lead_hs = if self.first_event {
+            2u32
+        } else {
+            ((win_us / 2) / 312).clamp(1, 20)
+        };
+        let sched_hs = self.anchor_hs.wrapping_sub(lead_hs) & 0x0FFF_FFFF;
+
+        // Wait until we are within 4 half-slots (~1.25 ms) of `sched_hs` before pushing ET.
+        loop {
+            let (now_hs, _) = self.ble.sample_clock();
+            let diff = sched_hs.wrapping_sub(now_hs) & 0x0FFF_FFFF;
+            if diff <= 4 || diff > 0x0800_0000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        let cs = EM_CS_BASE + (self.cs_idx as usize) * EM_CS_STRIDE;
+        // Update event counter (CS + 0x60) for CSA #2 and unmapped channel for CSA #1.
+        em::write_u16(cs + 0x60, self.evt_cnt);
+        if !self.ch_sel_2 {
+            let hopcntl = 0x8000 | (u16::from(self.hop) << 8) | u16::from(self.unmapped_ch);
+            em::write_u16(cs + 0x18, hopcntl);
+        }
+        let rxwinsz = if win_us <= 0x3FFF {
+            win_us as u16
+        } else {
+            0x8000 | ((win_us / 625).min(0x3FFF) as u16)
+        };
+        em::write_u16(cs + 0x1E, rxwinsz);
+
+        let (now_hs, _) = self.ble.sample_clock();
+        let target_hs = if (sched_hs.wrapping_sub(now_hs) & 0x0FFF_FFFF) > 0x0800_0000 {
+            now_hs.wrapping_add(2) & 0x0FFF_FFFF
+        } else {
+            sched_hs
+        };
+        let bw_us = win_us + 6_000;
+        self.ble.push_et(self.cs_idx, target_hs, self.anchor_hus, bw_us);
+
+        let mut rx_packets = 0u16;
+        let mut rx_errors = 0u16;
+        let mut synced = false;
+        let start = mtime_us();
+        let timeout = u64::from(bw_us) + 25_000;
+
+        while mtime_us().wrapping_sub(start) < timeout {
+            self.drain_con_rx(&mut rx_packets, &mut rx_errors, &mut synced, &mut on_acl_rx);
+            if let Some(fifo) = self.ble.poll_fifo_event() {
+                if fifo.rx_int() {
+                    self.drain_con_rx(&mut rx_packets, &mut rx_errors, &mut synced, &mut on_acl_rx);
+                }
+                if fifo.skip_act() || fifo.end_act() {
+                    self.drain_con_rx(&mut rx_packets, &mut rx_errors, &mut synced, &mut on_acl_rx);
+                    break;
+                }
+            }
+            self.ble.clear_ble_err_irqs();
+            core::hint::spin_loop();
+        }
+
+        if synced {
+            self.first_event = false;
+            self.missed_events = 0;
+            self.last_rx_us = mtime_us();
+        } else {
+            self.missed_events = self.missed_events.saturating_add(1);
+        }
+
+        // Advance anchor, event counter, and CSA #1 unmapped channel to next connection event.
+        (self.anchor_hs, self.anchor_hus) =
+            add_ble_time(self.anchor_hs, self.anchor_hus, self.interval_hs, 0);
+        self.evt_cnt = self.evt_cnt.wrapping_add(1);
+        self.unmapped_ch = (self.unmapped_ch + self.hop) % 37;
+
+        Ok(ConnEventStats {
+            rx_packets,
+            rx_errors,
+            synced,
+            terminated: self.terminated,
+        })
+    }
+
+    fn drain_con_rx(
+        &mut self,
+        rx_packets: &mut u16,
+        rx_errors: &mut u16,
+        synced: &mut bool,
+        on_acl_rx: &mut impl FnMut(u8, &[u8]),
+    ) {
+        for _ in 0..EM_RXDESC_COUNT {
+            let desc = EM_RXDESC_BASE + (self.ble.rx_idx as usize) * EM_RXDESC_STRIDE;
+            let rxcntl = em::read_u16(desc);
+            if rxcntl & 0x8000 == 0 {
+                break;
+            }
+            let rxstat = em::read_u16(desc + 0x02);
+            let rxphce = em::read_u16(desc + 0x04);
+            let clk0 = em::read_u16(desc + 0x08);
+            let clk1 = em::read_u16(desc + 0x0A);
+            let fcnt = em::read_u16(desc + 0x0C);
+            let rxdataptr = em::read_u16(desc + 0x14);
+
+            if rxstat & RXSTAT_ERR_MASK == 0 {
+                if !*synced {
+                    *synced = true;
+                    self.anchor_hs = (u32::from(clk0) | (u32::from(clk1) << 16)) & 0x0FFF_FFFF;
+                    self.anchor_hus = 624u16.saturating_sub(fcnt & 0x03FF);
+                }
+                let llid = (rxphce & 0x03) as u8;
+                let len = ((rxphce >> 8) as usize).min(MAX_DATA_PDU_LEN);
+                *rx_packets = rx_packets.saturating_add(1);
+                if len > 0 {
+                    let mut buf = [0u8; MAX_DATA_PDU_LEN];
+                    em::read_bytes(rxdataptr as usize, &mut buf[..len]);
+                    if llid == LLID_CTRL {
+                        self.handle_llcp(&buf[..len]);
+                    } else if llid == LLID_START || llid == LLID_CONT_OR_EMPTY {
+                        on_acl_rx(llid, &buf[..len]);
+                    }
+                }
+            } else {
+                *rx_errors = rx_errors.saturating_add(1);
+            }
+
+            em::write_u16(desc, rxcntl & 0x7FFF);
+            self.ble.rx_idx = ((self.ble.rx_idx as usize + 1) % EM_RXDESC_COUNT) as u8;
+        }
+    }
+
+    fn handle_llcp(&mut self, pdu: &[u8]) {
+        let Some(&opcode) = pdu.first() else { return };
+        match opcode {
+            0x02 => {
+                // LL_TERMINATE_IND
+                self.terminated = true;
+            }
+            0x08 => {
+                // LL_FEATURE_REQ -> LL_FEATURE_RSP (minimal BLE 5.x feature set)
+                let rsp = [0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                let _ = self.queue_tx(LLID_CTRL, &rsp);
+            }
+            0x0C => {
+                // LL_VERSION_IND -> LL_VERSION_IND (BLE 5.2 = 0x0B, Bouffalo = 0x07D0, sub=1)
+                let rsp = [0x0C, 0x0B, 0xD0, 0x07, 0x01, 0x00];
+                let _ = self.queue_tx(LLID_CTRL, &rsp);
+            }
+            0x12 => {
+                // LL_PING_REQ -> LL_PING_RSP
+                let _ = self.queue_tx(LLID_CTRL, &[0x13]);
+            }
+            0x14 => {
+                // LL_LENGTH_REQ -> LL_LENGTH_RSP (27 B / 328 us)
+                let rsp = [0x15, 27, 0, 0x48, 0x01, 27, 0, 0x48, 0x01];
+                let _ = self.queue_tx(LLID_CTRL, &rsp);
+            }
+            other => {
+                // LL_UNKNOWN_RSP
+                let _ = self.queue_tx(LLID_CTRL, &[0x07, other]);
+            }
+        }
+    }
+}
+
+/// Add `(delta_hs, delta_hus)` to a 28-bit RW-DM `(hs, hus)` timestamp (`hus` in `0..625`).
+pub(crate) fn add_ble_time(hs: u32, hus: u16, delta_hs: u32, delta_hus: u16) -> (u32, u16) {
+    let total_hus = u32::from(hus) + u32::from(delta_hus);
+    let carry_hs = total_hus / 625;
+    let rem_hus = (total_hus % 625) as u16;
+    let new_hs = hs.wrapping_add(delta_hs).wrapping_add(carry_hs) & 0x0FFF_FFFF;
+    (new_hs, rem_hus)
+}
+
+/// Parse a 34-byte `CONNECT_IND` payload from RXDESC into a [`ConnectRequest`].
+pub(crate) fn parse_connect_ind(
+    rxphadv: u16,
+    raw: &[u8],
+    rx_hs: u32,
+    rx_hus: u16,
+) -> Option<ConnectRequest> {
+    if raw.len() != 34 {
+        return None;
+    }
+    let init_addr_type = if rxphadv & (1 << 6) != 0 {
+        AddrType::Random
+    } else {
+        AddrType::Public
+    };
+    let ch_sel_2 = (rxphadv & (1 << 5)) != 0;
+    let mut init_addr = [0u8; 6];
+    init_addr.copy_from_slice(&raw[0..6]);
+    let access_addr = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    let crc_init = u32::from(raw[16]) | (u32::from(raw[17]) << 8) | (u32::from(raw[18]) << 16);
+    let win_size = raw[19];
+    let win_offset = u16::from_le_bytes([raw[20], raw[21]]);
+    let interval = u16::from_le_bytes([raw[22], raw[23]]);
+    let latency = u16::from_le_bytes([raw[24], raw[25]]);
+    let timeout = u16::from_le_bytes([raw[26], raw[27]]);
+    let mut ch_map = [0u8; 5];
+    ch_map.copy_from_slice(&raw[28..33]);
+    let hop = raw[33] & 0x1F;
+    Some(ConnectRequest {
+        init_addr: BdAddr(init_addr),
+        init_addr_type,
+        access_addr,
+        crc_init,
+        win_size,
+        win_offset,
+        interval,
+        latency,
+        timeout,
+        ch_map,
+        hop,
+        ch_sel_2,
+        rx_hs,
+        rx_hus,
+    })
+}
+
 /// Encode event duration in microseconds into RW-DM `ET.PRIOBW` (`sch_prog_push` format).
 pub(crate) fn encode_priobw(duration_us: u32) -> u16 {
     if duration_us < 0x8000 {
@@ -695,5 +1216,28 @@ mod tests {
         assert_eq!(pkt.addr, BdAddr([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]));
         assert_eq!(pkt.payload(), &[0x02, 0x01, 0x06, 0xAA]);
         assert_eq!(pkt.rssi_dbm, -50);
+    }
+
+    #[test]
+    fn parse_connect_ind_decodes_ll_data_and_time_wrap() {
+        let mut raw = [0u8; 34];
+        raw[0..6].copy_from_slice(&[0x1B, 0x76, 0x18, 0x41, 0x5F, 0x98]); // InitA
+        raw[12..16].copy_from_slice(&0x5065_5DABu32.to_le_bytes()); // AA
+        raw[16..19].copy_from_slice(&[0x11, 0x22, 0x33]); // CRCInit
+        raw[19] = 2; // WinSize = 2.5 ms
+        raw[20..22].copy_from_slice(&4u16.to_le_bytes()); // WinOffset
+        raw[22..24].copy_from_slice(&24u16.to_le_bytes()); // Interval = 30 ms
+        raw[24..26].copy_from_slice(&0u16.to_le_bytes()); // Latency
+        raw[26..28].copy_from_slice(&200u16.to_le_bytes()); // Timeout = 2 s
+        raw[28..33].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x1F]); // 37 channels
+        raw[33] = 0x20 | 7; // SCA=1, Hop=7
+        let rxphadv = (34u16 << 8) | (1u16 << 5) | 0x05; // ConnectInd, ChSel=1, TxAdd=0
+        let req = parse_connect_ind(rxphadv, &raw, 1000, 100).expect("valid CONNECT_IND");
+        assert_eq!(req.access_addr, 0x5065_5DAB);
+        assert_eq!(req.crc_init, 0x0033_2211);
+        assert_eq!(req.interval, 24);
+        assert_eq!(req.hop, 7);
+        assert!(req.ch_sel_2);
+        assert_eq!(add_ble_time(0x0FFF_FFFF, 600, 1, 50), (1, 25));
     }
 }

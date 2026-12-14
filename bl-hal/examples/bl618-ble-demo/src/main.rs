@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 
-use bl_hal::ble::{AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble};
+use bl_hal::ble::{AddrType, AdvChannels, AdvPacket, BdAddr, Ble, LLID_START};
 use bl_hal::bind_interrupts;
 use bl_hal::efuse;
 use bl_hal::peripherals;
@@ -21,6 +21,104 @@ bind_interrupts!(struct Irqs {
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
+/// Minimal ATT/GATT server responder for L2CAP CID 0x0004.
+/// Exposes:
+/// - Handle 0x0001..0x0003: Generic Access Service (0x1800), Device Name (0x2A00) = "BL618-BLE"
+/// - Handle 0x0004..0x0006: Custom Service (0xFFF0), Characteristic (0xFFF1) = "Hello BL618 Rust"
+fn handle_att_request(att: &[u8], out: &mut [u8; 32]) -> usize {
+    let Some(&op) = att.first() else { return 0 };
+    match op {
+        // ATT_EXCHANGE_MTU_REQ -> ATT_EXCHANGE_MTU_RSP (MTU = 23)
+        0x02 => {
+            out[0] = 0x03;
+            out[1] = 23;
+            out[2] = 0;
+            3
+        }
+        // ATT_READ_BY_GROUP_TYPE_REQ (Primary Services 0x2800)
+        0x10 if att.len() >= 7 => {
+            let start = u16::from_le_bytes([att[1], att[2]]);
+            let uuid = u16::from_le_bytes([att[5], att[6]]);
+            if uuid == 0x2800 && start <= 1 {
+                // Length=6 per entry: [start(2), end(2), uuid16(2)]
+                out[0] = 0x11;
+                out[1] = 6;
+                // Service 1: 0x0001..0x0003 = 0x1800 (GAP)
+                out[2..4].copy_from_slice(&1u16.to_le_bytes());
+                out[4..6].copy_from_slice(&3u16.to_le_bytes());
+                out[6..8].copy_from_slice(&0x1800u16.to_le_bytes());
+                // Service 2: 0x0004..0x0006 = 0xFFF0 (Custom)
+                out[8..10].copy_from_slice(&4u16.to_le_bytes());
+                out[10..12].copy_from_slice(&6u16.to_le_bytes());
+                out[12..14].copy_from_slice(&0xFFF0u16.to_le_bytes());
+                14
+            } else {
+                att_error(op, start, 0x0A, out) // Attribute Not Found
+            }
+        }
+        // ATT_READ_BY_TYPE_REQ (Characteristics 0x2803 or Device Name 0x2A00)
+        0x08 if att.len() >= 7 => {
+            let start = u16::from_le_bytes([att[1], att[2]]);
+            let end = u16::from_le_bytes([att[3], att[4]]);
+            let uuid = u16::from_le_bytes([att[5], att[6]]);
+            if uuid == 0x2803 && start <= 2 && end >= 2 {
+                // Handle 2: Read(0x02), val_handle=3, UUID=0x2A00
+                out[0] = 0x09;
+                out[1] = 7;
+                out[2..4].copy_from_slice(&2u16.to_le_bytes());
+                out[4] = 0x02;
+                out[5..7].copy_from_slice(&3u16.to_le_bytes());
+                out[7..9].copy_from_slice(&0x2A00u16.to_le_bytes());
+                9
+            } else if uuid == 0x2803 && start <= 5 && end >= 5 {
+                // Handle 5: Read(0x02), val_handle=6, UUID=0xFFF1
+                out[0] = 0x09;
+                out[1] = 7;
+                out[2..4].copy_from_slice(&5u16.to_le_bytes());
+                out[4] = 0x02;
+                out[5..7].copy_from_slice(&6u16.to_le_bytes());
+                out[7..9].copy_from_slice(&0xFFF1u16.to_le_bytes());
+                9
+            } else if uuid == 0x2A00 && start <= 3 && end >= 3 {
+                let name = b"BL618-BLE";
+                out[0] = 0x09;
+                out[1] = (2 + name.len()) as u8;
+                out[2..4].copy_from_slice(&3u16.to_le_bytes());
+                out[4..4 + name.len()].copy_from_slice(name);
+                4 + name.len()
+            } else {
+                att_error(op, start, 0x0A, out)
+            }
+        }
+        // ATT_READ_REQ
+        0x0A if att.len() >= 3 => {
+            let handle = u16::from_le_bytes([att[1], att[2]]);
+            let val: &[u8] = match handle {
+                3 => b"BL618-BLE",
+                6 => b"Hello BL618 Rust",
+                _ => return att_error(op, handle, 0x01, out),
+            };
+            out[0] = 0x0B;
+            out[1..1 + val.len()].copy_from_slice(val);
+            1 + val.len()
+        }
+        // ATT_FIND_INFORMATION_REQ -> Attribute Not Found (no CCCD descriptors)
+        0x04 if att.len() >= 3 => {
+            let start = u16::from_le_bytes([att[1], att[2]]);
+            att_error(op, start, 0x0A, out)
+        }
+        _ => att_error(op, 0, 0x06, out),
+    }
+}
+
+fn att_error(req_op: u8, handle: u16, code: u8, out: &mut [u8; 32]) -> usize {
+    out[0] = 0x01;
+    out[1] = req_op;
+    out[2..4].copy_from_slice(&handle.to_le_bytes());
+    out[4] = code;
+    5
+}
+
 #[embassy_executor::task]
 async fn ble_demo_task(p: bl_hal::Peripherals) {
     let mut console = Uart::new(
@@ -35,7 +133,7 @@ async fn ble_demo_task(p: bl_hal::Peripherals) {
     .unwrap();
 
     let mut line = String::<160>::new();
-    let _ = writeln!(line, "=== bl-hal BL618 BLE 5.x Stage 1 Demo ===\r");
+    let _ = writeln!(line, "=== bl-hal BL618 BLE 5.x Peripheral Demo ===\r");
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
@@ -46,121 +144,129 @@ async fn ble_demo_task(p: bl_hal::Peripherals) {
     let bd_addr = BdAddr::from_be_mac(mac);
     let pkg = efuse.device_info().package;
 
-    let mut ble = match Ble::new(p.BLE, pkg, bd_addr) {
-        Ok(b) => b,
-        Err(e) => {
-            line.clear();
-            let _ = writeln!(line, "Ble::new failed: {e:?}\r");
-            let _ = console.write_all(line.as_bytes()).await;
-            let _ = console.flush().await;
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-            }
-        }
-    };
-
+    let mut ble = Ble::new(p.BLE, pkg, bd_addr).expect("BLE init failed");
     let cal = ble.cal_summary();
-    let (hs0, hus0) = ble.sample_clock();
-    Timer::after(Duration::from_millis(10)).await;
-    let (hs1, hus1) = ble.sample_clock();
     line.clear();
     let _ = writeln!(
         line,
-        "BLE init OK: BD_ADDR={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} cal=({},{}) clk={}..{} ({}..{})\r",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-        cal.vco_freq_lo, cal.vco_freq_hi,
-        hs0, hs1, hus0, hus1
+        "BLE init OK: BD_ADDR={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} cal=({},{})\r",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], cal.vco_freq_lo, cal.vco_freq_hi
     );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
-    // Phase 1: Advertise "BL618-BLE" every 20 ms for 4 seconds (200 events).
-    // AD Flags (LE General Discoverable + BR/EDR Not Supported) + Complete Local Name "BL618-BLE".
-    let adv_data: [u8; 14] = [
-        0x02, 0x01, 0x06,
-        0x0A, 0x09, b'B', b'L', b'6', b'1', b'8', b'-', b'B', b'L', b'E',
-    ];
-    let mut adv_ok = 0u32;
-    let mut adv_skip = 0u32;
-    let mut adv_err = 0u32;
-    let mut adv_tx_irqs = 0u32;
-    for _ in 0..200u32 {
-        match ble.advertise_once(
-            AdvPduType::AdvNonConnInd,
-            AddrType::Public,
-            &adv_data,
-            AdvChannels::ALL,
-        ) {
-            Ok(st) => {
-                if st.skipped {
-                    adv_skip += 1;
-                } else {
-                    adv_ok += 1;
-                }
-                adv_tx_irqs += st.tx_irqs as u32;
-            }
-            Err(_) => adv_err += 1,
-        }
-        Timer::after(Duration::from_millis(20)).await;
-    }
-
-    line.clear();
-    let _ = writeln!(
-        line,
-        "[ADV] 200 events: ok={adv_ok} tx_irqs={adv_tx_irqs} skip={adv_skip} err={adv_err}\r"
-    );
-    let _ = console.write_all(line.as_bytes()).await;
-    let _ = console.flush().await;
-
-    // Phase 2: Passive scan for 3 seconds (15 × 200 ms windows).
-    let mut total_ok = 0u32;
-    let mut total_err = 0u32;
-    let mut total_skip = 0u32;
-    let mut samples: heapless::Vec<AdvPacket, 12> = heapless::Vec::new();
-    for _ in 0..15u32 {
-        let res = ble.scan_passive(200, |pkt| {
+    // Quick passive scan (5 x 200 ms = 1 s) to verify RX + RSSI.
+    let mut samples: heapless::Vec<AdvPacket, 4> = heapless::Vec::new();
+    let mut scan_ok = 0u32;
+    for _ in 0..5u32 {
+        if let Ok(st) = ble.scan_passive(200, |pkt| {
             if !samples.is_full() && !samples.iter().any(|s| s.addr == pkt.addr) {
                 let _ = samples.push(*pkt);
             }
-        });
-        if let Ok(st) = res {
-            total_ok += st.packets_ok;
-            total_err += st.packets_err;
-            if st.skipped {
-                total_skip += 1;
-            }
+        }) {
+            scan_ok += st.packets_ok;
         }
     }
-
     line.clear();
-    let _ = writeln!(
-        line,
-        "[SCAN] 15x200ms: ok={total_ok} err={total_err} skip={total_skip} unique={}\r",
-        samples.len()
-    );
+    let _ = writeln!(line, "[SCAN] 1s: ok={scan_ok} unique={}\r", samples.len());
     let _ = console.write_all(line.as_bytes()).await;
     for pkt in &samples {
         let be = pkt.addr.to_be_bytes();
         line.clear();
-        let _ = write!(
+        let _ = writeln!(
             line,
-            "  [RX] {:?} {:?} {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} rssi={} len={} data=",
-            pkt.pdu_type,
-            pkt.addr_type,
-            be[0], be[1], be[2], be[3], be[4], be[5],
-            pkt.rssi_dbm,
-            pkt.data_len
+            "  [RX] {:?} {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} rssi={}dBm len={}\r",
+            pkt.pdu_type, be[0], be[1], be[2], be[3], be[4], be[5], pkt.rssi_dbm, pkt.data_len
         );
-        for &b in pkt.payload().iter().take(16) {
-            let _ = write!(line, "{b:02X}");
-        }
-        let _ = writeln!(line, "\r");
         let _ = console.write_all(line.as_bytes()).await;
     }
     let _ = console.flush().await;
 
+    // Connectable ADV_IND advertising ("BL618-BLE") waiting for CONNECT_IND.
+    let adv_data: [u8; 14] = [
+        0x02, 0x01, 0x06,
+        0x0A, 0x09, b'B', b'L', b'6', b'1', b'8', b'-', b'B', b'L', b'E',
+    ];
+    let scan_rsp: [u8; 4] = [0x03, 0x03, 0xF0, 0xFF]; // Complete List of 16-bit UUIDs: 0xFFF0
+
+    line.clear();
+    let _ = writeln!(line, "[ADV] connectable ADV_IND started (BL618-BLE, 0xFFF0)...\r");
+    let _ = console.write_all(line.as_bytes()).await;
+    let _ = console.flush().await;
+
     loop {
-        Timer::after(Duration::from_secs(1)).await;
+        let req = match ble.advertise_connectable_once(
+            AddrType::Public,
+            &adv_data,
+            &scan_rsp,
+            AdvChannels::ALL,
+        ) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                Timer::after(Duration::from_millis(20)).await;
+                continue;
+            }
+            Err(_) => {
+                Timer::after(Duration::from_millis(20)).await;
+                continue;
+            }
+        };
+
+        let peer = req.init_addr.to_be_bytes();
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[CONN] CONNECT_IND from {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} aa={:#010x} intv={} hop={} csa2={}\r",
+            peer[0], peer[1], peer[2], peer[3], peer[4], peer[5],
+            req.access_addr, req.interval, req.hop, req.ch_sel_2
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+
+        let mut conn = ble.accept_connection(&req);
+        let mut events = 0u32;
+        let mut synced_events = 0u32;
+        let mut att_reqs = 0u32;
+        loop {
+            let mut pending_rsp: Option<([u8; 32], usize)> = None;
+            let res = conn.poll_event(|llid, payload| {
+                if llid == LLID_START && payload.len() >= 4 {
+                    let l2_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+                    let cid = u16::from_le_bytes([payload[2], payload[3]]);
+                    if cid == 0x0004 && payload.len() >= 4 + l2_len {
+                        att_reqs += 1;
+                        let mut out = [0u8; 32];
+                        let n = handle_att_request(&payload[4..4 + l2_len], &mut out);
+                        if n > 0 {
+                            pending_rsp = Some((out, n));
+                        }
+                    }
+                }
+            });
+            if let Some((out, n)) = pending_rsp {
+                let _ = conn.send_l2cap(0x0004, &out[..n]);
+            }
+            match res {
+                Ok(st) => {
+                    events += 1;
+                    if st.synced {
+                        synced_events += 1;
+                    }
+                    if st.terminated {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[CONN] disconnected: events={events} synced={synced_events} att_reqs={att_reqs}\r"
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
     }
 }
 
