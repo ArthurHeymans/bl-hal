@@ -361,6 +361,34 @@ impl Sha256<'_> {
         self.update(data)?;
         self.finish()
     }
+
+    /// Hardware-accelerated HMAC-SHA256 (`SEC_ENG` SHA0, RFC 2104).
+    pub fn hmac_sha256(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 32], Error> {
+        let mut k_block = [0u8; 64];
+        if key.len() > 64 {
+            let h = self.digest(key)?;
+            k_block[..32].copy_from_slice(&h);
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5Cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k_block[i];
+            opad[i] ^= k_block[i];
+        }
+
+        self.reset();
+        self.update(&ipad)?;
+        self.update(data)?;
+        let inner = self.finish()?;
+
+        self.reset();
+        self.update(&opad)?;
+        self.update(&inner)?;
+        self.finish()
+    }
 }
 
 /// AES key (128-bit or 256-bit).
@@ -698,6 +726,74 @@ impl Aes<'_> {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Hardware-accelerated RFC 4493 AES-128-CMAC (`SEC_ENG` AES0).
+    pub fn cmac_128(&mut self, key: &[u8; 16], data: &[u8]) -> Result<[u8; 16], Error> {
+        fn dbl_128(inp: &[u8; 16]) -> [u8; 16] {
+            let mut out = [0u8; 16];
+            let mut carry = 0u8;
+            for i in (0..16).rev() {
+                out[i] = (inp[i] << 1) | carry;
+                carry = inp[i] >> 7;
+            }
+            if (inp[0] & 0x80) != 0 {
+                out[15] ^= 0x87;
+            }
+            out
+        }
+
+        let zeros = [0u8; 16];
+        let mut l = [0u8; 16];
+        self.encrypt_ecb(AesKey::Aes128(key), &zeros, &mut l)?;
+        let k1 = dbl_128(&l);
+        let k2 = dbl_128(&k1);
+
+        let complete = !data.is_empty() && data.len().is_multiple_of(16);
+        let n_blocks = if data.is_empty() {
+            1
+        } else {
+            data.len().div_ceil(16)
+        };
+        let prefix_len = (n_blocks - 1) * 16;
+
+        let mut mac = [0u8; 16];
+        if prefix_len > 0 {
+            self.run(
+                2,
+                false,
+                AesKey::Aes128(key),
+                Some(&zeros),
+                &data[..prefix_len],
+                AesOutput::FinalBlock(&mut mac),
+            )?;
+        }
+
+        let mut last = [0u8; 16];
+        if complete {
+            last.copy_from_slice(&data[prefix_len..]);
+            for i in 0..16 {
+                last[i] ^= k1[i];
+            }
+        } else {
+            let rem = &data[prefix_len..];
+            last[..rem.len()].copy_from_slice(rem);
+            last[rem.len()] = 0x80;
+            for i in 0..16 {
+                last[i] ^= k2[i];
+            }
+        }
+
+        let iv = mac;
+        self.run(
+            2,
+            false,
+            AesKey::Aes128(key),
+            Some(&iv),
+            &last,
+            AesOutput::FinalBlock(&mut mac),
+        )?;
+        Ok(mac)
     }
 
     /// Hardware-accelerated AES-128-CCM encrypt (`M=4, L=2`, BLE Link Layer) in-place,

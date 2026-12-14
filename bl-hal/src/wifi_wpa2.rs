@@ -75,6 +75,31 @@ pub fn derive_ptk(
 }
 
 /// Compute the 16-byte EAPOL-Key MIC (HMAC-SHA1-128, Key Descriptor Version 2) over an EAPOL
+/// frame whose MIC field (`bytes[81..97]`) is zeroed. Uses `SEC_ENG` hardware SHA-1 when
+/// `hw_sha` is `Some`.
+pub fn eapol_key_mic_hw(
+    kck: &[u8; 16],
+    eapol_frame: &[u8],
+    hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+) -> [u8; 16] {
+    if let Some(sha) = hw_sha
+        && eapol_frame.len() <= 256
+    {
+        let mut tmp = [0u8; 256];
+        tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
+        if eapol_frame.len() >= 97 {
+            tmp[81..97].fill(0);
+        }
+        if let Ok(full) = sha.hmac_sha1(kck, &tmp[..eapol_frame.len()]) {
+            let mut mic = [0u8; 16];
+            mic.copy_from_slice(&full[..16]);
+            return mic;
+        }
+    }
+    eapol_key_mic(kck, eapol_frame)
+}
+
+/// Compute the 16-byte EAPOL-Key MIC (HMAC-SHA1-128, Key Descriptor Version 2) over an EAPOL
 /// frame whose MIC field (`bytes[81..97]`) is zeroed.
 pub fn eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
     let mut mac = <HmacSha1 as Mac>::new_from_slice(kck).expect("HMAC key size");
@@ -91,13 +116,23 @@ pub fn eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
     mic
 }
 
-/// Verify an EAPOL-Key MIC in constant time.
-pub fn verify_eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
+/// Verify an EAPOL-Key MIC in constant time, using `SEC_ENG` hardware SHA-1 when `hw_sha` is `Some`.
+pub fn verify_eapol_key_mic_hw(
+    kck: &[u8; 16],
+    eapol_frame: &[u8],
+    hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+) -> bool {
     if eapol_frame.len() < 97 {
         return false;
     }
-    let expected = eapol_key_mic(kck, eapol_frame);
+    let expected = eapol_key_mic_hw(kck, eapol_frame, hw_sha);
     bool::from(expected.ct_eq(&eapol_frame[81..97]))
+}
+
+/// Verify an EAPOL-Key MIC in constant time.
+#[allow(dead_code)]
+pub fn verify_eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
+    verify_eapol_key_mic_hw(kck, eapol_frame, None)
 }
 
 /// RFC 3394 AES-128 Key Wrap. Returns the wrapped ciphertext length (`plain.len() + 8`)
@@ -129,9 +164,13 @@ pub fn aes_key_wrap(kek: &[u8; 16], plain: &[u8], out: &mut [u8]) -> Option<usiz
     Some(plain.len() + 8)
 }
 
-/// RFC 3394 AES-128 Key Unwrap. Returns the unwrapped plaintext length (`wrapped.len() - 8`) on
-/// integrity check success, or `None` on bad length or IV mismatch.
-pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8], out: &mut [u8]) -> Option<usize> {
+/// RFC 3394 AES-128 Key Unwrap, using `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`.
+pub fn aes_key_unwrap_hw(
+    kek: &[u8; 16],
+    wrapped: &[u8],
+    out: &mut [u8],
+    mut hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+) -> Option<usize> {
     if wrapped.len() < 24 || !wrapped.len().is_multiple_of(8) {
         return None;
     }
@@ -141,24 +180,36 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8], out: &mut [u8]) -> Option<
         return None;
     }
 
-    let cipher = Aes128::new(GenericArray::from_slice(kek));
+    let sw_cipher = if hw_aes.is_none() {
+        Some(Aes128::new(GenericArray::from_slice(kek)))
+    } else {
+        None
+    };
     let mut a = [0u8; 8];
     a.copy_from_slice(&wrapped[0..8]);
     out[..out_len].copy_from_slice(&wrapped[8..]);
 
-    let mut block = GenericArray::default();
+    let mut blk_in = [0u8; 16];
+    let mut blk_out = [0u8; 16];
     for j in (0u64..6).rev() {
         for i in (1..=n as u64).rev() {
             let t = (n as u64) * j + i;
             let t_bytes = t.to_be_bytes();
             for k in 0..8 {
-                block[k] = a[k] ^ t_bytes[k];
+                blk_in[k] = a[k] ^ t_bytes[k];
             }
             let off = ((i - 1) as usize) * 8;
-            block[8..16].copy_from_slice(&out[off..off + 8]);
-            cipher.decrypt_block(&mut block);
-            a.copy_from_slice(&block[0..8]);
-            out[off..off + 8].copy_from_slice(&block[8..16]);
+            blk_in[8..16].copy_from_slice(&out[off..off + 8]);
+            if let Some(aes) = hw_aes.as_deref_mut() {
+                aes.decrypt_ecb(crate::crypto::AesKey::Aes128(kek), &blk_in, &mut blk_out)
+                    .ok()?;
+            } else if let Some(cipher) = &sw_cipher {
+                let mut ga = GenericArray::clone_from_slice(&blk_in);
+                cipher.decrypt_block(&mut ga);
+                blk_out.copy_from_slice(&ga);
+            }
+            a.copy_from_slice(&blk_out[0..8]);
+            out[off..off + 8].copy_from_slice(&blk_out[8..16]);
         }
     }
 
@@ -168,6 +219,13 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8], out: &mut [u8]) -> Option<
         out[..out_len].fill(0);
         None
     }
+}
+
+/// RFC 3394 AES-128 Key Unwrap. Returns the unwrapped plaintext length (`wrapped.len() - 8`) on
+/// integrity check success, or `None` on bad length or IV mismatch.
+#[allow(dead_code)]
+pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8], out: &mut [u8]) -> Option<usize> {
+    aes_key_unwrap_hw(kek, wrapped, out, None)
 }
 
 /// Parse a 16-byte CCMP GTK KDE (`DD <len> 00-0F-AC 01 <key_id_flags> 00 <gtk[16]>`) from

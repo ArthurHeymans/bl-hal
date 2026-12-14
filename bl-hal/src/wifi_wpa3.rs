@@ -314,6 +314,28 @@ pub fn derive_ptk_sha256(
 }
 
 /// Compute the 16-byte EAPOL-Key MIC for AKM 8 / SAE (AES-128-CMAC per IEEE 802.11-2020
+/// Table 12-11, Key Descriptor Version 0), using `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`.
+pub fn eapol_key_mic_cmac_hw(
+    kck: &[u8; 16],
+    eapol_frame: &[u8],
+    hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+) -> [u8; 16] {
+    if let Some(aes) = hw_aes
+        && eapol_frame.len() <= 256
+    {
+        let mut tmp = [0u8; 256];
+        tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
+        if eapol_frame.len() >= 97 {
+            tmp[81..97].fill(0);
+        }
+        if let Ok(mic) = aes.cmac_128(kck, &tmp[..eapol_frame.len()]) {
+            return mic;
+        }
+    }
+    eapol_key_mic_cmac(kck, eapol_frame)
+}
+
+/// Compute the 16-byte EAPOL-Key MIC for AKM 8 / SAE (AES-128-CMAC per IEEE 802.11-2020
 /// Table 12-11, Key Descriptor Version 0).
 pub fn eapol_key_mic_cmac(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
     let mut mac = <Aes128Cmac as CmacMac>::new_from_slice(kck).expect("CMAC key");
@@ -330,13 +352,23 @@ pub fn eapol_key_mic_cmac(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
     mic
 }
 
-/// Verify an AKM 8 (SAE) AES-128-CMAC EAPOL-Key MIC in constant time.
-pub fn verify_eapol_key_mic_cmac(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
+/// Verify an AKM 8 (SAE) AES-128-CMAC EAPOL-Key MIC in constant time, using `SEC_ENG` hardware
+/// AES-128 when `hw_aes` is `Some`.
+pub fn verify_eapol_key_mic_cmac_hw(
+    kck: &[u8; 16],
+    eapol_frame: &[u8],
+    hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+) -> bool {
     if eapol_frame.len() < 97 {
         return false;
     }
-    let expected = eapol_key_mic_cmac(kck, eapol_frame);
+    let expected = eapol_key_mic_cmac_hw(kck, eapol_frame, hw_aes);
     bool::from(expected.ct_eq(&eapol_frame[81..97]))
+}
+
+/// Verify an AKM 8 (SAE) AES-128-CMAC EAPOL-Key MIC in constant time.
+pub fn verify_eapol_key_mic_cmac(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
+    verify_eapol_key_mic_cmac_hw(kck, eapol_frame, None)
 }
 
 /// Build the canonical 28-byte WPA3-SAE RSN Information Element (Element ID 48):
@@ -424,8 +456,13 @@ impl IgtkSession {
     }
 
     /// Verify the trailing MMIE of a received broadcast/multicast Deauth/Disassoc frame
-    /// in constant time and enforce monotonic IPN replay protection.
-    pub fn verify_mmie(&mut self, mgmt_frame: &[u8]) -> bool {
+    /// in constant time and enforce monotonic IPN replay protection, using `SEC_ENG` hardware
+    /// AES-128 when `hw_aes` is `Some`.
+    pub fn verify_mmie_hw(
+        &mut self,
+        mgmt_frame: &[u8],
+        hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+    ) -> bool {
         if mgmt_frame.len() < 24 + 18 {
             return false;
         }
@@ -442,8 +479,29 @@ impl IgtkSession {
         if ipn <= self.ipn {
             return false;
         }
-        let Some(expected) = Self::compute_bip_mic(&self.key, mgmt_frame) else {
-            return false;
+        let expected = if let Some(aes) = hw_aes
+            && 20 + (mmie_start + 10 - 24) + 8 <= 256
+        {
+            let mut msg = [0u8; 256];
+            msg[0] = mgmt_frame[0];
+            msg[1] = mgmt_frame[1] & 0xC7;
+            msg[2..20].copy_from_slice(&mgmt_frame[4..22]);
+            let body_len = mmie_start + 10 - 24;
+            msg[20..20 + body_len].copy_from_slice(&mgmt_frame[24..mmie_start + 10]);
+            let total = 20 + body_len + 8;
+            match aes.cmac_128(&self.key, &msg[..total]) {
+                Ok(full) => {
+                    let mut mic = [0u8; 8];
+                    mic.copy_from_slice(&full[..8]);
+                    mic
+                }
+                Err(_) => return false,
+            }
+        } else {
+            let Some(m) = Self::compute_bip_mic(&self.key, mgmt_frame) else {
+                return false;
+            };
+            m
         };
         if bool::from(expected.ct_eq(&mmie[10..18])) {
             self.ipn = ipn;
@@ -451,6 +509,12 @@ impl IgtkSession {
         } else {
             false
         }
+    }
+
+    /// Verify the trailing MMIE of a received broadcast/multicast Deauth/Disassoc frame
+    /// in constant time and enforce monotonic IPN replay protection.
+    pub fn verify_mmie(&mut self, mgmt_frame: &[u8]) -> bool {
+        self.verify_mmie_hw(mgmt_frame, None)
     }
 }
 

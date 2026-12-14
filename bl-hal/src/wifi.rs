@@ -1668,12 +1668,12 @@ impl<'d> Wifi<'d> {
         ap: &ApInfo,
         passphrase: &[u8],
         snonce: [u8; 32],
-        hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+        mut hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
         timeout_ms: u32,
     ) -> Result<u16, Error> {
         use crate::wifi_wpa2::{
-            CIPHER_CCMP, CcmpSession, aes_key_unwrap, build_rsn_ie, derive_pmk, derive_ptk,
-            eapol_key_mic, parse_gtk_kde, verify_eapol_key_mic,
+            CIPHER_CCMP, CcmpSession, aes_key_unwrap_hw, build_rsn_ie, derive_pmk, derive_ptk,
+            eapol_key_mic_hw, parse_gtk_kde, verify_eapol_key_mic_hw,
         };
 
         self.reset_link();
@@ -1681,7 +1681,7 @@ impl<'d> Wifi<'d> {
         // Precompute PMK (PBKDF2-HMAC-SHA1, 4096 rounds) before associating so AP EAPOL timeout
         // does not fire while computing PBKDF2.
         let ssid_len = usize::from(ap.ssid_len).min(32);
-        let pmk = if let Some(sha) = hw_sha {
+        let pmk = if let Some(sha) = hw_sha.as_deref_mut() {
             sha.pbkdf2_hmac_sha1(passphrase, &ap.ssid[..ssid_len], 4096)
                 .map_err(|_| Error::ConnectFailed)?
         } else {
@@ -1750,7 +1750,7 @@ impl<'d> Wifi<'d> {
         ep[17..49].copy_from_slice(&snonce);
         ep[97..99].copy_from_slice(&(rsn_ie.len() as u16).to_be_bytes());
         ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
-        let mic2 = eapol_key_mic(&ptk.kck, ep);
+        let mic2 = eapol_key_mic_hw(&ptk.kck, ep, hw_sha.as_deref_mut());
         ep[81..97].copy_from_slice(&mic2);
 
         if !self.send_ethernet(&m2)? {
@@ -1776,16 +1776,19 @@ impl<'d> Wifi<'d> {
                             u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
                         let eapol_len = (4 + body_len).min(n - 14);
                         let eapol = &eth_buf[14..14 + eapol_len];
-                        if !verify_eapol_key_mic(&ptk.kck, eapol) {
+                        if !verify_eapol_key_mic_hw(&ptk.kck, eapol, hw_sha.as_deref_mut()) {
                             continue;
                         }
                         msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
                         if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
                             let mut unwrapped = [0u8; 256];
-                            if let Some(ulen) =
-                                aes_key_unwrap(&ptk.kek, &eapol[99..99 + kd_len], &mut unwrapped)
-                            {
+                            if let Some(ulen) = aes_key_unwrap_hw(
+                                &ptk.kek,
+                                &eapol[99..99 + kd_len],
+                                &mut unwrapped,
+                                self.hw_aes.as_mut(),
+                            ) {
                                 gtk = parse_gtk_kde(&unwrapped[..ulen]);
                             }
                         }
@@ -1813,7 +1816,7 @@ impl<'d> Wifi<'d> {
         ep4[4] = 2;
         ep4[5..7].copy_from_slice(&0x030Au16.to_be_bytes());
         ep4[9..17].copy_from_slice(&msg3_replay);
-        let mic4 = eapol_key_mic(&ptk.kck, ep4);
+        let mic4 = eapol_key_mic_hw(&ptk.kck, ep4, hw_sha);
         ep4[81..97].copy_from_slice(&mic4);
 
         if !self.send_ethernet(&m4)? {
@@ -1875,10 +1878,12 @@ impl<'d> Wifi<'d> {
         snonce: [u8; 32],
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        use crate::wifi_wpa2::{CIPHER_CCMP, CcmpSession, Pairwise, aes_key_unwrap, parse_gtk_kde};
+        use crate::wifi_wpa2::{
+            CIPHER_CCMP, CcmpSession, Pairwise, aes_key_unwrap_hw, parse_gtk_kde,
+        };
         use crate::wifi_wpa3::{
             IgtkSession, SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_ptk_sha256,
-            derive_pwe_hnp, eapol_key_mic_cmac, verify_eapol_key_mic_cmac,
+            derive_pwe_hnp, eapol_key_mic_cmac_hw, verify_eapol_key_mic_cmac_hw,
         };
 
         self.reset_link();
@@ -2045,7 +2050,7 @@ impl<'d> Wifi<'d> {
         ep[17..49].copy_from_slice(&snonce);
         ep[97..99].copy_from_slice(&(rsn_ie.len() as u16).to_be_bytes());
         ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
-        let mic2 = eapol_key_mic_cmac(&ptk.kck, ep);
+        let mic2 = eapol_key_mic_cmac_hw(&ptk.kck, ep, self.hw_aes.as_mut());
         ep[81..97].copy_from_slice(&mic2);
         if !self.send_ethernet(&m2)? {
             return Err(Error::ConnectFailed);
@@ -2069,16 +2074,19 @@ impl<'d> Wifi<'d> {
                             u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
                         let eapol_len = (4 + body_len).min(n - 14);
                         let eapol = &eth_buf[14..14 + eapol_len];
-                        if !verify_eapol_key_mic_cmac(&ptk.kck, eapol) {
+                        if !verify_eapol_key_mic_cmac_hw(&ptk.kck, eapol, self.hw_aes.as_mut()) {
                             continue;
                         }
                         msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
                         if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
                             let mut unwrapped = [0u8; 256];
-                            if let Some(ulen) =
-                                aes_key_unwrap(&ptk.kek, &eapol[99..99 + kd_len], &mut unwrapped)
-                            {
+                            if let Some(ulen) = aes_key_unwrap_hw(
+                                &ptk.kek,
+                                &eapol[99..99 + kd_len],
+                                &mut unwrapped,
+                                self.hw_aes.as_mut(),
+                            ) {
                                 gtk = parse_gtk_kde(&unwrapped[..ulen]);
                                 igtk = IgtkSession::parse_igtk_kde(&unwrapped[..ulen]);
                             }
@@ -2107,7 +2115,7 @@ impl<'d> Wifi<'d> {
         ep4[4] = 2;
         ep4[5..7].copy_from_slice(&0x0308u16.to_be_bytes());
         ep4[9..17].copy_from_slice(&msg3_replay);
-        let mic4 = eapol_key_mic_cmac(&ptk.kck, ep4);
+        let mic4 = eapol_key_mic_cmac_hw(&ptk.kck, ep4, self.hw_aes.as_mut());
         ep4[81..97].copy_from_slice(&mic4);
         if !self.send_ethernet(&m4)? {
             return Err(Error::ConnectFailed);
@@ -2347,7 +2355,7 @@ impl<'d> Wifi<'d> {
                 }
                 if da_group
                     && let Some(igtk) = self.igtk.as_mut()
-                    && igtk.verify_mmie(&mpdu[..mpdu_len])
+                    && igtk.verify_mmie_hw(&mpdu[..mpdu_len], self.hw_aes.as_mut())
                 {
                     self.reset_link();
                 }
