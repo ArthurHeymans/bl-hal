@@ -35,29 +35,37 @@ fn handle_att_request(att: &[u8], out: &mut [u8; 32]) -> usize {
             out[2] = 0;
             3
         }
-        // ATT_READ_BY_GROUP_TYPE_REQ (Primary Services 0x2800)
-        0x10 if att.len() >= 7 => {
+        // ATT_READ_BY_GROUP_TYPE_REQ (Primary Services 0x2800, 16-bit UUID = 7 bytes)
+        0x10 if att.len() == 7 => {
             let start = u16::from_le_bytes([att[1], att[2]]);
+            let end = u16::from_le_bytes([att[3], att[4]]);
             let uuid = u16::from_le_bytes([att[5], att[6]]);
-            if uuid == 0x2800 && start <= 1 {
-                // Length=6 per entry: [start(2), end(2), uuid16(2)]
-                out[0] = 0x11;
-                out[1] = 6;
-                // Service 1: 0x0001..0x0003 = 0x1800 (GAP)
-                out[2..4].copy_from_slice(&1u16.to_le_bytes());
-                out[4..6].copy_from_slice(&3u16.to_le_bytes());
-                out[6..8].copy_from_slice(&0x1800u16.to_le_bytes());
-                // Service 2: 0x0004..0x0006 = 0xFFF0 (Custom)
-                out[8..10].copy_from_slice(&4u16.to_le_bytes());
-                out[10..12].copy_from_slice(&6u16.to_le_bytes());
-                out[12..14].copy_from_slice(&0xFFF0u16.to_le_bytes());
-                14
+            if uuid != 0x2800 || start == 0 || start > end {
+                return att_error(op, start, 0x0A, out);
+            }
+            let mut pos = 2usize;
+            out[0] = 0x11;
+            out[1] = 6;
+            if start <= 1 && end >= 1 {
+                out[pos..pos + 2].copy_from_slice(&1u16.to_le_bytes());
+                out[pos + 2..pos + 4].copy_from_slice(&3u16.to_le_bytes());
+                out[pos + 4..pos + 6].copy_from_slice(&0x1800u16.to_le_bytes());
+                pos += 6;
+            }
+            if start <= 4 && end >= 4 {
+                out[pos..pos + 2].copy_from_slice(&4u16.to_le_bytes());
+                out[pos + 2..pos + 4].copy_from_slice(&6u16.to_le_bytes());
+                out[pos + 4..pos + 6].copy_from_slice(&0xFFF0u16.to_le_bytes());
+                pos += 6;
+            }
+            if pos > 2 {
+                pos
             } else {
-                att_error(op, start, 0x0A, out) // Attribute Not Found
+                att_error(op, start, 0x0A, out)
             }
         }
-        // ATT_READ_BY_TYPE_REQ (Characteristics 0x2803 or Device Name 0x2A00)
-        0x08 if att.len() >= 7 => {
+        // ATT_READ_BY_TYPE_REQ (Characteristics 0x2803 or Device Name 0x2A00, 16-bit UUID)
+        0x08 if att.len() == 7 => {
             let start = u16::from_le_bytes([att[1], att[2]]);
             let end = u16::from_le_bytes([att[3], att[4]]);
             let uuid = u16::from_le_bytes([att[5], att[6]]);
@@ -212,17 +220,8 @@ async fn ble_demo_task(p: bl_hal::Peripherals) {
             }
         };
 
-        let peer = req.init_addr.to_be_bytes();
-        line.clear();
-        let _ = writeln!(
-            line,
-            "[CONN] CONNECT_IND from {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} aa={:#010x} intv={} hop={} csa2={}\r",
-            peer[0], peer[1], peer[2], peer[3], peer[4], peer[5],
-            req.access_addr, req.interval, req.hop, req.ch_sel_2
-        );
-        let _ = console.write_all(line.as_bytes()).await;
-        let _ = console.flush().await;
-
+        // Enter the connection immediately without blocking on UART TX so we never miss
+        // event 0 when transmitWindowOffset is small (<= 5).
         let mut conn = ble.accept_connection(&req);
         let mut events = 0u32;
         let mut synced_events = 0u32;
@@ -260,10 +259,13 @@ async fn ble_demo_task(p: bl_hal::Peripherals) {
             }
         }
 
+        let peer = req.init_addr.to_be_bytes();
         line.clear();
         let _ = writeln!(
             line,
-            "[CONN] disconnected: events={events} synced={synced_events} att_reqs={att_reqs}\r"
+            "[CONN] {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} aa={:#010x} intv={} hop={} csa2={} -> events={events} synced={synced_events} att_reqs={att_reqs}\r",
+            peer[0], peer[1], peer[2], peer[3], peer[4], peer[5],
+            req.access_addr, req.interval, req.hop, req.ch_sel_2
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

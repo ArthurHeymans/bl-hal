@@ -158,13 +158,34 @@ fn apply_coex_policy(clients: u8) {
     }
 }
 
+/// Return whether Wi-Fi currently holds a [`RadioLease`].
+pub(crate) fn wifi_active() -> bool {
+    ACTIVE_CLIENTS.load(Ordering::Acquire) & CLIENT_WIFI != 0
+}
+
+/// Return whether IEEE 802.15.4 (`M154`) currently holds a [`RadioLease`].
+pub(crate) fn m154_active() -> bool {
+    ACTIVE_CLIENTS.load(Ordering::Acquire) & CLIENT_M154 != 0
+}
+
 /// Apply the BZ/PHY modem register tuning required by the RW-BLE baseband (`rf_reset`).
 pub(crate) fn apply_ble_modem_tuning() {
-    mmio_rmw(0x2000_1220, 0xF3FF_FFFF, 0x0000_0000);
-    mmio_write(0x2000_2C84, 0x1208_102B);
-    mmio_rmw(0x2000_288C, 0xFF80_3FFF, 0x0001_4000);
-    mmio_write(0x2000_2808, 0x0842_001A);
-    mmio_write(0x2000_28A8, 0x0000_0000);
+    critical_section::with(|_| {
+        mmio_rmw(0x2000_1220, 0xF3FF_FFFF, 0x0000_0000);
+        mmio_write(0x2000_2C84, 0x1208_102B);
+        mmio_rmw(0x2000_288C, 0xFF80_3FFF, 0x0001_4000);
+        mmio_write(0x2000_2808, 0x0842_001A);
+        mmio_write(0x2000_28A8, 0x0000_0000);
+    });
+}
+
+/// Restore shared BZ/PHY modem registers back to `init_40mhz` defaults when BLE is dropped.
+pub(crate) fn restore_bz_modem_defaults() {
+    critical_section::with(|_| {
+        mmio_rmw(0x2000_2C84, 0xF000_0000, 0x0208_102B);
+        mmio_rmw(0x2000_2808, 0xFF7F_FFFF, 0x0000_0000);
+        mmio_write(0x2000_28A8, 200);
+    });
 }
 
 struct WifiPwrSlot {
