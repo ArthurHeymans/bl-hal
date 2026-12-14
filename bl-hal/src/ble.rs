@@ -374,6 +374,11 @@ impl<'d> Ble<'d> {
         self.bd_addr
     }
 
+    /// Update the local BLE device address used for subsequent advertising/scan events.
+    pub fn set_bd_addr(&mut self, bd_addr: BdAddr) {
+        self.bd_addr = bd_addr;
+    }
+
     /// Set TX output power in dBm (clamped to `0..=20` dBm).
     pub fn set_tx_power_dbm(&mut self, dbm: i8) {
         self.tx_power_dbm = dbm.clamp(0, 20);
@@ -929,6 +934,26 @@ impl BleConnection<'_, '_> {
         em::write_u16(desc, txcntl & 0x7FFF);
         self.tx_wr_idx = (self.tx_wr_idx + 1) % EM_CON_TXDESC_COUNT;
         Ok(())
+    }
+
+    /// Approximate microseconds remaining until the next connection event anchor.
+    ///
+    /// Callers running inside an async executor can yield/sleep until ~2 ms before this
+    /// deadline so other tasks (such as `trouble-host`) run without starvation.
+    pub fn time_until_next_event_us(&self) -> u32 {
+        let (now_hs, _) = self.ble.sample_clock();
+        let diff_hs = self.anchor_hs.wrapping_sub(now_hs) & 0x0FFF_FFFF;
+        if diff_hs > 0x0800_0000 {
+            0
+        } else {
+            diff_hs.saturating_mul(312)
+        }
+    }
+
+    /// Queue `LL_TERMINATE_IND` with `reason` and mark the connection terminated after TX.
+    pub fn disconnect(&mut self, reason: u8) {
+        let _ = self.queue_tx(LLID_CTRL, &[0x02, reason]);
+        self.terminated = true;
     }
 
     /// Frame and queue an L2CAP SDU (`cid = 0x0004` for ATT) as a single `LLID_START` PDU.

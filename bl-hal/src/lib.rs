@@ -10,6 +10,8 @@ mod macros;
 
 pub mod adc;
 pub mod ble;
+#[cfg(feature = "ble-hci")]
+pub mod ble_hci;
 pub mod clocks;
 pub mod crypto;
 pub mod dma;

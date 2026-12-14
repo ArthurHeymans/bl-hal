@@ -15,6 +15,7 @@ fn main() {
     let chip_features: Vec<String> = env::vars()
         .filter_map(|(k, _)| {
             k.strip_prefix("CARGO_FEATURE_BL")
+                .filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
                 .map(|s| format!("bl{}", s.to_ascii_lowercase()))
         })
         .collect();
