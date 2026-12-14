@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(feature = "softap", allow(dead_code, unused_imports))]
 
 use core::fmt::Write as _;
 
@@ -75,6 +76,25 @@ impl Station {
         self.trng
             .fill_bytes(&mut nonce)
             .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
+        #[cfg(feature = "wpa3")]
+        if self.ap.sae_supported {
+            let mut rand_seed = [0; 32];
+            let mut mask_seed = [0; 32];
+            self.trng
+                .fill_bytes(&mut rand_seed)
+                .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
+            self.trng
+                .fill_bytes(&mut mask_seed)
+                .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
+            return wifi.connect_wpa3(
+                &self.ap,
+                self.target.passphrase,
+                rand_seed,
+                mask_seed,
+                nonce,
+                timeout_ms,
+            );
+        }
         wifi.connect_wpa2_with_sha(
             &self.ap,
             self.target.passphrase,
@@ -412,6 +432,71 @@ struct Bench {
     rx_cycles: u32,
 }
 
+#[cfg(feature = "softap")]
+fn inet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        i += 2;
+    }
+    if i < data.len() {
+        sum += u32::from(data[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(feature = "softap")]
+fn softap_arp_or_icmp(
+    eth: &[u8],
+    ap_mac: &[u8; 6],
+    ap_ip: &[u8; 4],
+    out: &mut [u8],
+) -> Option<usize> {
+    if eth.len() < 42 {
+        return None;
+    }
+    // ARP Request for ap_ip -> ARP Reply
+    if eth[12..14] == [0x08, 0x06] && eth[20..22] == [0x00, 0x01] && &eth[38..42] == ap_ip {
+        out[0..6].copy_from_slice(&eth[6..12]);
+        out[6..12].copy_from_slice(ap_mac);
+        out[12..20].copy_from_slice(&eth[12..20]);
+        out[20..22].copy_from_slice(&[0x00, 0x02]); // Reply
+        out[22..28].copy_from_slice(ap_mac);
+        out[28..32].copy_from_slice(ap_ip);
+        out[32..38].copy_from_slice(&eth[22..28]);
+        out[38..42].copy_from_slice(&eth[28..32]);
+        return Some(42);
+    }
+    // IPv4 ICMP Echo Request for ap_ip -> ICMP Echo Reply
+    if eth[12..14] == [0x08, 0x00] && eth.len() >= 14 + 28 && eth[14] == 0x45 && eth[23] == 1 {
+        let ip_len = usize::from(u16::from_be_bytes([eth[16], eth[17]]));
+        if ip_len < 28 || 14 + ip_len > eth.len() || &eth[30..34] != ap_ip || eth[34] != 8 {
+            return None;
+        }
+        let total = 14 + ip_len;
+        out[0..6].copy_from_slice(&eth[6..12]);
+        out[6..12].copy_from_slice(ap_mac);
+        out[12..total].copy_from_slice(&eth[12..total]);
+        // Swap src/dst IP
+        out[26..30].copy_from_slice(ap_ip);
+        out[30..34].copy_from_slice(&eth[26..30]);
+        out[24..26].fill(0);
+        let ip_csum = inet_checksum(&out[14..34]);
+        out[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+        // ICMP Echo Reply (type 0)
+        out[34] = 0;
+        out[36..38].fill(0);
+        let icmp_csum = inet_checksum(&out[34..total]);
+        out[36..38].copy_from_slice(&icmp_csum.to_be_bytes());
+        return Some(total);
+    }
+    None
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main() -> ! {
     // The RAM loader invalidates both caches before jumping. Enable them after
@@ -433,7 +518,7 @@ extern "C" fn main() -> ! {
 }
 
 #[embassy_executor::task]
-async fn wifi_main(spawner: Spawner) {
+async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
     let p = bl_hal::init(bl_hal::Config::default());
 
     // Wi-Fi-only example: reclaim the 32 KiB radio exchange memory partition
@@ -480,6 +565,7 @@ async fn wifi_main(spawner: Spawner) {
         .trng
         .fill_bytes(&mut seed_bytes)
         .expect("network seed");
+    #[allow(unused_variables)]
     let seed = u64::from_le_bytes(seed_bytes);
 
     // Quick on-silicon benchmark of SEC_ENG hardware AES-128-CCM (1472B payload)
@@ -546,241 +632,305 @@ async fn wifi_main(spawner: Spawner) {
         return;
     }
     let target_pass = option_env!("WIFI_PASSWORD").unwrap_or("");
-    // Pin repeated benchmarks to a single radio without changing the normal
-    // strongest-match policy. An invalid pin must never turn into a wildcard.
-    const BSSID: Option<[u8; 6]> = match option_env!("WIFI_BSSID") {
-        None => None,
-        Some(value) => {
-            assert!(
-                value.len() == 12 && value.as_bytes()[0] != b'+',
-                "WIFI_BSSID: expected 12 hex digits"
-            );
-            let Ok(mac) = u64::from_str_radix(value, 16) else {
-                panic!("WIFI_BSSID: expected 12 hex digits");
-            };
-            let [_, _, a, b, c, d, e, f] = mac.to_be_bytes();
-            Some([a, b, c, d, e, f])
-        }
-    };
 
-    line.clear();
-    let _ = writeln!(
-        line,
-        "MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | scanning ch 1..13 for \"{}\"...\r",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], target_ssid
-    );
-    let _ = console.write_all(line.as_bytes()).await;
-    let _ = console.flush().await;
-
-    let target = Target {
-        ssid: target_ssid,
-        passphrase: target_pass.as_bytes(),
-        bssid: BSSID,
-    };
-    let ap = loop {
-        let mut best = None;
-        for ch in 1..=13 {
-            target.scan(&mut wifi, ch, &mut best);
-        }
-        if let Some(ap) = best {
-            break ap;
-        }
-        let _ = console
-            .write_all(b"No matching AP; retrying in 2 s\r\n")
-            .await;
-        Timer::after_secs(2).await;
-    };
-
-    line.clear();
-    let _ = writeln!(
-        line,
-        "Connecting to \"{}\" ch={} (wpa2={}) rssi={}dBm bssid={:02x?}\r",
-        ap.ssid_str(),
-        ap.channel,
-        !target_pass.is_empty(),
-        ap.rssi_dbm,
-        ap.bssid
-    );
-    let _ = console.write_all(line.as_bytes()).await;
-    let _ = console.flush().await;
-
-    let station = STATION.init(Station {
-        ap,
-        target,
-        discovery: Discovery::RetryKnown,
-        trng: parts.trng,
-        sha: parts.sha,
-    });
-    let t_conn = Instant::now();
-    match station.join(&mut wifi, 5000) {
-        Ok(aid) => {
-            let conn_ms = t_conn.elapsed().as_millis();
-            let null_ack = wifi.send_null_data().unwrap_or(false);
-            line.clear();
-            let _ = writeln!(
-                line,
-                "Associated! AID={} ({}ms w/ HW SHA-1) null_keepalive_ack={} | starting DHCP (HW AES-CCM)...\r",
-                aid, conn_ms, null_ack
-            );
-            let _ = console.write_all(line.as_bytes()).await;
-            let _ = console.flush().await;
-        }
-        Err(e) => {
-            line.clear();
-            let _ = writeln!(line, "Connect failed: {:?}, retrying after backoff\r", e);
-            let _ = console.write_all(line.as_bytes()).await;
-            let _ = console.flush().await;
-        }
-    }
-
-    #[cfg(feature = "ht")]
+    #[cfg(feature = "softap")]
     {
-        line.clear();
-        let _ = writeln!(line, "PHY {:?}\r", wifi.mode());
-        let _ = console.write_all(line.as_bytes()).await;
-    }
-    let driver = WifiNetDriver::new(wifi, Irqs).with_recovery(station);
-    #[cfg(feature = "power-save")]
-    let driver = driver.with_idle_power_save();
-    #[cfg(feature = "ht")]
-    let driver = driver.with_tx_irq(Irqs);
-    // A rejoining AP can acknowledge 802.11 frames before forwarding the
-    // first DHCP discovery. Do not spend ten seconds waiting for that offer.
-    let mut dhcp = DhcpConfig::default();
-    dhcp.retry_config.discover_timeout = core::time::Duration::from_secs(2).into();
-    let config = NetConfig::dhcpv4(dhcp);
-    let (stack, runner) =
-        embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
-    spawner.spawn(net_task(runner).unwrap());
-    #[cfg(feature = "tcp-echo")]
-    for _ in 0..2 {
-        spawner.spawn(echo_task(stack).unwrap());
-    }
-
-    loop {
-        if let Some(cfg) = stack.config_v4() {
-            line.clear();
-            let _ = writeln!(
-                line,
-                "DHCP UP! IP={} gw={:?} -> ready to answer ICMP pings!\r",
-                cfg.address, cfg.gateway
-            );
-            let _ = console.write_all(line.as_bytes()).await;
-            let _ = console.flush().await;
-            break;
-        }
-        let d = bl_hal::wifi::diagnostics();
+        use bl_hal::wifi::{SoftAp, SoftApConfig};
+        let mut gtk = [0u8; 16];
+        parts.trng.fill_bytes(&mut gtk).expect("gtk trng");
+        let cfg = SoftApConfig {
+            ssid: target_ssid.as_bytes(),
+            channel: 6,
+            beacon_interval_tu: 100,
+            passphrase: (!target_pass.is_empty()).then_some(target_pass.as_bytes()),
+        };
+        let mut ap = SoftAp::new(mac, &cfg, gtk).expect("softap init");
+        wifi.set_ap_mode(cfg.channel).expect("ap mode");
+        let ap_ip = [10u8, 61, 8, 1];
         line.clear();
         let _ = writeln!(
             line,
-            "  waiting DHCP... irq={} ccmp_ok={} ccmp_fail={} rx1={} rx2={} int={:#x}\r",
-            d.irq_count, d.ccmp_ok, d.ccmp_fail, d.rx1_pending, d.rx2_pending, d.txrx_int_status
+            "SoftAP UP! SSID=\"{}\" ch={} wpa2={} IP=10.61.8.1 MAC={:02x?}\r",
+            target_ssid,
+            cfg.channel,
+            !target_pass.is_empty(),
+            mac
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
-        Timer::after_secs(1).await;
-    }
 
-    #[cfg(feature = "udp-bench")]
-    {
-        stack.wait_config_up().await;
-        let result = bench(stack).await;
-        #[cfg(feature = "profile")]
-        {
-            line.clear();
-            let _ = writeln!(
-                line,
-                "Runner cycles tx={} rx={} irq={} status={:#x}\r",
-                result.tx_cycles,
-                result.rx_cycles,
-                bl_hal::wifi::diagnostics().irq_count,
-                bl_hal::wifi::diagnostics().txrx_int_status
-            );
-            let _ = console.write_all(line.as_bytes()).await;
-        }
-        #[cfg(feature = "ht")]
-        {
-            line.clear();
-            let setup = bl_hal::wifi::rx_setup();
-            let _ = writeln!(
-                line,
-                "RX setup requests={} expired={} declined={} unacked={} unknown_bar={} tids={:#x}\r",
-                setup.requests,
-                setup.expired,
-                setup.declined,
-                setup.unacked_responses,
-                setup.unknown_bars,
-                setup.installed_tids
-            );
-            let _ = console.write_all(line.as_bytes()).await;
-            line.clear();
-            let d = bl_hal::wifi::diagnostics();
-            let _ = writeln!(
-                line,
-                "TX A-MPDU batches={} retried={} prefix={} errors={} unacked={}\r",
-                d.tx_batches, d.tx_retried, d.tx_prefix, d.tx_errors, d.tx_unacked
-            );
-            let _ = console.write_all(line.as_bytes()).await;
-            line.clear();
-            let _ = writeln!(
-                line,
-                "RX ring near_full={} resyncs={} reorder_full={} skipped={}\r",
-                d.rx_near_full, d.rx_resyncs, d.ba_full, d.ba_skipped
-            );
-            let _ = console.write_all(line.as_bytes()).await;
-        }
-        #[cfg(feature = "ht")]
-        {
-            let d = bl_hal::wifi::diagnostics();
-            line.clear();
-            let _ = writeln!(
-                line,
-                "BA accepted={} released={} buffered={} recovered={} ccmp_fail={} he_rx={} he_tx={}\r",
-                d.ba_accepted,
-                d.ba_released,
-                d.ba_buffered,
-                d.ba_recovered,
-                d.ccmp_fail,
-                d.he_rx,
-                d.he_tx
-            );
-            let _ = console.write_all(line.as_bytes()).await;
-        }
-        line.clear();
-        let _ = writeln!(
-            line,
-            "UDP sent={} received_in_order={} (1472B)\r",
-            result.sent, result.received
-        );
-        let _ = console.write_all(line.as_bytes()).await;
-        let _ = console.flush().await;
-    }
-
-    #[cfg(feature = "tcp-bench")]
-    {
-        // Never delay re-arming the primary listener for a UART write. Doing
-        // so steers the next connection to the smaller spare socket.
-        #[cfg(all(feature = "profile", feature = "ht"))]
-        spawner.spawn(report_waits(console).unwrap());
-        let mut rx = [0; 24 * 1024];
-        let mut tx = [0; 20 * 1460];
-        spawner.spawn(spare_stream(stack).unwrap());
+        let mut rx_eth = [0u8; 1536];
+        let mut tx_eth = [0u8; 1536];
+        let mut last_auth = 0usize;
+        let mut pings = 0u32;
         loop {
-            tcp_bench(stack, &mut rx, &mut tx).await;
+            if let Ok(Some(n)) = wifi.poll_softap(&mut ap, &mut rx_eth)
+                && let Some(rlen) = softap_arp_or_icmp(&rx_eth[..n], &mac, &ap_ip, &mut tx_eth)
+            {
+                let _ = wifi.send_softap_ethernet(&mut ap, &tx_eth[..rlen]);
+                if tx_eth[12..14] == [0x08, 0x00] {
+                    pings += 1;
+                    line.clear();
+                    let _ = writeln!(line, "SoftAP ICMP echo reply #{pings}\r");
+                    let _ = console.write_all(line.as_bytes()).await;
+                }
+            }
+            let auth = ap.authorized_count();
+            if auth != last_auth {
+                last_auth = auth;
+                line.clear();
+                let _ = writeln!(line, "SoftAP authorized stations: {auth}\r");
+                let _ = console.write_all(line.as_bytes()).await;
+            }
+            Timer::after_micros(200).await;
         }
     }
-    #[cfg(not(feature = "tcp-bench"))]
-    loop {
-        Timer::after_secs(5).await;
-        #[cfg(feature = "power-save")]
+
+    #[cfg(not(feature = "softap"))]
+    {
+        // Pin repeated benchmarks to a single radio without changing the normal
+        // strongest-match policy. An invalid pin must never turn into a wildcard.
+        const BSSID: Option<[u8; 6]> = match option_env!("WIFI_BSSID") {
+            None => None,
+            Some(value) => {
+                assert!(
+                    value.len() == 12 && value.as_bytes()[0] != b'+',
+                    "WIFI_BSSID: expected 12 hex digits"
+                );
+                let Ok(mac) = u64::from_str_radix(value, 16) else {
+                    panic!("WIFI_BSSID: expected 12 hex digits");
+                };
+                let [_, _, a, b, c, d, e, f] = mac.to_be_bytes();
+                Some([a, b, c, d, e, f])
+            }
+        };
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | scanning ch 1..13 for \"{}\"...\r",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], target_ssid
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+
+        let target = Target {
+            ssid: target_ssid,
+            passphrase: target_pass.as_bytes(),
+            bssid: BSSID,
+        };
+        let ap = loop {
+            let mut best = None;
+            for ch in 1..=13 {
+                target.scan(&mut wifi, ch, &mut best);
+            }
+            if let Some(ap) = best {
+                break ap;
+            }
+            let _ = console
+                .write_all(b"No matching AP; retrying in 2 s\r\n")
+                .await;
+            Timer::after_secs(2).await;
+        };
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "Connecting to \"{}\" ch={} (wpa2={} sae={} mfpr={}) rssi={}dBm bssid={:02x?}\r",
+            ap.ssid_str(),
+            ap.channel,
+            !target_pass.is_empty(),
+            ap.sae_supported,
+            ap.mfpr,
+            ap.rssi_dbm,
+            ap.bssid
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+
+        let station = STATION.init(Station {
+            ap,
+            target,
+            discovery: Discovery::RetryKnown,
+            trng: parts.trng,
+            sha: parts.sha,
+        });
+        let t_conn = Instant::now();
+        match station.join(&mut wifi, 5000) {
+            Ok(aid) => {
+                let conn_ms = t_conn.elapsed().as_millis();
+                let null_ack = wifi.send_null_data().unwrap_or(false);
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "Associated! AID={} ({}ms w/ HW SHA-1) null_keepalive_ack={} | starting DHCP (HW AES-CCM)...\r",
+                    aid, conn_ms, null_ack
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+                let _ = console.flush().await;
+            }
+            Err(e) => {
+                line.clear();
+                let _ = writeln!(line, "Connect failed: {:?}, retrying after backoff\r", e);
+                let _ = console.write_all(line.as_bytes()).await;
+                let _ = console.flush().await;
+            }
+        }
+
+        #[cfg(feature = "ht")]
         {
+            line.clear();
+            let _ = writeln!(line, "PHY {:?}\r", wifi.mode());
+            let _ = console.write_all(line.as_bytes()).await;
+        }
+        let driver = WifiNetDriver::new(wifi, Irqs).with_recovery(station);
+        #[cfg(feature = "power-save")]
+        let driver = driver.with_idle_power_save();
+        #[cfg(feature = "ht")]
+        let driver = driver.with_tx_irq(Irqs);
+        // A rejoining AP can acknowledge 802.11 frames before forwarding the
+        // first DHCP discovery. Do not spend ten seconds waiting for that offer.
+        let mut dhcp = DhcpConfig::default();
+        dhcp.retry_config.discover_timeout = core::time::Duration::from_secs(2).into();
+        let config = NetConfig::dhcpv4(dhcp);
+        let (stack, runner) =
+            embassy_net::new(driver, config, RESOURCES.init(StackResources::new()), seed);
+        spawner.spawn(net_task(runner).unwrap());
+        #[cfg(feature = "tcp-echo")]
+        for _ in 0..2 {
+            spawner.spawn(echo_task(stack).unwrap());
+        }
+
+        loop {
+            if let Some(cfg) = stack.config_v4() {
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "DHCP UP! IP={} gw={:?} -> ready to answer ICMP pings!\r",
+                    cfg.address, cfg.gateway
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+                let _ = console.flush().await;
+                break;
+            }
+            let d = bl_hal::wifi::diagnostics();
             line.clear();
             let _ = writeln!(
                 line,
-                "MAC idle periods={}\r",
-                bl_hal::wifi::diagnostics().idle_periods
+                "  waiting DHCP... irq={} ccmp_ok={} ccmp_fail={} rx1={} rx2={} int={:#x}\r",
+                d.irq_count,
+                d.ccmp_ok,
+                d.ccmp_fail,
+                d.rx1_pending,
+                d.rx2_pending,
+                d.txrx_int_status
             );
             let _ = console.write_all(line.as_bytes()).await;
+            let _ = console.flush().await;
+            Timer::after_secs(1).await;
+        }
+
+        #[cfg(feature = "udp-bench")]
+        {
+            stack.wait_config_up().await;
+            let result = bench(stack).await;
+            #[cfg(feature = "profile")]
+            {
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "Runner cycles tx={} rx={} irq={} status={:#x}\r",
+                    result.tx_cycles,
+                    result.rx_cycles,
+                    bl_hal::wifi::diagnostics().irq_count,
+                    bl_hal::wifi::diagnostics().txrx_int_status
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+            }
+            #[cfg(feature = "ht")]
+            {
+                line.clear();
+                let setup = bl_hal::wifi::rx_setup();
+                let _ = writeln!(
+                    line,
+                    "RX setup requests={} expired={} declined={} unacked={} unknown_bar={} tids={:#x}\r",
+                    setup.requests,
+                    setup.expired,
+                    setup.declined,
+                    setup.unacked_responses,
+                    setup.unknown_bars,
+                    setup.installed_tids
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+                line.clear();
+                let d = bl_hal::wifi::diagnostics();
+                let _ = writeln!(
+                    line,
+                    "TX A-MPDU batches={} retried={} prefix={} errors={} unacked={}\r",
+                    d.tx_batches, d.tx_retried, d.tx_prefix, d.tx_errors, d.tx_unacked
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "RX ring near_full={} resyncs={} reorder_full={} skipped={}\r",
+                    d.rx_near_full, d.rx_resyncs, d.ba_full, d.ba_skipped
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+            }
+            #[cfg(feature = "ht")]
+            {
+                let d = bl_hal::wifi::diagnostics();
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "BA accepted={} released={} buffered={} recovered={} ccmp_fail={} he_rx={} he_tx={}\r",
+                    d.ba_accepted,
+                    d.ba_released,
+                    d.ba_buffered,
+                    d.ba_recovered,
+                    d.ccmp_fail,
+                    d.he_rx,
+                    d.he_tx
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+            }
+            line.clear();
+            let _ = writeln!(
+                line,
+                "UDP sent={} received_in_order={} (1472B)\r",
+                result.sent, result.received
+            );
+            let _ = console.write_all(line.as_bytes()).await;
+            let _ = console.flush().await;
+        }
+
+        #[cfg(feature = "tcp-bench")]
+        {
+            // Never delay re-arming the primary listener for a UART write. Doing
+            // so steers the next connection to the smaller spare socket.
+            #[cfg(all(feature = "profile", feature = "ht"))]
+            spawner.spawn(report_waits(console).unwrap());
+            let mut rx = [0; 24 * 1024];
+            let mut tx = [0; 20 * 1460];
+            spawner.spawn(spare_stream(stack).unwrap());
+            loop {
+                tcp_bench(stack, &mut rx, &mut tx).await;
+            }
+        }
+        #[cfg(not(feature = "tcp-bench"))]
+        loop {
+            Timer::after_secs(5).await;
+            #[cfg(feature = "power-save")]
+            {
+                line.clear();
+                let _ = writeln!(
+                    line,
+                    "MAC idle periods={}\r",
+                    bl_hal::wifi::diagnostics().idle_periods
+                );
+                let _ = console.write_all(line.as_bytes()).await;
+            }
         }
     }
 }

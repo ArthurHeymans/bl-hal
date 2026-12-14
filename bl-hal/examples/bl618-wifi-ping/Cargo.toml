@@ -15,6 +15,8 @@ ht = ["bl-hal/wifi-ht"]
 tcp-echo = ["embassy-net/tcp"]
 tcp-bench = ["embassy-net/tcp"]
 power-save = []
+wpa3 = ["bl-hal/wifi-wpa3"]
+softap = []
 
 [dependencies]
 bl-hal = { path = "../..", features = ["bl618", "memory-x", "wifi-net"] }

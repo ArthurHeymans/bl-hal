@@ -312,9 +312,10 @@ pub fn derive_ptk_sha256(
     Ptk { kck, kek, tk }
 }
 
-/// Compute the 16-byte EAPOL-Key MIC for AKM 8 (HMAC-SHA256 truncated to 128 bits).
-pub fn eapol_key_mic_sha256(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
-    let mut mac = <HmacSha256 as HmacMac>::new_from_slice(kck).expect("HMAC key");
+/// Compute the 16-byte EAPOL-Key MIC for AKM 8 / SAE (AES-128-CMAC per IEEE 802.11-2020
+/// Table 12-11, Key Descriptor Version 0).
+pub fn eapol_key_mic_cmac(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
+    let mut mac = <Aes128Cmac as CmacMac>::new_from_slice(kck).expect("CMAC key");
     if eapol_frame.len() >= 97 {
         mac.update(&eapol_frame[..81]);
         mac.update(&[0u8; 16]);
@@ -328,12 +329,12 @@ pub fn eapol_key_mic_sha256(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
     mic
 }
 
-/// Verify an AKM 8 EAPOL-Key MIC in constant time.
-pub fn verify_eapol_key_mic_sha256(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
+/// Verify an AKM 8 (SAE) AES-128-CMAC EAPOL-Key MIC in constant time.
+pub fn verify_eapol_key_mic_cmac(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
     if eapol_frame.len() < 97 {
         return false;
     }
-    let expected = eapol_key_mic_sha256(kck, eapol_frame);
+    let expected = eapol_key_mic_cmac(kck, eapol_frame);
     bool::from(expected.ct_eq(&eapol_frame[81..97]))
 }
 
@@ -510,12 +511,12 @@ mod tests {
         eapol[0] = 1;
         eapol[1] = 3;
         eapol[4] = 2;
-        let mic = eapol_key_mic_sha256(&ptk1.kck, &eapol);
+        let mic = eapol_key_mic_cmac(&ptk1.kck, &eapol);
         eapol[81..97].copy_from_slice(&mic);
-        assert!(verify_eapol_key_mic_sha256(&ptk1.kck, &eapol));
+        assert!(verify_eapol_key_mic_cmac(&ptk1.kck, &eapol));
 
         eapol[50] ^= 0x80;
-        assert!(!verify_eapol_key_mic_sha256(&ptk1.kck, &eapol));
+        assert!(!verify_eapol_key_mic_cmac(&ptk1.kck, &eapol));
     }
 
     #[test]
