@@ -4,8 +4,8 @@
 use super::{Error, RATE_1M_DSSS, RATE_24M_OFDM, SUPPORTED_RATES_IE, Wifi, mtime_now_us, pac, rf};
 #[cfg(feature = "wifi-net")]
 use crate::wifi_wpa2::{
-    CIPHER_CCMP, CcmpSession, Pairwise, Ptk, aes_key_wrap, build_rsn_ie, derive_pmk, derive_ptk,
-    eapol_key_mic, verify_eapol_key_mic,
+    CIPHER_CCMP, CcmpSession, Pairwise, Ptk, SoftCrypto, aes_key_wrap, build_rsn_ie, derive_pmk,
+    derive_ptk, eapol_key_mic, verify_eapol_key_mic,
 };
 
 /// Maximum number of concurrently associated SoftAP stations.
@@ -121,7 +121,9 @@ impl SoftAp {
         let mut ssid = [0u8; 32];
         ssid[..cfg.ssid.len()].copy_from_slice(cfg.ssid);
         #[cfg(feature = "wifi-net")]
-        let pmk = cfg.passphrase.map(|pass| derive_pmk(pass, cfg.ssid));
+        let pmk = cfg
+            .passphrase
+            .map(|pass| derive_pmk(pass, cfg.ssid, &mut SoftCrypto).expect("soft pbkdf2"));
         #[cfg(not(feature = "wifi-net"))]
         let _ = gtk;
 
@@ -477,7 +479,7 @@ impl SoftAp {
                                 body,
                                 #[cfg(feature = "wifi-ht")]
                                 super::RxStatus(0),
-                                None,
+                                &mut SoftCrypto,
                             ) else {
                                 return SoftApEvent::None;
                             };
@@ -611,7 +613,7 @@ impl SoftAp {
         ep[17..49].copy_from_slice(anonce);
         ep[97..99].copy_from_slice(&(wlen as u16).to_be_bytes());
         ep[99..99 + wlen].copy_from_slice(&kd_wrapped[..wlen]);
-        let mic = eapol_key_mic(&ptk.kck, &ep[..99 + wlen]);
+        let mic = eapol_key_mic(&ptk.kck, &ep[..99 + wlen], &mut SoftCrypto).expect("soft hmac");
         ep[81..97].copy_from_slice(&mic);
         self.build_eapol_mpdu(dst, &ep[..99 + wlen], out)
     }
@@ -649,7 +651,7 @@ impl SoftAp {
                 let mut snonce = [0u8; 32];
                 snonce.copy_from_slice(&eapol[17..49]);
                 let ptk = derive_ptk(&pmk, &self.bssid, sta_mac, &anonce, &snonce);
-                if !verify_eapol_key_mic(&ptk.kck, eapol) {
+                if !verify_eapol_key_mic(&ptk.kck, eapol, &mut SoftCrypto) {
                     return SoftApEvent::None;
                 }
 
@@ -671,7 +673,9 @@ impl SoftAp {
                 ..
             } if rx_replay <= replay && replay.saturating_sub(rx_replay) <= u64::from(retries) => {
                 // M4: Pairwise | MIC | Secure
-                if (key_info & 0x0388) != 0x0308 || !verify_eapol_key_mic(&ptk.kck, eapol) {
+                if (key_info & 0x0388) != 0x0308
+                    || !verify_eapol_key_mic(&ptk.kck, eapol, &mut SoftCrypto)
+                {
                     return SoftApEvent::None;
                 }
                 self.stations[idx].state = StationState::Authorized {
@@ -713,7 +717,12 @@ impl SoftAp {
             } => {
                 #[cfg(feature = "wifi-net")]
                 if let Some(session) = ccmp.as_mut() {
-                    return session.encrypt_data_mpdu(&hdr, plain_len, out_mpdu, None, |body| {
+                    return session.encrypt_data_mpdu(
+                        &hdr,
+                        plain_len,
+                        out_mpdu,
+                        &mut SoftCrypto,
+                        |body| {
                         body[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
                         body[6..].copy_from_slice(payload);
                     });
@@ -878,7 +887,7 @@ mod tests {
         anonce.copy_from_slice(&m1_ep[17..49]);
 
         // 4. STA derives PTK and sends M2 -> AP verifies and returns M3 with wrapped GTK.
-        let pmk = derive_pmk(pass, ssid);
+        let pmk = derive_pmk(pass, ssid, &mut SoftCrypto).expect("soft pbkdf2");
         let snonce = [0x99u8; 32];
         let sta_ptk = derive_ptk(&pmk, &bssid, &sta, &anonce, &snonce);
 
@@ -898,7 +907,7 @@ mod tests {
         ep2[7..9].copy_from_slice(&16u16.to_be_bytes());
         ep2[9..17].copy_from_slice(&m1_ep[9..17]);
         ep2[17..49].copy_from_slice(&snonce);
-        let mic2 = eapol_key_mic(&sta_ptk.kck, ep2);
+        let mic2 = eapol_key_mic(&sta_ptk.kck, ep2, &mut SoftCrypto).expect("soft hmac");
         ep2[81..97].copy_from_slice(&mic2);
 
         let m3_len = match ap.handle_rx_frame(&m2_mpdu, 4000, &mut tx1, &mut tx2, &mut rx_eth) {
@@ -906,11 +915,16 @@ mod tests {
             other => panic!("expected M3 TxMgmt, got {other:?}"),
         };
         let m3_ep = &tx1[32..m3_len];
-        assert!(verify_eapol_key_mic(&sta_ptk.kck, m3_ep));
+        assert!(verify_eapol_key_mic(&sta_ptk.kck, m3_ep, &mut SoftCrypto));
         let kd_len = u16::from_be_bytes([m3_ep[97], m3_ep[98]]) as usize;
         let mut unwrapped = [0u8; 64];
-        let ulen = aes_key_unwrap(&sta_ptk.kek, &m3_ep[99..99 + kd_len], &mut unwrapped)
-            .expect("unwrap M3 GTK");
+        let ulen = aes_key_unwrap(
+            &sta_ptk.kek,
+            &m3_ep[99..99 + kd_len],
+            &mut unwrapped,
+            &mut SoftCrypto,
+        )
+        .expect("unwrap M3 GTK");
         assert_eq!(parse_gtk_kde(&unwrapped[..ulen]), Some((1, gtk)));
 
         // 5. STA sends M4 -> AP authorizes station.
@@ -928,7 +942,7 @@ mod tests {
         ep4[4] = 2;
         ep4[5..7].copy_from_slice(&0x030Au16.to_be_bytes());
         ep4[9..17].copy_from_slice(&m3_ep[9..17]);
-        let mic4 = eapol_key_mic(&sta_ptk.kck, ep4);
+        let mic4 = eapol_key_mic(&sta_ptk.kck, ep4, &mut SoftCrypto).expect("soft hmac");
         ep4[81..97].copy_from_slice(&mic4);
         assert_eq!(
             ap.handle_rx_frame(&m4_mpdu, 5000, &mut tx1, &mut tx2, &mut rx_eth),
@@ -946,7 +960,7 @@ mod tests {
         hdr[10..16].copy_from_slice(&sta);
         hdr[16..22].copy_from_slice(&bssid);
         let dlen = sta_ccmp
-            .encrypt_data_mpdu(&hdr, 12, &mut sta_data, None, |b| {
+            .encrypt_data_mpdu(&hdr, 12, &mut sta_data, &mut SoftCrypto, |b| {
                 b[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
                 b[6..12].copy_from_slice(&[0x08, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
             })
@@ -972,7 +986,7 @@ mod tests {
                 abody,
                 #[cfg(feature = "wifi-ht")]
                 super::super::RxStatus(0),
-                None,
+                &mut SoftCrypto,
             )
             .expect("decrypt AP->STA");
         assert!(sta_ccmp.release(pn).is_some());

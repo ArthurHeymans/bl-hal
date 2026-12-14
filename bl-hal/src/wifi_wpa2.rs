@@ -11,8 +11,311 @@ use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
+use crate::crypto::{Aes, AesKey, Error as CryptoError, Sha256};
+#[cfg(feature = "wifi-wpa3")]
+use crate::pka::Pka;
+
 type HmacSha1 = Hmac<Sha1>;
 type Aes128Ccm = Ccm<Aes128, U8, U13>;
+
+/// Unified cryptographic backend for WPA2/WPA3 protocol operations.
+///
+/// Protocol logic is written once against this trait and executes on either
+/// [`SoftCrypto`] (host tests / default) or `SEC_ENG` hardware via [`WifiCrypto::Hw`],
+/// propagating hardware errors instead of silently falling back.
+pub trait CryptoBackend {
+    fn pbkdf2_sha1(
+        &mut self,
+        passphrase: &[u8],
+        ssid: &[u8],
+        out: &mut [u8; 32],
+    ) -> Result<(), CryptoError>;
+
+    fn hmac_sha1(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 20], CryptoError>;
+
+    fn aes128_decrypt_block(
+        &mut self,
+        key: &[u8; 16],
+        inp: &[u8; 16],
+        out: &mut [u8; 16],
+    ) -> Result<(), CryptoError>;
+
+    fn ccm_encrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 8], CryptoError>;
+
+    fn ccm_decrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; 8],
+    ) -> Result<bool, CryptoError>;
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn hmac_sha256(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 32], CryptoError>;
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn aes128_cmac(&mut self, key: &[u8; 16], data: &[u8]) -> Result<[u8; 16], CryptoError>;
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn p256_rhs_sqrt_ct(&mut self, x_be: &[u8; 32]) -> Result<(u8, [u8; 32]), CryptoError>;
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn p256_point_mul(
+        &mut self,
+        scalar_be: &[u8; 32],
+        px_be: &[u8; 32],
+        py_be: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), CryptoError>;
+}
+
+/// Pure-software [`CryptoBackend`] implementation (used for host tests and unaccelerated links).
+pub struct SoftCrypto;
+
+impl CryptoBackend for SoftCrypto {
+    fn pbkdf2_sha1(
+        &mut self,
+        passphrase: &[u8],
+        ssid: &[u8],
+        out: &mut [u8; 32],
+    ) -> Result<(), CryptoError> {
+        pbkdf2_hmac::<Sha1>(passphrase, ssid, 4096, out);
+        Ok(())
+    }
+
+    fn hmac_sha1(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(key).expect("HMAC key size");
+        mac.update(data);
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    fn aes128_decrypt_block(
+        &mut self,
+        key: &[u8; 16],
+        inp: &[u8; 16],
+        out: &mut [u8; 16],
+    ) -> Result<(), CryptoError> {
+        let cipher = Aes128::new(GenericArray::from_slice(key));
+        let mut ga = GenericArray::clone_from_slice(inp);
+        cipher.decrypt_block(&mut ga);
+        out.copy_from_slice(&ga);
+        Ok(())
+    }
+
+    fn ccm_encrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 8], CryptoError> {
+        let cipher = Aes128Ccm::new(GenericArray::from_slice(key));
+        let tag = cipher
+            .encrypt_in_place_detached(GenericArray::from_slice(nonce), aad, payload)
+            .map_err(|_| CryptoError::InvalidLength)?;
+        Ok(tag.into())
+    }
+
+    fn ccm_decrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; 8],
+    ) -> Result<bool, CryptoError> {
+        let cipher = Aes128Ccm::new(GenericArray::from_slice(key));
+        Ok(cipher
+            .decrypt_in_place_detached(
+                GenericArray::from_slice(nonce),
+                aad,
+                payload,
+                GenericArray::from_slice(tag),
+            )
+            .is_ok())
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn hmac_sha256(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 32], CryptoError> {
+        type HmacSha256 = Hmac<sha2::Sha256>;
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+        mac.update(data);
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn aes128_cmac(&mut self, key: &[u8; 16], data: &[u8]) -> Result<[u8; 16], CryptoError> {
+        use cmac::{Cmac, Mac as CmacMac};
+        let mut mac = <Cmac<Aes128> as CmacMac>::new_from_slice(key).expect("CMAC key");
+        mac.update(data);
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn p256_rhs_sqrt_ct(&mut self, x_be: &[u8; 32]) -> Result<(u8, [u8; 32]), CryptoError> {
+        use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+        use p256::{AffinePoint, EncodedPoint};
+        let mut sec1 = [0u8; 33];
+        sec1[0] = 0x02;
+        sec1[1..33].copy_from_slice(x_be);
+        if let Ok(ep) = EncodedPoint::from_bytes(sec1) {
+            let ct_pt = AffinePoint::from_encoded_point(&ep);
+            if bool::from(ct_pt.is_some()) {
+                let enc = ct_pt.unwrap().to_encoded_point(false);
+                if let Some(y) = enc.y() {
+                    let mut y_be = [0u8; 32];
+                    y_be.copy_from_slice(y);
+                    return Ok((1, y_be));
+                }
+            }
+        }
+        Ok((0, [0u8; 32]))
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn p256_point_mul(
+        &mut self,
+        scalar_be: &[u8; 32],
+        px_be: &[u8; 32],
+        py_be: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), CryptoError> {
+        use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+        use p256::{AffinePoint, EncodedPoint, NonZeroScalar, ProjectivePoint};
+        let s = Option::<NonZeroScalar>::from(NonZeroScalar::from_repr((*scalar_be).into()))
+            .ok_or(CryptoError::InvalidLength)?;
+        let mut sec1 = [0u8; 65];
+        sec1[0] = 0x04;
+        sec1[1..33].copy_from_slice(px_be);
+        sec1[33..65].copy_from_slice(py_be);
+        let ep = EncodedPoint::from_bytes(sec1).map_err(|_| CryptoError::InvalidLength)?;
+        let pt = Option::<AffinePoint>::from(AffinePoint::from_encoded_point(&ep))
+            .ok_or(CryptoError::InvalidLength)?;
+        let res = (ProjectivePoint::from(pt) * (*s)).to_affine();
+        let enc = res.to_encoded_point(false);
+        let mut rx = [0u8; 32];
+        let mut ry = [0u8; 32];
+        rx.copy_from_slice(enc.x().ok_or(CryptoError::InvalidLength)?);
+        ry.copy_from_slice(enc.y().ok_or(CryptoError::InvalidLength)?);
+        Ok((rx, ry))
+    }
+}
+
+/// Owned Wi-Fi cryptographic engine: either software or BL616/BL618 `SEC_ENG` hardware.
+pub(crate) enum WifiCrypto<'d> {
+    Soft,
+    Hw {
+        aes: Aes<'d>,
+        sha: Sha256<'d>,
+        #[cfg(feature = "wifi-wpa3")]
+        pka: Pka<'d>,
+    },
+}
+
+impl CryptoBackend for WifiCrypto<'_> {
+    fn pbkdf2_sha1(
+        &mut self,
+        passphrase: &[u8],
+        ssid: &[u8],
+        out: &mut [u8; 32],
+    ) -> Result<(), CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.pbkdf2_sha1(passphrase, ssid, out),
+            Self::Hw { sha, .. } => {
+                *out = sha.pbkdf2_hmac_sha1(passphrase, ssid, 4096)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn hmac_sha1(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.hmac_sha1(key, data),
+            Self::Hw { sha, .. } => sha.hmac_sha1(key, data),
+        }
+    }
+
+    fn aes128_decrypt_block(
+        &mut self,
+        key: &[u8; 16],
+        inp: &[u8; 16],
+        out: &mut [u8; 16],
+    ) -> Result<(), CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.aes128_decrypt_block(key, inp, out),
+            Self::Hw { aes, .. } => aes.decrypt_ecb(AesKey::Aes128(key), inp, out),
+        }
+    }
+
+    fn ccm_encrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 8], CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.ccm_encrypt_128(key, nonce, aad, payload),
+            Self::Hw { aes, .. } => aes.ccm_encrypt_128(key, nonce, aad, payload),
+        }
+    }
+
+    fn ccm_decrypt_128(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; 8],
+    ) -> Result<bool, CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.ccm_decrypt_128(key, nonce, aad, payload, tag),
+            Self::Hw { aes, .. } => aes.ccm_decrypt_128(key, nonce, aad, payload, tag),
+        }
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn hmac_sha256(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 32], CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.hmac_sha256(key, data),
+            Self::Hw { sha, .. } => sha.hmac_sha256(key, data),
+        }
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn aes128_cmac(&mut self, key: &[u8; 16], data: &[u8]) -> Result<[u8; 16], CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.aes128_cmac(key, data),
+            Self::Hw { aes, .. } => aes.cmac_128(key, data),
+        }
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn p256_rhs_sqrt_ct(&mut self, x_be: &[u8; 32]) -> Result<(u8, [u8; 32]), CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.p256_rhs_sqrt_ct(x_be),
+            Self::Hw { pka, .. } => pka.p256_rhs_sqrt_ct(x_be),
+        }
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn p256_point_mul(
+        &mut self,
+        scalar_be: &[u8; 32],
+        px_be: &[u8; 32],
+        py_be: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), CryptoError> {
+        match self {
+            Self::Soft => SoftCrypto.p256_point_mul(scalar_be, px_be, py_be),
+            Self::Hw { pka, .. } => pka.p256_point_mul(scalar_be, px_be, py_be),
+        }
+    }
+}
 
 /// Standard CCMP (AES-128) cipher suite selector (`00-0F-AC-04`).
 pub const CIPHER_CCMP: [u8; 4] = [0x00, 0x0F, 0xAC, 0x04];
@@ -30,10 +333,14 @@ pub struct Ptk {
 
 /// Derive the 32-byte Pairwise Master Key (PMK) from a WPA2-PSK passphrase and SSID
 /// (`PBKDF2-HMAC-SHA1`, 4096 iterations).
-pub fn derive_pmk(passphrase: &[u8], ssid: &[u8]) -> [u8; 32] {
+pub fn derive_pmk(
+    passphrase: &[u8],
+    ssid: &[u8],
+    crypto: &mut impl CryptoBackend,
+) -> Result<[u8; 32], CryptoError> {
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac::<Sha1>(passphrase, ssid, 4096, &mut pmk);
-    pmk
+    crypto.pbkdf2_sha1(passphrase, ssid, &mut pmk)?;
+    Ok(pmk)
 }
 
 /// Derive the 48-byte PTK (KCK || KEK || TK) using IEEE 802.11i PRF-384.
@@ -75,64 +382,39 @@ pub fn derive_ptk(
 }
 
 /// Compute the 16-byte EAPOL-Key MIC (HMAC-SHA1-128, Key Descriptor Version 2) over an EAPOL
-/// frame whose MIC field (`bytes[81..97]`) is zeroed. Uses `SEC_ENG` hardware SHA-1 when
-/// `hw_sha` is `Some`.
-pub fn eapol_key_mic_hw(
+/// frame whose MIC field (`bytes[81..97]`) is zeroed.
+pub fn eapol_key_mic(
     kck: &[u8; 16],
     eapol_frame: &[u8],
-    hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
-) -> [u8; 16] {
-    if let Some(sha) = hw_sha
-        && eapol_frame.len() <= 256
-    {
-        let mut tmp = [0u8; 256];
-        tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
-        if eapol_frame.len() >= 97 {
-            tmp[81..97].fill(0);
-        }
-        if let Ok(full) = sha.hmac_sha1(kck, &tmp[..eapol_frame.len()]) {
-            let mut mic = [0u8; 16];
-            mic.copy_from_slice(&full[..16]);
-            return mic;
-        }
+    crypto: &mut impl CryptoBackend,
+) -> Result<[u8; 16], CryptoError> {
+    if eapol_frame.len() > 256 {
+        return Err(CryptoError::InvalidLength);
     }
-    eapol_key_mic(kck, eapol_frame)
-}
-
-/// Compute the 16-byte EAPOL-Key MIC (HMAC-SHA1-128, Key Descriptor Version 2) over an EAPOL
-/// frame whose MIC field (`bytes[81..97]`) is zeroed.
-pub fn eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> [u8; 16] {
-    let mut mac = <HmacSha1 as Mac>::new_from_slice(kck).expect("HMAC key size");
+    let mut tmp = [0u8; 256];
+    tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
     if eapol_frame.len() >= 97 {
-        mac.update(&eapol_frame[..81]);
-        mac.update(&[0u8; 16]);
-        mac.update(&eapol_frame[97..]);
-    } else {
-        mac.update(eapol_frame);
+        tmp[81..97].fill(0);
     }
-    let full = mac.finalize().into_bytes();
+    let full = crypto.hmac_sha1(kck, &tmp[..eapol_frame.len()])?;
     let mut mic = [0u8; 16];
     mic.copy_from_slice(&full[..16]);
-    mic
+    Ok(mic)
 }
 
-/// Verify an EAPOL-Key MIC in constant time, using `SEC_ENG` hardware SHA-1 when `hw_sha` is `Some`.
-pub fn verify_eapol_key_mic_hw(
+/// Verify an EAPOL-Key MIC in constant time.
+pub fn verify_eapol_key_mic(
     kck: &[u8; 16],
     eapol_frame: &[u8],
-    hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+    crypto: &mut impl CryptoBackend,
 ) -> bool {
     if eapol_frame.len() < 97 {
         return false;
     }
-    let expected = eapol_key_mic_hw(kck, eapol_frame, hw_sha);
+    let Ok(expected) = eapol_key_mic(kck, eapol_frame, crypto) else {
+        return false;
+    };
     bool::from(expected.ct_eq(&eapol_frame[81..97]))
-}
-
-/// Verify an EAPOL-Key MIC in constant time.
-#[allow(dead_code)]
-pub fn verify_eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
-    verify_eapol_key_mic_hw(kck, eapol_frame, None)
 }
 
 /// RFC 3394 AES-128 Key Wrap. Returns the wrapped ciphertext length (`plain.len() + 8`)
@@ -164,12 +446,13 @@ pub fn aes_key_wrap(kek: &[u8; 16], plain: &[u8], out: &mut [u8]) -> Option<usiz
     Some(plain.len() + 8)
 }
 
-/// RFC 3394 AES-128 Key Unwrap, using `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`.
-pub fn aes_key_unwrap_hw(
+/// RFC 3394 AES-128 Key Unwrap. Returns the unwrapped plaintext length (`wrapped.len() - 8`) on
+/// integrity check success, or `None` on bad length, hardware error, or IV mismatch.
+pub fn aes_key_unwrap(
     kek: &[u8; 16],
     wrapped: &[u8],
     out: &mut [u8],
-    mut hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+    crypto: &mut impl CryptoBackend,
 ) -> Option<usize> {
     if wrapped.len() < 24 || !wrapped.len().is_multiple_of(8) {
         return None;
@@ -180,11 +463,6 @@ pub fn aes_key_unwrap_hw(
         return None;
     }
 
-    let sw_cipher = if hw_aes.is_none() {
-        Some(Aes128::new(GenericArray::from_slice(kek)))
-    } else {
-        None
-    };
     let mut a = [0u8; 8];
     a.copy_from_slice(&wrapped[0..8]);
     out[..out_len].copy_from_slice(&wrapped[8..]);
@@ -200,14 +478,7 @@ pub fn aes_key_unwrap_hw(
             }
             let off = ((i - 1) as usize) * 8;
             blk_in[8..16].copy_from_slice(&out[off..off + 8]);
-            if let Some(aes) = hw_aes.as_deref_mut() {
-                aes.decrypt_ecb(crate::crypto::AesKey::Aes128(kek), &blk_in, &mut blk_out)
-                    .ok()?;
-            } else if let Some(cipher) = &sw_cipher {
-                let mut ga = GenericArray::clone_from_slice(&blk_in);
-                cipher.decrypt_block(&mut ga);
-                blk_out.copy_from_slice(&ga);
-            }
+            crypto.aes128_decrypt_block(kek, &blk_in, &mut blk_out).ok()?;
             a.copy_from_slice(&blk_out[0..8]);
             out[off..off + 8].copy_from_slice(&blk_out[8..16]);
         }
@@ -219,13 +490,6 @@ pub fn aes_key_unwrap_hw(
         out[..out_len].fill(0);
         None
     }
-}
-
-/// RFC 3394 AES-128 Key Unwrap. Returns the unwrapped plaintext length (`wrapped.len() - 8`) on
-/// integrity check success, or `None` on bad length or IV mismatch.
-#[allow(dead_code)]
-pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8], out: &mut [u8]) -> Option<usize> {
-    aes_key_unwrap_hw(kek, wrapped, out, None)
 }
 
 /// Parse a 16-byte CCMP GTK KDE (`DD <len> 00-0F-AC 01 <key_id_flags> 00 <gtk[16]>`) from
@@ -374,14 +638,12 @@ impl CcmpSession {
 
     /// Build the plaintext in its final MPDU slot, then protect it in place.
     /// NXMAC adds the MIC during transmission, so its returned length excludes it.
-    ///
-    /// Uses `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`, falling back to software AES-128.
     pub fn encrypt_data_mpdu(
         &mut self,
         hdr: &[u8],
         payload_len: usize,
         out: &mut [u8],
-        hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+        crypto: &mut impl CryptoBackend,
         write_payload: impl FnOnce(&mut [u8]),
     ) -> Option<usize> {
         let is_mgmt = (hdr[0] & 0x0C) == 0x00;
@@ -435,41 +697,27 @@ impl CcmpSession {
         let nonce = Self::build_nonce(priority, &out[10..16], pn);
         let (aad, aad_len) = Self::build_aad(&out[..hdr_len], is_mgmt, is_qos);
 
-        if let Some(aes) = hw_aes {
-            let tag = aes
-                .ccm_encrypt_128(
-                    tk,
-                    &nonce,
-                    &aad[..aad_len],
-                    &mut out[payload_start..payload_end],
-                )
-                .ok()?;
-            out[payload_end..payload_end + 8].copy_from_slice(&tag);
-        } else {
-            let cipher = Aes128Ccm::new(GenericArray::from_slice(tk));
-            let tag = cipher
-                .encrypt_in_place_detached(
-                    GenericArray::from_slice(&nonce),
-                    &aad[..aad_len],
-                    &mut out[payload_start..payload_end],
-                )
-                .ok()?;
-            out[payload_end..payload_end + 8].copy_from_slice(&tag);
-        }
+        let tag = crypto
+            .ccm_encrypt_128(
+                tk,
+                &nonce,
+                &aad[..aad_len],
+                &mut out[payload_start..payload_end],
+            )
+            .ok()?;
+        out[payload_end..payload_end + 8].copy_from_slice(&tag);
         Some(total_len)
     }
 
     /// Authenticate and decrypt the protected body of a three-address MPDU
     /// in place. The body includes the CCMP header and MIC, but not the FCS.
-    ///
-    /// Uses `SEC_ENG` hardware AES-128 when `hw_aes` is `Some`, falling back to software AES-128.
     /// Returns the plaintext and packet number to release in sequence order.
     pub fn decrypt_data_mpdu<'a>(
         &mut self,
         hdr: &[u8],
         body: &'a mut [u8],
         #[cfg(feature = "wifi-ht")] status: crate::wifi::RxStatus,
-        hw_aes: Option<&mut crate::crypto::Aes<'_>>,
+        crypto: &mut impl CryptoBackend,
     ) -> Option<(&'a [u8], RxPn)> {
         let fc0 = *hdr.first()?;
         let is_mgmt = (fc0 & 0x0C) == 0x00;
@@ -531,24 +779,11 @@ impl CcmpSession {
         };
         let nonce = Self::build_nonce(priority, &hdr[10..16], pn);
         let (aad, aad_len) = Self::build_aad(hdr, is_mgmt, is_qos);
-        if let Some(aes) = hw_aes {
-            if !aes
-                .ccm_decrypt_128(&key, &nonce, &aad[..aad_len], payload, tag)
-                .ok()?
-            {
-                return None;
-            }
-        } else {
-            let tag = GenericArray::from_slice(tag);
-            let cipher = Aes128Ccm::new(GenericArray::from_slice(&key));
-            cipher
-                .decrypt_in_place_detached(
-                    GenericArray::from_slice(&nonce),
-                    &aad[..aad_len],
-                    payload,
-                    tag,
-                )
-                .ok()?;
+        if !crypto
+            .ccm_decrypt_128(&key, &nonce, &aad[..aad_len], payload, tag)
+            .ok()?
+        {
+            return None;
         }
 
         Some((payload, packet))

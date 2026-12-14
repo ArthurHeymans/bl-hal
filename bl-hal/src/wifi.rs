@@ -843,9 +843,7 @@ pub struct Wifi<'d> {
     #[cfg(feature = "wifi-wpa3")]
     pmf: bool,
     #[cfg(feature = "wifi-net")]
-    hw_aes: Option<crate::crypto::Aes<'d>>,
-    #[cfg(feature = "wifi-wpa3")]
-    hw_pka: Option<crate::pka::Pka<'d>>,
+    crypto: crate::wifi_wpa2::WifiCrypto<'d>,
 }
 
 // Null Data frame control: ToDS and the station's Power Management bit.
@@ -957,28 +955,28 @@ impl<'d> Wifi<'d> {
             #[cfg(feature = "wifi-wpa3")]
             pmf: false,
             #[cfg(feature = "wifi-net")]
-            hw_aes: None,
-            #[cfg(feature = "wifi-wpa3")]
-            hw_pka: None,
+            crypto: crate::wifi_wpa2::WifiCrypto::Soft,
         };
         wifi.set_mac_address(default_mac);
         wifi.set_channel(1)?;
         Ok(wifi)
     }
 
-    /// Attach the BL616 `SEC_ENG` hardware AES-128 engine to accelerate WPA2 CCMP encryption
-    /// and decryption via bulk CBC/CTR DMA.
+    /// Attach BL616 `SEC_ENG` hardware crypto engines (AES, SHA, and PKA under `wifi-wpa3`)
+    /// to accelerate WPA2/WPA3 handshakes and CCMP data protection.
     #[cfg(feature = "wifi-net")]
-    pub fn with_hw_aes(mut self, aes: crate::crypto::Aes<'d>) -> Self {
-        self.hw_aes = Some(aes);
-        self
-    }
-
-    /// Attach the BL616 `SE_PKA_0` hardware public-key accelerator to offload WPA3-SAE
-    /// Group 19 (NIST P-256) Hunting-and-Pecking and Dragonfly scalar multiplications.
-    #[cfg(feature = "wifi-wpa3")]
-    pub fn with_hw_pka(mut self, pka: crate::pka::Pka<'d>) -> Self {
-        self.hw_pka = Some(pka);
+    pub fn with_hw_crypto(
+        mut self,
+        aes: crate::crypto::Aes<'d>,
+        sha: crate::crypto::Sha256<'d>,
+        #[cfg(feature = "wifi-wpa3")] pka: crate::pka::Pka<'d>,
+    ) -> Self {
+        self.crypto = crate::wifi_wpa2::WifiCrypto::Hw {
+            aes,
+            sha,
+            #[cfg(feature = "wifi-wpa3")]
+            pka,
+        };
         self
     }
 
@@ -1652,21 +1650,7 @@ impl<'d> Wifi<'d> {
         snonce: [u8; 32],
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        self.connect_wpa2_with_sha(ap, passphrase, snonce, None, timeout_ms)
-    }
-
-    /// Like [`Wifi::connect_wpa2`], but optionally accelerates the 4096-round PBKDF2-HMAC-SHA1
-    /// PMK derivation using BL616's `SEC_ENG` hardware SHA-1 engine.
-    #[cfg(feature = "wifi-net")]
-    pub fn connect_wpa2_with_sha(
-        &mut self,
-        ap: &ApInfo,
-        passphrase: &[u8],
-        snonce: [u8; 32],
-        hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        let result = self.join_wpa2(ap, passphrase, snonce, hw_sha, timeout_ms);
+        let result = self.join_wpa2(ap, passphrase, snonce, timeout_ms);
         // Even after successful association, any EAPOL step can fail.
         if result.is_err() {
             self.reset_link();
@@ -1680,12 +1664,11 @@ impl<'d> Wifi<'d> {
         ap: &ApInfo,
         passphrase: &[u8],
         snonce: [u8; 32],
-        mut hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
         timeout_ms: u32,
     ) -> Result<u16, Error> {
         use crate::wifi_wpa2::{
-            CIPHER_CCMP, CcmpSession, aes_key_unwrap_hw, build_rsn_ie, derive_pmk, derive_ptk,
-            eapol_key_mic_hw, parse_gtk_kde, verify_eapol_key_mic_hw,
+            CIPHER_CCMP, CcmpSession, aes_key_unwrap, build_rsn_ie, derive_pmk, derive_ptk,
+            eapol_key_mic, parse_gtk_kde, verify_eapol_key_mic,
         };
 
         self.reset_link();
@@ -1693,12 +1676,8 @@ impl<'d> Wifi<'d> {
         // Precompute PMK (PBKDF2-HMAC-SHA1, 4096 rounds) before associating so AP EAPOL timeout
         // does not fire while computing PBKDF2.
         let ssid_len = usize::from(ap.ssid_len).min(32);
-        let pmk = if let Some(sha) = hw_sha.as_deref_mut() {
-            sha.pbkdf2_hmac_sha1(passphrase, &ap.ssid[..ssid_len], 4096)
-                .map_err(|_| Error::ConnectFailed)?
-        } else {
-            derive_pmk(passphrase, &ap.ssid[..ssid_len])
-        };
+        let pmk = derive_pmk(passphrase, &ap.ssid[..ssid_len], &mut self.crypto)
+            .map_err(|_| Error::ConnectFailed)?;
         if ap.spp_amsdu_required {
             return Err(Error::ConnectFailed);
         }
@@ -1762,7 +1741,8 @@ impl<'d> Wifi<'d> {
         ep[17..49].copy_from_slice(&snonce);
         ep[97..99].copy_from_slice(&(rsn_ie.len() as u16).to_be_bytes());
         ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
-        let mic2 = eapol_key_mic_hw(&ptk.kck, ep, hw_sha.as_deref_mut());
+        let mic2 = eapol_key_mic(&ptk.kck, ep, &mut self.crypto)
+            .map_err(|_| Error::ConnectFailed)?;
         ep[81..97].copy_from_slice(&mic2);
 
         if !self.send_ethernet(&m2)? {
@@ -1788,18 +1768,18 @@ impl<'d> Wifi<'d> {
                             u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
                         let eapol_len = (4 + body_len).min(n - 14);
                         let eapol = &eth_buf[14..14 + eapol_len];
-                        if !verify_eapol_key_mic_hw(&ptk.kck, eapol, hw_sha.as_deref_mut()) {
+                        if !verify_eapol_key_mic(&ptk.kck, eapol, &mut self.crypto) {
                             continue;
                         }
                         msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
                         if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
                             let mut unwrapped = [0u8; 256];
-                            if let Some(ulen) = aes_key_unwrap_hw(
+                            if let Some(ulen) = aes_key_unwrap(
                                 &ptk.kek,
                                 &eapol[99..99 + kd_len],
                                 &mut unwrapped,
-                                self.hw_aes.as_mut(),
+                                &mut self.crypto,
                             ) {
                                 gtk = parse_gtk_kde(&unwrapped[..ulen]);
                             }
@@ -1828,7 +1808,8 @@ impl<'d> Wifi<'d> {
         ep4[4] = 2;
         ep4[5..7].copy_from_slice(&0x030Au16.to_be_bytes());
         ep4[9..17].copy_from_slice(&msg3_replay);
-        let mic4 = eapol_key_mic_hw(&ptk.kck, ep4, hw_sha);
+        let mic4 = eapol_key_mic(&ptk.kck, ep4, &mut self.crypto)
+            .map_err(|_| Error::ConnectFailed)?;
         ep4[81..97].copy_from_slice(&mic4);
 
         if !self.send_ethernet(&m4)? {
@@ -1873,29 +1854,7 @@ impl<'d> Wifi<'d> {
         snonce: [u8; 32],
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        self.connect_wpa3_with_sha(
-            ap, passphrase, rand_seed, mask_seed, snonce, None, timeout_ms,
-        )
-    }
-
-    /// Connect to a WPA3-SAE (AKM 8, Group 19 P-256) + PMF AP, optionally using `SEC_ENG`
-    /// hardware SHA-256 for SAE KDF/HMAC alongside any attached [`Self::with_hw_pka`] and
-    /// [`Self::with_hw_aes`] engines.
-    #[cfg(feature = "wifi-wpa3")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn connect_wpa3_with_sha(
-        &mut self,
-        ap: &ApInfo,
-        passphrase: &[u8],
-        rand_seed: [u8; 32],
-        mask_seed: [u8; 32],
-        snonce: [u8; 32],
-        hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        let result = self.join_wpa3(
-            ap, passphrase, rand_seed, mask_seed, snonce, hw_sha, timeout_ms,
-        );
+        let result = self.join_wpa3(ap, passphrase, rand_seed, mask_seed, snonce, timeout_ms);
         if result.is_err() {
             self.reset_link();
         }
@@ -1903,7 +1862,6 @@ impl<'d> Wifi<'d> {
     }
 
     #[cfg(feature = "wifi-wpa3")]
-    #[allow(clippy::too_many_arguments)]
     fn join_wpa3(
         &mut self,
         ap: &ApInfo,
@@ -1911,15 +1869,14 @@ impl<'d> Wifi<'d> {
         rand_seed: [u8; 32],
         mask_seed: [u8; 32],
         snonce: [u8; 32],
-        mut hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
         timeout_ms: u32,
     ) -> Result<u16, Error> {
         use crate::wifi_wpa2::{
-            CIPHER_CCMP, CcmpSession, Pairwise, aes_key_unwrap_hw, parse_gtk_kde,
+            CIPHER_CCMP, CcmpSession, Pairwise, aes_key_unwrap, parse_gtk_kde,
         };
         use crate::wifi_wpa3::{
             IgtkSession, SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_ptk_sha256,
-            derive_pwe_hnp_hw, eapol_key_mic_cmac_hw, verify_eapol_key_mic_cmac_hw,
+            derive_pwe_hnp, eapol_key_mic_cmac, verify_eapol_key_mic_cmac,
         };
 
         self.reset_link();
@@ -1928,15 +1885,10 @@ impl<'d> Wifi<'d> {
         }
 
         // Precompute PWE + SAE Commit before switching radio into active STA mode.
-        let pwe = derive_pwe_hnp_hw(
-            passphrase,
-            &self.mac,
-            &ap.bssid,
-            hw_sha.as_deref_mut(),
-            self.hw_pka.as_mut(),
-        )
-        .ok_or(Error::ConnectFailed)?;
-        let mut sae = SaeSession::new_hw(pwe, rand_seed, mask_seed, self.hw_pka.as_mut())
+        let pwe = derive_pwe_hnp(passphrase, &self.mac, &ap.bssid, &mut self.crypto)
+            .map_err(|_| Error::ConnectFailed)?
+            .ok_or(Error::ConnectFailed)?;
+        let mut sae = SaeSession::new(pwe, rand_seed, mask_seed, &mut self.crypto)
             .ok_or(Error::ConnectFailed)?;
 
         self.set_channel(ap.channel)?;
@@ -1986,11 +1938,13 @@ impl<'d> Wifi<'d> {
         }
         let peer_commit = peer_commit.ok_or(Error::ConnectFailed)?;
         let sae_keys = sae
-            .process_peer_commit_hw(&peer_commit, hw_sha, self.hw_pka.as_mut())
+            .process_peer_commit(&peer_commit, &mut self.crypto)
             .ok_or(Error::ConnectFailed)?;
 
         // 2. SAE Authentication Confirm (algo=3, seq=2, status=0)
-        let own_confirm = sae.build_confirm(&sae_keys.kck, &peer_commit);
+        let own_confirm = sae
+            .build_confirm(&sae_keys.kck, &peer_commit, &mut self.crypto)
+            .ok_or(Error::ConnectFailed)?;
         let mut confirm_frame = [0u8; 30 + 34];
         confirm_frame[0] = 0xB0;
         confirm_frame[4..10].copy_from_slice(&ap.bssid);
@@ -2025,6 +1979,7 @@ impl<'d> Wifi<'d> {
                             &sae_keys.kck,
                             &peer_commit,
                             &rx_buf[30..copied - 4],
+                            &mut self.crypto,
                         )
                     {
                         confirmed = true;
@@ -2075,7 +2030,15 @@ impl<'d> Wifi<'d> {
             return Err(Error::ConnectFailed);
         }
 
-        let ptk = derive_ptk_sha256(&sae_keys.pmk, &ap.bssid, &self.mac, &anonce, &snonce);
+        let ptk = derive_ptk_sha256(
+            &sae_keys.pmk,
+            &ap.bssid,
+            &self.mac,
+            &anonce,
+            &snonce,
+            &mut self.crypto,
+        )
+        .map_err(|_| Error::ConnectFailed)?;
 
         // EAPOL-Key Message 2 (Key Info = 0x0108: Version=0 for AKM 8, Pairwise, MIC)
         let eapol_body_len = 95 + rsn_ie.len();
@@ -2094,7 +2057,8 @@ impl<'d> Wifi<'d> {
         ep[17..49].copy_from_slice(&snonce);
         ep[97..99].copy_from_slice(&(rsn_ie.len() as u16).to_be_bytes());
         ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
-        let mic2 = eapol_key_mic_cmac_hw(&ptk.kck, ep, self.hw_aes.as_mut());
+        let mic2 = eapol_key_mic_cmac(&ptk.kck, ep, &mut self.crypto)
+            .map_err(|_| Error::ConnectFailed)?;
         ep[81..97].copy_from_slice(&mic2);
         if !self.send_ethernet(&m2)? {
             return Err(Error::ConnectFailed);
@@ -2118,18 +2082,18 @@ impl<'d> Wifi<'d> {
                             u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
                         let eapol_len = (4 + body_len).min(n - 14);
                         let eapol = &eth_buf[14..14 + eapol_len];
-                        if !verify_eapol_key_mic_cmac_hw(&ptk.kck, eapol, self.hw_aes.as_mut()) {
+                        if !verify_eapol_key_mic_cmac(&ptk.kck, eapol, &mut self.crypto) {
                             continue;
                         }
                         msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
                         if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
                             let mut unwrapped = [0u8; 256];
-                            if let Some(ulen) = aes_key_unwrap_hw(
+                            if let Some(ulen) = aes_key_unwrap(
                                 &ptk.kek,
                                 &eapol[99..99 + kd_len],
                                 &mut unwrapped,
-                                self.hw_aes.as_mut(),
+                                &mut self.crypto,
                             ) {
                                 gtk = parse_gtk_kde(&unwrapped[..ulen]);
                                 igtk = IgtkSession::parse_igtk_kde(&unwrapped[..ulen]);
@@ -2159,7 +2123,8 @@ impl<'d> Wifi<'d> {
         ep4[4] = 2;
         ep4[5..7].copy_from_slice(&0x0308u16.to_be_bytes());
         ep4[9..17].copy_from_slice(&msg3_replay);
-        let mic4 = eapol_key_mic_cmac_hw(&ptk.kck, ep4, self.hw_aes.as_mut());
+        let mic4 = eapol_key_mic_cmac(&ptk.kck, ep4, &mut self.crypto)
+            .map_err(|_| Error::ConnectFailed)?;
         ep4[81..97].copy_from_slice(&mic4);
         if !self.send_ethernet(&m4)? {
             return Err(Error::ConnectFailed);
@@ -2262,7 +2227,7 @@ impl<'d> Wifi<'d> {
         #[cfg(feature = "wifi-net")]
         if let Some(ref mut ccmp) = self.ccmp {
             return ccmp
-                .encrypt_data_mpdu(hdr, plain_len, mpdu, self.hw_aes.as_mut(), write_payload)
+                .encrypt_data_mpdu(hdr, plain_len, mpdu, &mut self.crypto, write_payload)
                 .ok_or(Error::InvalidFrame);
         }
         mpdu[..hdr_len].copy_from_slice(hdr);
@@ -2388,7 +2353,7 @@ impl<'d> Wifi<'d> {
                                 body,
                                 #[cfg(feature = "wifi-ht")]
                                 status,
-                                self.hw_aes.as_mut(),
+                                &mut self.crypto,
                             )
                             .is_some()
                         {
@@ -2399,7 +2364,7 @@ impl<'d> Wifi<'d> {
                 }
                 if da_group
                     && let Some(igtk) = self.igtk.as_mut()
-                    && igtk.verify_mmie_hw(&mpdu[..mpdu_len], self.hw_aes.as_mut())
+                    && igtk.verify_mmie(&mpdu[..mpdu_len], &mut self.crypto)
                 {
                     self.reset_link();
                 }
@@ -2450,7 +2415,7 @@ impl<'d> Wifi<'d> {
                     body,
                     #[cfg(feature = "wifi-ht")]
                     status,
-                    self.hw_aes.as_mut(),
+                    &mut self.crypto,
                 ) {
                     Some((plain, pn)) => {
                         authenticated = Some(pn);

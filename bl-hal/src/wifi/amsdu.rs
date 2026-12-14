@@ -98,7 +98,7 @@ impl TxStorage {
                 &hdr,
                 offset + eth.len() + 8,
                 &mut self.encrypted.0,
-                wifi.hw_aes.as_mut(),
+                &mut wifi.crypto,
                 |body| {
                     Self::subframe(&mut body[..first], &self.first[..n]);
                     body[first..offset].fill(0);

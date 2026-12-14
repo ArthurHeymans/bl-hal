@@ -64,7 +64,6 @@ struct Station {
     discovery: Discovery,
     target: Target,
     trng: bl_hal::trng::Trng<'static>,
-    sha: crypto::Sha256<'static>,
 }
 
 impl Station {
@@ -86,21 +85,19 @@ impl Station {
             self.trng
                 .fill_bytes(&mut mask_seed)
                 .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
-            return wifi.connect_wpa3_with_sha(
+            return wifi.connect_wpa3(
                 &self.ap,
                 self.target.passphrase,
                 rand_seed,
                 mask_seed,
                 nonce,
-                Some(&mut self.sha),
                 timeout_ms,
             );
         }
-        wifi.connect_wpa2_with_sha(
+        wifi.connect_wpa2(
             &self.ap,
             self.target.passphrase,
             nonce,
-            Some(&mut self.sha),
             timeout_ms,
         )
     }
@@ -604,10 +601,10 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
         .initialize(efuse.device_info().package)
         .expect("wb init");
     let (wifi, _wb_reunion) = wb.into_wifi().expect("wifi init");
-    let wifi = wifi.with_hw_aes(parts.aes);
     #[cfg(feature = "wpa3")]
-    let wifi = wifi.with_hw_pka(parts.pka);
-    let mut wifi = wifi;
+    let mut wifi = wifi.with_hw_crypto(parts.aes, parts.sha, parts.pka);
+    #[cfg(not(feature = "wpa3"))]
+    let mut wifi = wifi.with_hw_crypto(parts.aes, parts.sha);
     #[cfg(feature = "ht")]
     {
         use bl_hal::wifi::RxStorage;
@@ -755,7 +752,6 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
             target,
             discovery: Discovery::RetryKnown,
             trng: parts.trng,
-            sha: parts.sha,
         });
         let t_conn = Instant::now();
         match station.join(&mut wifi, 5000) {
