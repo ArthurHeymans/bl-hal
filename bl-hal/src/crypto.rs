@@ -71,6 +71,29 @@ fn scrub_uncached(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Volatile-zero a stack or heap secret buffer so the compiler cannot elide scrubbing.
+#[inline]
+pub(crate) fn scrub_bytes(buf: &mut [u8]) {
+    for b in buf {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// RFC 4493 §2.3 GF(2^128) doubling for AES-128-CMAC subkey derivation.
+pub(crate) fn cmac_dbl(inp: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut carry = 0u8;
+    for i in (0..16).rev() {
+        out[i] = (inp[i] << 1) | carry;
+        carry = inp[i] >> 7;
+    }
+    if (inp[0] & 0x80) != 0 {
+        out[15] ^= 0x87;
+    }
+    out
+}
+
 /// Hardware cryptography error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -243,29 +266,39 @@ impl Sha256<'_> {
         }
 
         self.reset_mode(2);
-        self.update(&ipad)?;
-        self.update(data)?;
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        let mut pad = [0u8; 64];
-        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-        pad[self.buf_len] = 0x80;
-        if self.buf_len >= 56 {
+        let res = (|| {
+            self.update(&ipad)?;
+            self.update(data)?;
+            let bit_len = self.total_bytes.wrapping_mul(8);
+            let mut pad = [0u8; 64];
+            pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+            pad[self.buf_len] = 0x80;
+            if self.buf_len >= 56 {
+                self.feed_block(&pad)?;
+                pad = [0u8; 64];
+            }
+            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
             self.feed_block(&pad)?;
-            pad = [0u8; 64];
-        }
-        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        self.feed_block(&pad)?;
-        let regs = pac::SEC_ENG;
-        let mut inner = [0u8; 20];
-        for i in 0..5 {
-            let w = regs.se_sha_0_hash_l(i).read();
-            inner[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-        }
+            let regs = pac::SEC_ENG;
+            let mut inner = [0u8; 20];
+            for i in 0..5 {
+                let w = regs.se_sha_0_hash_l(i).read();
+                inner[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
 
-        let mut outer_in = [0u8; 84];
-        outer_in[..64].copy_from_slice(&opad);
-        outer_in[64..84].copy_from_slice(&inner);
-        self.digest_sha1(&outer_in)
+            let mut outer_in = [0u8; 84];
+            outer_in[..64].copy_from_slice(&opad);
+            outer_in[64..84].copy_from_slice(&inner);
+            let out = self.digest_sha1(&outer_in);
+            scrub_bytes(&mut pad);
+            scrub_bytes(&mut inner);
+            scrub_bytes(&mut outer_in);
+            out
+        })();
+        scrub_bytes(&mut k_block);
+        scrub_bytes(&mut ipad);
+        scrub_bytes(&mut opad);
+        res
     }
 
     /// Derive a 32-byte key via PBKDF2-HMAC-SHA1 (e.g. WPA2-PSK PMK, 4096 iterations) using
@@ -382,14 +415,21 @@ impl Sha256<'_> {
         }
 
         self.reset();
-        self.update(&ipad)?;
-        self.update(data)?;
-        let inner = self.finish()?;
+        let res = (|| {
+            self.update(&ipad)?;
+            self.update(data)?;
+            let mut inner = self.finish()?;
 
-        self.reset();
-        self.update(&opad)?;
-        self.update(&inner)?;
-        self.finish()
+            self.reset();
+            self.update(&opad)?;
+            self.update(&inner)?;
+            scrub_bytes(&mut inner);
+            self.finish()
+        })();
+        scrub_bytes(&mut k_block);
+        scrub_bytes(&mut ipad);
+        scrub_bytes(&mut opad);
+        res
     }
 }
 
@@ -411,16 +451,6 @@ pub struct Aes<'d> {
 }
 
 impl Aes<'_> {
-    #[cfg(feature = "embassy-crypto")]
-    pub(crate) fn from_split() -> Self {
-        critical_section::with(|_| {
-            pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
-        });
-        Self {
-            _marker: PhantomData,
-        }
-    }
-
     fn wait_idle() -> Result<(), Error> {
         delay_4_cycles();
         let regs = pac::SEC_ENG;
@@ -742,24 +772,12 @@ impl Aes<'_> {
 
     /// Hardware-accelerated RFC 4493 AES-128-CMAC (`SEC_ENG` AES0).
     pub fn cmac_128(&mut self, key: &[u8; 16], data: &[u8]) -> Result<[u8; 16], Error> {
-        fn dbl_128(inp: &[u8; 16]) -> [u8; 16] {
-            let mut out = [0u8; 16];
-            let mut carry = 0u8;
-            for i in (0..16).rev() {
-                out[i] = (inp[i] << 1) | carry;
-                carry = inp[i] >> 7;
-            }
-            if (inp[0] & 0x80) != 0 {
-                out[15] ^= 0x87;
-            }
-            out
-        }
-
         let zeros = [0u8; 16];
         let mut l = [0u8; 16];
         self.encrypt_ecb(AesKey::Aes128(key), &zeros, &mut l)?;
-        let k1 = dbl_128(&l);
-        let k2 = dbl_128(&k1);
+        let mut k1 = cmac_dbl(&l);
+        let mut k2 = cmac_dbl(&k1);
+        scrub_bytes(&mut l);
 
         let complete = !data.is_empty() && data.len().is_multiple_of(16);
         let n_blocks = if data.is_empty() {
@@ -796,15 +814,20 @@ impl Aes<'_> {
             }
         }
 
+        scrub_bytes(&mut k1);
+        scrub_bytes(&mut k2);
+
         let iv = mac;
-        self.run(
+        let res = self.run(
             2,
             false,
             AesKey::Aes128(key),
             Some(&iv),
             &last,
             AesOutput::FinalBlock(&mut mac),
-        )?;
+        );
+        scrub_bytes(&mut last);
+        res?;
         Ok(mac)
     }
 

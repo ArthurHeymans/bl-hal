@@ -47,7 +47,7 @@ const R_C8: u8 = 16;
 const R_B: u8 = 17;
 
 /// NIST P-256 prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1` (big-endian bytes).
-const P256_P_BE: [u8; 32] = [
+pub const P256_P_BE: [u8; 32] = [
     0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
@@ -71,7 +71,7 @@ const P256_ONE_MONT_BE: [u8; 32] = [
 ];
 
 /// NIST P-256 curve order `n` (big-endian bytes).
-const P256_N_BE: [u8; 32] = [
+pub const P256_N_BE: [u8; 32] = [
     0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
 ];
@@ -117,9 +117,25 @@ pub struct Pka<'d> {
 
 impl<'d> Pka<'d> {
     pub(crate) fn from_split() -> Self {
+        critical_section::with(|_| {
+            pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
+        });
         Self {
             _marker: PhantomData,
         }
+    }
+
+    /// Clear PKA working registers and disable the PKA engine so no secret coordinates remain.
+    fn scrub_regs(&mut self) {
+        let zeros = [0u8; 32];
+        for reg in [
+            R_PX, R_PY, R_RX, R_RY, R_RZ, R_T1, R_T2, R_T3, R_T4, R_T5, R_T6,
+        ] {
+            self.write_be(reg, &zeros);
+        }
+        pac::SEC_ENG
+            .se_pka_0_ctrl_0()
+            .write_value(pac::sec_eng::regs::SePkaCtrl0(0));
     }
 
     fn reset(&mut self) {
@@ -346,7 +362,7 @@ impl<'d> Pka<'d> {
     /// Check whether affine `(x, y)` lies on NIST P-256 (`y^2 == x^3 - 3x + b mod p`).
     /// Leaves `(R_PX, R_PY)` loaded in Montgomery form on return.
     pub fn p256_is_on_curve(&mut self, x: &[u8; 32], y: &[u8; 32]) -> Result<bool, Error> {
-        if !lt_be(x, &P256_P_BE) || !lt_be(y, &P256_P_BE) {
+        if !ct_lt_be(x, &P256_P_BE) || !ct_lt_be(y, &P256_P_BE) {
             return Ok(false);
         }
         self.init_p256_constants()?;
@@ -364,41 +380,54 @@ impl<'d> Pka<'d> {
         self.madd(R_T6, R_T5, R_B, true)?;
         let lhs = self.read_be(R_T1)?;
         let rhs = self.read_be(R_T6)?;
-        Ok(lhs == rhs)
+        Ok(ct_eq_32(&lhs, &rhs) != 0)
+    }
+
+    /// Constant-time modular square root of `x^3 - 3x + b mod p` via hardware `MEXP`.
+    ///
+    /// Always runs the full hardware sequence regardless of whether `x^3 - 3x + b` is a
+    /// quadratic residue. Returns `(is_qr, y_be)` where `is_qr` is `1` if `y^2 == rhs (mod p)`
+    /// and `0` otherwise.
+    pub fn p256_rhs_sqrt_ct(&mut self, x_be: &[u8; 32]) -> Result<(u8, [u8; 32]), Error> {
+        let in_range = u8::from(ct_lt_be(x_be, &P256_P_BE));
+        let res = (|| {
+            self.init_p256_constants()?;
+            self.write_be(R_PX, x_be);
+            self.mmul(R_PX, R_PX, R_R2, true)?;
+            self.write_be(R_T4, &P256_SQRT_EXP_BE);
+            // T6 = x^3 - 3x + b (Montgomery)
+            self.msqr(R_T2, R_PX, true)?;
+            self.mmul(R_T5, R_T2, R_PX, true)?;
+            self.mmul(R_T3, R_PX, R_C3, true)?;
+            self.msub(R_T5, R_T5, R_T3, true)?;
+            self.madd(R_T6, R_T5, R_B, true)?;
+            // T1 = T6^((p+1)/4) mod p (Montgomery)
+            self.mexp(R_T1, R_T6, R_T4, true)?;
+            // Verify T1^2 == T6 mod p
+            self.msqr(R_T3, R_T1, true)?;
+            let rhs = self.read_be(R_T6)?;
+            let check = self.read_be(R_T3)?;
+            // Always convert T1 out of Montgomery domain so timing does not depend on residue.
+            self.mmul(R_T2, R_T1, R_ONE, true)?;
+            let y = self.read_be(R_T2)?;
+            let is_qr = in_range & ct_eq_32(&rhs, &check);
+            Ok((is_qr, y))
+        })();
+        self.scrub_regs();
+        res
     }
 
     /// Compute `y = sqrt(x^3 - 3x + b) mod p` on NIST P-256 via hardware `MEXP`.
     /// Returns `Ok(Some(y_be))` if `x^3 - 3x + b` is a quadratic residue, or `Ok(None)` otherwise.
     pub fn p256_rhs_sqrt(&mut self, x_be: &[u8; 32]) -> Result<Option<[u8; 32]>, Error> {
-        if !lt_be(x_be, &P256_P_BE) {
-            return Ok(None);
-        }
-        self.init_p256_constants()?;
-        self.write_be(R_PX, x_be);
-        self.mmul(R_PX, R_PX, R_R2, true)?;
-        self.write_be(R_T4, &P256_SQRT_EXP_BE);
-        // T6 = x^3 - 3x + b (Montgomery)
-        self.msqr(R_T2, R_PX, true)?;
-        self.mmul(R_T5, R_T2, R_PX, true)?;
-        self.mmul(R_T3, R_PX, R_C3, true)?;
-        self.msub(R_T5, R_T5, R_T3, true)?;
-        self.madd(R_T6, R_T5, R_B, true)?;
-        // T1 = T6^((p+1)/4) mod p (Montgomery)
-        self.mexp(R_T1, R_T6, R_T4, true)?;
-        // Verify T1^2 == T6 mod p
-        self.msqr(R_T3, R_T1, true)?;
-        let rhs = self.read_be(R_T6)?;
-        let check = self.read_be(R_T3)?;
-        if rhs != check {
-            return Ok(None);
-        }
-        // Convert T1 out of Montgomery domain.
-        self.mmul(R_T2, R_T1, R_ONE, true)?;
-        Ok(Some(self.read_be(R_T2)?))
+        let (is_qr, y) = self.p256_rhs_sqrt_ct(x_be)?;
+        if is_qr != 0 { Ok(Some(y)) } else { Ok(None) }
     }
 
-    /// Compute `k * (px, py)` on NIST P-256 using `SE_PKA_0` hardware Jacobian arithmetic.
+    /// Constant-time `k * (px, py)` on NIST P-256 using `SE_PKA_0` hardware Jacobian arithmetic.
     ///
+    /// Runs a fixed 256-iteration double-and-add-always loop with constant-time selection so
+    /// execution time is independent of the secret scalar's bit length and Hamming weight.
     /// Returns `Err(Error::InvalidLength)` if `scalar == 0 || scalar >= n` or `(px, py)` is not on
     /// the curve.
     pub fn p256_point_mul(
@@ -407,46 +436,93 @@ impl<'d> Pka<'d> {
         px_be: &[u8; 32],
         py_be: &[u8; 32],
     ) -> Result<([u8; 32], [u8; 32]), Error> {
-        if scalar_be.iter().all(|&b| b == 0) || !lt_be(scalar_be, &P256_N_BE) {
+        if !ct_is_valid_p256_scalar(scalar_be) {
             return Err(Error::InvalidLength);
         }
-        if !self.p256_is_on_curve(px_be, py_be)? {
-            return Err(Error::InvalidLength);
-        }
+        let res = (|| {
+            if !self.p256_is_on_curve(px_be, py_be)? {
+                return Err(Error::InvalidLength);
+            }
 
-        // `p256_is_on_curve` already loaded R_P, R_PRIME_N, R_R2, R_ONE, R_C3, R_C8, R_B, and
-        // Montgomery-form (R_PX, R_PY).
-        let mut started = false;
-        for byte in scalar_be {
-            for bit in (0..8).rev() {
-                if started {
+            // `p256_is_on_curve` loaded Montgomery-form (R_PX, R_PY).
+            let mut px_mont = self.read_be(R_PX)?;
+            let mut py_mont = self.read_be(R_PY)?;
+            let mut cur_x = px_mont;
+            let mut cur_y = py_mont;
+            let mut cur_z = P256_ONE_MONT_BE;
+
+            self.write_be(R_RX, &cur_x);
+            self.write_be(R_RY, &cur_y);
+            self.write_be(R_RZ, &cur_z);
+
+            let mut seen_one = 0u8;
+            for &byte in scalar_be {
+                for bit in (0..8).rev() {
+                    let b = (byte >> bit) & 1;
+
+                    // D = 2 * R
                     self.p256_double()?;
-                }
-                if (byte >> bit) & 1 != 0 {
-                    if !started {
-                        self.movdat(R_RX, R_PX, false)?;
-                        self.movdat(R_RY, R_PY, true)?;
-                        self.write_be(R_RZ, &P256_ONE_MONT_BE);
-                        started = true;
-                    } else {
-                        self.p256_add_affine()?;
-                    }
+                    let mut dx = self.read_be(R_RX)?;
+                    let mut dy = self.read_be(R_RY)?;
+                    let mut dz = self.read_be(R_RZ)?;
+
+                    // A = D + P (always executed)
+                    self.p256_add_affine()?;
+                    let mut ax = self.read_be(R_RX)?;
+                    let mut ay = self.read_be(R_RY)?;
+                    let mut az = self.read_be(R_RZ)?;
+
+                    // Constant-time select:
+                    //   seen_one == 0 -> keep (px_mont, py_mont, 1_mont)
+                    //   seen_one == 1 && b == 0 -> D
+                    //   seen_one == 1 && b == 1 -> A
+                    let mut da_x = ct_select_32(b, &ax, &dx);
+                    let mut da_y = ct_select_32(b, &ay, &dy);
+                    let mut da_z = ct_select_32(b, &az, &dz);
+
+                    cur_x = ct_select_32(seen_one, &da_x, &px_mont);
+                    cur_y = ct_select_32(seen_one, &da_y, &py_mont);
+                    cur_z = ct_select_32(seen_one, &da_z, &P256_ONE_MONT_BE);
+
+                    self.write_be(R_RX, &cur_x);
+                    self.write_be(R_RY, &cur_y);
+                    self.write_be(R_RZ, &cur_z);
+
+                    seen_one |= b;
+
+                    crate::crypto::scrub_bytes(&mut dx);
+                    crate::crypto::scrub_bytes(&mut dy);
+                    crate::crypto::scrub_bytes(&mut dz);
+                    crate::crypto::scrub_bytes(&mut ax);
+                    crate::crypto::scrub_bytes(&mut ay);
+                    crate::crypto::scrub_bytes(&mut az);
+                    crate::crypto::scrub_bytes(&mut da_x);
+                    crate::crypto::scrub_bytes(&mut da_y);
+                    crate::crypto::scrub_bytes(&mut da_z);
                 }
             }
-        }
 
-        // Convert Jacobian (R_RX, R_RY, R_RZ) -> affine (x, y) in Montgomery domain
-        // (SE_PKA_0 MINV operates directly in Montgomery form, matching ecp_normalize_swst).
-        self.minv(R_T1, R_RZ, true)?;
-        self.msqr(R_T2, R_T1, true)?;
-        self.mmul(R_T3, R_T2, R_T1, true)?;
-        self.mmul(R_RX, R_RX, R_T2, true)?;
-        self.mmul(R_RY, R_RY, R_T3, true)?;
-        // Convert affine (X_mont, Y_mont) out of Montgomery domain.
-        self.mmul(R_T1, R_RX, R_ONE, true)?;
-        self.mmul(R_T2, R_RY, R_ONE, true)?;
+            crate::crypto::scrub_bytes(&mut px_mont);
+            crate::crypto::scrub_bytes(&mut py_mont);
+            crate::crypto::scrub_bytes(&mut cur_x);
+            crate::crypto::scrub_bytes(&mut cur_y);
+            crate::crypto::scrub_bytes(&mut cur_z);
 
-        Ok((self.read_be(R_T1)?, self.read_be(R_T2)?))
+            // Convert Jacobian (R_RX, R_RY, R_RZ) -> affine (x, y) in Montgomery domain
+            // (SE_PKA_0 MINV operates directly in Montgomery form, matching ecp_normalize_swst).
+            self.minv(R_T1, R_RZ, true)?;
+            self.msqr(R_T2, R_T1, true)?;
+            self.mmul(R_T3, R_T2, R_T1, true)?;
+            self.mmul(R_RX, R_RX, R_T2, true)?;
+            self.mmul(R_RY, R_RY, R_T3, true)?;
+            // Convert affine (X_mont, Y_mont) out of Montgomery domain.
+            self.mmul(R_T1, R_RX, R_ONE, true)?;
+            self.mmul(R_T2, R_RY, R_ONE, true)?;
+
+            Ok((self.read_be(R_T1)?, self.read_be(R_T2)?))
+        })();
+        self.scrub_regs();
+        res
     }
 
     /// Compute the NIST P-256 public key `k * G`.
@@ -461,16 +537,51 @@ impl<'d> Pka<'d> {
         peer_x_be: &[u8; 32],
         peer_y_be: &[u8; 32],
     ) -> Result<[u8; 32], Error> {
-        let (x, _) = self.p256_point_mul(scalar_be, peer_x_be, peer_y_be)?;
+        let (x, mut y) = self.p256_point_mul(scalar_be, peer_x_be, peer_y_be)?;
+        crate::crypto::scrub_bytes(&mut y);
         Ok(x)
     }
 }
 
-fn lt_be(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    for i in 0..32 {
-        if a[i] != b[i] {
-            return a[i] < b[i];
-        }
+/// Constant-time check that `0 < scalar_be < n` (NIST P-256 group order).
+pub(crate) fn ct_is_valid_p256_scalar(scalar_be: &[u8; 32]) -> bool {
+    let mut or_acc = 0u8;
+    for &b in scalar_be {
+        or_acc |= b;
     }
-    false
+    let nonzero = ((or_acc | or_acc.wrapping_neg()) >> 7) & 1;
+    let lt_n = u8::from(ct_lt_be(scalar_be, &P256_N_BE));
+    (nonzero & lt_n) != 0
+}
+
+/// Constant-time unsigned big-endian comparison `a < b`.
+pub(crate) fn ct_lt_be(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut borrow = 0u16;
+    for i in (0..32).rev() {
+        let diff = u16::from(a[i])
+            .wrapping_sub(u16::from(b[i]))
+            .wrapping_sub(borrow);
+        borrow = (diff >> 8) & 1;
+    }
+    borrow != 0
+}
+
+/// Constant-time equality returning `1` if `a == b` and `0` otherwise.
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> u8 {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    let nonzero = ((diff | diff.wrapping_neg()) >> 7) & 1;
+    1 ^ nonzero
+}
+
+/// Constant-time select: returns `if_one` when `choice == 1`, `if_zero` when `choice == 0`.
+pub(crate) fn ct_select_32(choice: u8, if_one: &[u8; 32], if_zero: &[u8; 32]) -> [u8; 32] {
+    let mask = 0u8.wrapping_sub(choice & 1);
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (if_one[i] & mask) | (if_zero[i] & !mask);
+    }
+    out
 }
