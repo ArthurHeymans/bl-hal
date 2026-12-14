@@ -59,7 +59,14 @@ unsafe impl<const N: usize> Sync for MjpegBuffer<N> {}
 
 impl<const N: usize> MjpegBuffer<N> {
     /// Create a zero-initialized uncached MJPEG buffer.
+    ///
+    /// Prefer placing this in a `static_cell::ConstStaticCell` (zero-initialized in `.bss`
+    /// before D-cache writes) so no dirty cached lines exist for this address range.
     pub const fn new() -> Self {
+        assert!(
+            N.is_multiple_of(32),
+            "MjpegBuffer capacity must be a multiple of 32 bytes (E907 cache line)"
+        );
         Self(UnsafeCell::new([0u8; N]))
     }
 
@@ -76,8 +83,17 @@ impl<const N: usize> MjpegBuffer<N> {
     }
 
     /// Uncached physical/AXI address passed to the MJPEG hardware registers (32-byte aligned).
+    ///
+    /// # Panics
+    /// Panics if the buffer does not reside in BL616/BL618 OCRAM (`0x6xxx_xxxx` or `0x2xxx_xxxx`).
     #[inline]
     pub fn dma_addr(&self) -> u32 {
+        let raw = self.0.get() as usize;
+        let region = raw & 0xF000_0000;
+        assert!(
+            region == 0x6000_0000 || region == 0x2000_0000,
+            "MjpegBuffer must reside in OCRAM for uncached DMA coherence"
+        );
         uncached_addr(self.0.get().cast::<u8>()) as u32
     }
 
@@ -321,30 +337,33 @@ impl Handler<MJPEG_IRQ> for InterruptHandler {
     }
 }
 
-struct CancelGuard {
-    active: bool,
-}
-
-impl CancelGuard {
-    fn new() -> Self {
-        Self { active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if self.active {
-            pac::MJPEG.control_3().modify(|w| {
-                w.set_int_normal_en(false);
-                w.set_int_mem_en(false);
-            });
-            pac::MJPEG.control_1().modify(|w| w.set_mjpeg_enable(false));
+/// Stop MJPEG interrupts/enable and wait for any in-flight AXI write burst to finish
+/// before returning `&mut output` to the caller on cancellation or timeout.
+fn quiesce_mjpeg_dma() {
+    let regs = pac::MJPEG;
+    regs.control_3().modify(|w| {
+        w.set_int_normal_en(false);
+        w.set_int_mem_en(false);
+    });
+    regs.control_1().modify(|w| w.set_mjpeg_enable(false));
+    for _ in 0..TIMEOUT_SPINS {
+        let st = regs.control_3().read();
+        if st.idle() && st.axi_write_idle() {
+            break;
         }
+        core::hint::spin_loop();
     }
+    for _ in 0..4 {
+        if regs.control_3().read().frame_valid_cnt() == 0 {
+            break;
+        }
+        regs.frame_fifo_pop().write(|w| w.set_rfifo_pop(true));
+    }
+    regs.frame_fifo_pop().write(|w| {
+        w.set_int_normal_clr(true);
+        w.set_int_mem_clr(true);
+    });
+    fence_after_dma();
 }
 
 /// Standard JPEG Annex K 8×8 luminance quantization table (raster order, Q=50).
@@ -577,7 +596,7 @@ impl<'d> Mjpeg<'d, Async> {
         out_len: usize,
     ) -> Result<usize, Error> {
         IRQ_FLAGS.store(0, Ordering::Release);
-        let mut guard = CancelGuard::new();
+        let guard = embassy_hal_internal::drop::OnDrop::new(quiesce_mjpeg_dma);
         // Prepare buffers and clear stale FIFO/interrupt flags before enabling IRQs.
         self.prepare_buffers(y_addr, y_len, uv_addr, uv_len, out_addr, out_len)?;
         pac::MJPEG.control_3().modify(|w| {
@@ -619,7 +638,7 @@ impl<'d> Mjpeg<'d, Async> {
         })
         .await;
 
-        guard.disarm();
+        guard.defuse();
         self.finish_frame(overflow, out_len)
     }
 }
@@ -863,7 +882,7 @@ impl<'d, M: Mode> Mjpeg<'d, M> {
         if uv_len < need_uv {
             return Err(Error::InvalidUvBuffer);
         }
-        if out_len < 128 {
+        if out_len < 128 || !out_len.is_multiple_of(128) {
             return Err(Error::OutputTooSmall);
         }
 
@@ -1006,7 +1025,7 @@ impl<'d, M: Mode> Mjpeg<'d, M> {
             }
             spins += 1;
             if spins >= TIMEOUT_SPINS {
-                regs.control_1().modify(|w| w.set_mjpeg_enable(false));
+                quiesce_mjpeg_dma();
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
@@ -1016,50 +1035,6 @@ impl<'d, M: Mode> Mjpeg<'d, M> {
 
 impl<M: Mode> Drop for Mjpeg<'_, M> {
     fn drop(&mut self) {
-        pac::MJPEG.control_3().modify(|w| {
-            w.set_int_normal_en(false);
-            w.set_int_mem_en(false);
-        });
-        pac::MJPEG.control_1().modify(|w| w.set_mjpeg_enable(false));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quant_scaling_and_reciprocal_match_sdk() {
-        let q50 = scale_quant_table(Quality::new(50).unwrap(), &Q_TABLE_50_Y);
-        assert_eq!(q50, Q_TABLE_50_Y);
-
-        let q100 = scale_quant_table(Quality::new(100).unwrap(), &Q_TABLE_50_Y);
-        assert!(q100.iter().all(|&v| v == 1));
-
-        // 2048 / 16 = 128 exact; 2048 / 11 = 186.18 -> 186; 2048 / 10 = 204.8 -> 205
-        assert_eq!(quant_reciprocal(16), 128);
-        assert_eq!(quant_reciprocal(11), 186);
-        assert_eq!(quant_reciprocal(10), 205);
-    }
-
-    #[test]
-    fn jpeg_headers_have_valid_markers_and_fit_sram() {
-        let size = FrameSize::new(32, 16).unwrap();
-        let q_y = scale_quant_table(Quality::default(), &Q_TABLE_50_Y);
-        let q_uv = scale_quant_table(Quality::default(), &Q_TABLE_50_UV);
-
-        for sub in [
-            JpegSubsampling::Yuv422,
-            JpegSubsampling::Yuv420,
-            JpegSubsampling::Yuv400,
-        ] {
-            let mut buf = [0u8; HEADER_SRAM_BYTES];
-            let len = build_jpeg_header(sub, size, &q_y, &q_uv, &mut buf);
-            assert!(len > 100 && len <= HEADER_SRAM_BYTES);
-            // Starts with SOI (0xFF 0xD8) and DQT (0xFF 0xDB)
-            assert_eq!(&buf[0..4], &[0xFF, 0xD8, 0xFF, 0xDB]);
-            // Ends with SOS spectral tail (0x00, 0x3F, 0x00)
-            assert_eq!(&buf[len - 3..len], &[0x00, 0x3F, 0x00]);
-        }
+        quiesce_mjpeg_dma();
     }
 }

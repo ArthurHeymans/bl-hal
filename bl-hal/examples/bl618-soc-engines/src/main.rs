@@ -16,7 +16,7 @@ use embassy_time::Timer;
 use embedded_io_async::Write as _;
 use heapless::String;
 use panic_halt as _;
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
@@ -26,11 +26,11 @@ bind_interrupts!(struct Irqs {
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
-static YUYV_IN: StaticCell<MjpegBuffer<2048>> = StaticCell::new();
-static GRAY_IN: StaticCell<MjpegBuffer<256>> = StaticCell::new();
-static NV12_Y_IN: StaticCell<MjpegBuffer<1024>> = StaticCell::new();
-static NV12_UV_IN: StaticCell<MjpegBuffer<512>> = StaticCell::new();
-static JPEG_OUT: StaticCell<MjpegBuffer<4096>> = StaticCell::new();
+static YUYV_IN: ConstStaticCell<MjpegBuffer<2048>> = ConstStaticCell::new(MjpegBuffer::new());
+static GRAY_IN: ConstStaticCell<MjpegBuffer<256>> = ConstStaticCell::new(MjpegBuffer::new());
+static NV12_Y_IN: ConstStaticCell<MjpegBuffer<1024>> = ConstStaticCell::new(MjpegBuffer::new());
+static NV12_UV_IN: ConstStaticCell<MjpegBuffer<512>> = ConstStaticCell::new(MjpegBuffer::new());
+static JPEG_OUT: ConstStaticCell<MjpegBuffer<4096>> = ConstStaticCell::new(MjpegBuffer::new());
 
 fn crc32_mjpeg_buf<const N: usize>(buf: &MjpegBuffer<N>, len: usize) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -75,11 +75,11 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
     let _ = console.flush().await;
 
     // 1. MJPEG hardware encoder: 32x32 YUYV422 (blocking + async), 16x16 Gray (async), 32x32 NV12 (async)
-    let yuyv_in = YUYV_IN.init(MjpegBuffer::new());
-    let gray_in = GRAY_IN.init(MjpegBuffer::new());
-    let nv12_y = NV12_Y_IN.init(MjpegBuffer::new());
-    let nv12_uv = NV12_UV_IN.init(MjpegBuffer::new());
-    let jpeg_out = JPEG_OUT.init(MjpegBuffer::new());
+    let yuyv_in = YUYV_IN.take();
+    let gray_in = GRAY_IN.take();
+    let nv12_y = NV12_Y_IN.take();
+    let nv12_uv = NV12_UV_IN.take();
+    let jpeg_out = JPEG_OUT.take();
 
     // Synthetic 32x32 YUYV422 color-bar + gradient test pattern.
     for y in 0..32usize {
@@ -233,8 +233,10 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
         let offset = efuse.tsen_offset();
 
         let mut adc0 = Adc::new(p.GPADC, Irqs, adc::Config::default());
-        let temp_blk = adc0.blocking_read_temperature_mc(TsenMode::InternalDiode);
-        let temp_async = adc0.read_temperature_mc(TsenMode::InternalDiode).await;
+        let temp_blk = adc0.blocking_read_temperature_mc(TsenMode::InternalDiode, Some(offset));
+        let temp_async = adc0
+            .read_temperature_mc(TsenMode::InternalDiode, Some(offset))
+            .await;
         let vbat_after = adc0.read_vbat_mv().await;
 
         let tsen_pass = matches!(
@@ -266,18 +268,18 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
             0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xC0, 0xA8,
             0x00, 0x01, 0xC0, 0xA8, 0x00, 0xC7,
         ];
-        let mut cks = Cks::new(p.CKS, ByteOrder::LittleEndian);
-        let le_val = cks.compute(&IPV4_HDR);
-        cks.set_byte_order(ByteOrder::BigEndian);
-        let be_val = cks.compute(&IPV4_HDR);
-        let cks_pass = le_val == 0xB861 && be_val == 0x61B8;
+        let mut cks = Cks::new(p.CKS, ByteOrder::Network);
+        let net_val = cks.compute(&IPV4_HDR);
+        cks.set_byte_order(ByteOrder::Swapped);
+        let swap_val = cks.compute(&IPV4_HDR);
+        let cks_pass = net_val == 0xB861 && swap_val == 0x61B8;
 
         line.clear();
         let _ = writeln!(
             line,
-            "[5] CKS RFC1071 IPv4 (le=0x{:04x} be=0x{:04x}): {}\r",
-            le_val,
-            be_val,
+            "[5] CKS RFC1071 IPv4 (net=0x{:04x} swap=0x{:04x}): {}\r",
+            net_val,
+            swap_val,
             if cks_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;

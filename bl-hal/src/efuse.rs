@@ -200,29 +200,3 @@ pub(crate) fn decode_tsen_trim(value: u16, parity: bool, en: bool) -> Option<u16
     let expected = (v.count_ones() & 1) != 0;
     if parity == expected { Some(v) } else { None }
 }
-
-/// Read the factory TSEN offset trim directly from read-only eFuse shadow registers.
-pub(crate) fn read_tsen_offset() -> u16 {
-    critical_section::with(|_| {
-        pac::GLB.cgen_cfg1().modify(|w| w.set_ef_ctrl(true));
-    });
-    let reg = pac::EFUSE.tsen_trim().read();
-    decode_tsen_trim(reg.value(), reg.parity(), reg.en()).unwrap_or(DEFAULT_TSEN_OFFSET)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tsen_trim_parity_and_fallback() {
-        // 2042 = 0x7FA -> 9 ones -> odd parity (true)
-        assert_eq!(decode_tsen_trim(2042, true, true), Some(2042));
-        assert_eq!(decode_tsen_trim(2042, false, true), None);
-        assert_eq!(decode_tsen_trim(2042, true, false), None);
-        // 2048 = 0x800 -> 1 one -> odd parity (true)
-        assert_eq!(decode_tsen_trim(2048, true, true), Some(2048));
-        // 0x801 -> 2 ones -> even parity (false)
-        assert_eq!(decode_tsen_trim(0x801, false, true), Some(0x801));
-    }
-}

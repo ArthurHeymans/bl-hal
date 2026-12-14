@@ -67,7 +67,7 @@ async fn wait_dm_fifo_until(deadline: embassy_time::Instant) {
     let _ = embassy_futures::select::select(fifo_fut, embassy_time::Timer::at(deadline)).await;
 }
 
-/// Cancel an Exchange Table entry and drain pending DM FIFO events.
+#[cfg(feature = "ble-hci")]
 fn cancel_et_raw(et_idx: u8) {
     let et = (et_idx as usize) * ET_STRIDE;
     let cur = em::read_u16(et);
@@ -145,21 +145,36 @@ pub const LLID_START: u8 = 0x02;
 pub const LLID_CTRL: u8 = 0x03;
 
 // BLE Link Layer Control Protocol (LLCP) opcodes (Core Spec Vol 6 Part B §2.4.2).
-const LL_CONN_UPDATE_IND: u8 = 0x00;
-const LL_CHANNEL_MAP_IND: u8 = 0x01;
 const LL_TERMINATE_IND: u8 = 0x02;
+#[cfg(feature = "ble-hci")]
+const LL_CONN_UPDATE_IND: u8 = 0x00;
+#[cfg(feature = "ble-hci")]
+const LL_CHANNEL_MAP_IND: u8 = 0x01;
+#[cfg(feature = "ble-hci")]
 const LL_ENC_REQ: u8 = 0x03;
+#[cfg(feature = "ble-hci")]
 const LL_ENC_RSP: u8 = 0x04;
+#[cfg(feature = "ble-hci")]
 const LL_START_ENC_REQ: u8 = 0x05;
+#[cfg(feature = "ble-hci")]
 const LL_START_ENC_RSP: u8 = 0x06;
+#[cfg(feature = "ble-hci")]
 const LL_UNKNOWN_RSP: u8 = 0x07;
+#[cfg(feature = "ble-hci")]
 const LL_FEATURE_REQ: u8 = 0x08;
+#[cfg(feature = "ble-hci")]
 const LL_FEATURE_RSP: u8 = 0x09;
+#[cfg(feature = "ble-hci")]
 const LL_VERSION_IND: u8 = 0x0C;
+#[cfg(feature = "ble-hci")]
 const LL_REJECT_IND: u8 = 0x0D;
+#[cfg(feature = "ble-hci")]
 const LL_PING_REQ: u8 = 0x12;
+#[cfg(feature = "ble-hci")]
 const LL_PING_RSP: u8 = 0x13;
+#[cfg(feature = "ble-hci")]
 const LL_LENGTH_REQ: u8 = 0x14;
+#[cfg(feature = "ble-hci")]
 const LL_LENGTH_RSP: u8 = 0x15;
 
 /// Cryptographic backend for BLE Link-Layer encryption (`SE_AES_0` + `SE_TRNG_0`).

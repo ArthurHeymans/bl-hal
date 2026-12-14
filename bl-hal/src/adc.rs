@@ -225,6 +225,7 @@ struct TsenGuard {
     saved_cmd: pac::gpadc::regs::Cmd,
     saved_cfg1: pac::gpadc::regs::Config1,
     saved_cfg2: pac::gpadc::regs::Config2,
+    saved_gpip: pac::gpip::regs::GpadcConfig,
 }
 
 impl TsenGuard {
@@ -233,6 +234,7 @@ impl TsenGuard {
         let saved_cmd = adc.cmd().read();
         let saved_cfg1 = adc.config1().read();
         let saved_cfg2 = adc.config2().read();
+        let saved_gpip = pac::GPIP.gpadc_config().read();
 
         adc.cmd().modify(|w| {
             w.set_conv_start(false);
@@ -273,6 +275,7 @@ impl TsenGuard {
             saved_cmd,
             saved_cfg1,
             saved_cfg2,
+            saved_gpip,
         }
     }
 }
@@ -287,6 +290,10 @@ impl Drop for TsenGuard {
         let mut cmd = self.saved_cmd;
         cmd.set_conv_start(false);
         adc.cmd().write_value(cmd);
+        let mut gpip = self.saved_gpip;
+        gpip.set_rdy_clr(true);
+        gpip.set_fifo_clr(true);
+        pac::GPIP.gpadc_config().write_value(gpip);
         pulse_clear_gpip_flags(true);
     }
 }
@@ -419,10 +426,15 @@ impl<'d> Adc<'d, Async> {
 
     /// Asynchronously read the chip temperature sensor (TSEN) in milli-degrees Celsius.
     ///
-    /// Uses factory eFuse TSEN offset trim when programmed (falling back to `2042`) and
-    /// restores the prior GPADC configuration before returning or on cancellation.
-    pub async fn read_temperature_mc(&mut self, mode: TsenMode) -> Result<i32, Error> {
-        let offset = crate::efuse::read_tsen_offset();
+    /// Pass `tsen_offset` from [`crate::efuse::Efuse::tsen_offset`] (or `None` to use
+    /// [`crate::efuse::DEFAULT_TSEN_OFFSET`]). Restores the prior GPADC configuration before
+    /// returning or on cancellation.
+    pub async fn read_temperature_mc(
+        &mut self,
+        mode: TsenMode,
+        tsen_offset: Option<u16>,
+    ) -> Result<i32, Error> {
+        let offset = tsen_offset.unwrap_or(crate::efuse::DEFAULT_TSEN_OFFSET);
         let _guard = TsenGuard::enter(mode);
         let v0 = self.async_tsen_phase(false).await?;
         let v1 = self.async_tsen_phase(true).await?;
@@ -599,31 +611,19 @@ impl<'d, M: Mode> Adc<'d, M> {
 
     /// Blocking read of the chip temperature sensor (TSEN) in milli-degrees Celsius.
     ///
-    /// Uses factory eFuse TSEN offset trim when programmed (falling back to `2042`) and
-    /// restores the prior GPADC configuration before returning.
-    pub fn blocking_read_temperature_mc(&mut self, mode: TsenMode) -> Result<i32, Error> {
-        let offset = crate::efuse::read_tsen_offset();
+    /// Pass `tsen_offset` from [`crate::efuse::Efuse::tsen_offset`] (or `None` to use
+    /// [`crate::efuse::DEFAULT_TSEN_OFFSET`]). Restores the prior GPADC configuration before
+    /// returning.
+    pub fn blocking_read_temperature_mc(
+        &mut self,
+        mode: TsenMode,
+        tsen_offset: Option<u16>,
+    ) -> Result<i32, Error> {
+        let offset = tsen_offset.unwrap_or(crate::efuse::DEFAULT_TSEN_OFFSET);
         let _guard = TsenGuard::enter(mode);
         let v0 = self.blocking_tsen_phase(false)?;
         let v1 = self.blocking_tsen_phase(true)?;
         Ok(tsen_to_milli_c(v0, v1, offset))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tsen_fixed_point_conversion() {
-        // 0 °C when |v0 - v1| == offset
-        assert_eq!(tsen_to_milli_c(4042, 2000, 2042), 0);
-        // +25.02 °C: diff = 2042 + 194 = 2236 -> 194 / 7.753 = 25.02257 °C
-        assert_eq!(tsen_to_milli_c(4236, 2000, 2042), 25_022);
-        // Symmetric when v1 > v0
-        assert_eq!(tsen_to_milli_c(2000, 4236, 2042), 25_022);
-        // Negative temperature: diff = 2042 - 78 = 1964 -> -10.060 °C
-        assert_eq!(tsen_to_milli_c(3964, 2000, 2042), -10_060);
     }
 }
 

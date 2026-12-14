@@ -7,18 +7,18 @@ use crate::Peri;
 use crate::pac;
 use crate::peripherals::CKS;
 
-/// Byte order used by the hardware checksum engine (`cks_config.byte_swap`).
+/// Output byte order of the hardware checksum engine (`cks_config.byte_swap`).
 ///
-/// For big-endian network headers (e.g., IPv4 RFC 1071), [`ByteOrder::LittleEndian`] (`byte_swap = 0`)
-/// yields the standard big-endian 16-bit checksum value (`0xB861`), while [`ByteOrder::BigEndian`]
+/// For big-endian network headers (e.g., IPv4 RFC 1071), [`ByteOrder::Network`] (`byte_swap = 0`)
+/// yields the standard big-endian 16-bit checksum value (`0xB861`), while [`ByteOrder::Swapped`]
 /// (`byte_swap = 1`) yields the byte-swapped value (`0x61B8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ByteOrder {
-    /// Normal byte order (`byte_swap = 0`, matches `CKS_LITTLE_ENDIAN` in `bouffalo_sdk`).
+    /// Standard big-endian network checksum (`byte_swap = 0`, `CKS_LITTLE_ENDIAN` in `bouffalo_sdk`).
     #[default]
-    LittleEndian,
-    /// Byte-swapped output (`byte_swap = 1`, matches `CKS_BIG_ENDIAN` in `bouffalo_sdk`).
-    BigEndian,
+    Network,
+    /// Byte-swapped 16-bit output (`byte_swap = 1`, `CKS_BIG_ENDIAN` in `bouffalo_sdk`).
+    Swapped,
 }
 
 /// Hardware 16-bit checksum (`CKS`) peripheral driver.
@@ -49,7 +49,7 @@ impl<'d> Cks<'d> {
 
     /// Reset the checksum accumulator to its initial state.
     pub fn reset(&mut self) {
-        let swap = self.byte_order == ByteOrder::BigEndian;
+        let swap = self.byte_order == ByteOrder::Swapped;
         pac::CKS.config().write(|w| {
             w.set_clr(true);
             w.set_byte_swap(swap);
