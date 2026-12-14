@@ -27,10 +27,14 @@ jobs:
       - name: Clippy bl-data and bl-metadata
         run: cargo clippy -p bl-data -p bl-metadata -- -D warnings
 
-      - name: Clippy bl-hal (BL618 / BL616 / no-default-features)
+      - name: Unit tests (bl-hal)
+        run: cargo test --lib -p bl-hal --features bl618,wifi-he,wifi-wpa3
+
+      - name: Clippy bl-hal (BL618 / BL616 / Wi-Fi / no-default-features)
         run: |
           cargo clippy -p bl-hal --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
           cargo clippy -p bl-hal --features bl616 --target riscv32imac-unknown-none-elf -- -D warnings
+          cargo clippy -p bl-hal --features bl618,wifi-he,wifi-wpa3 --target riscv32imac-unknown-none-elf -- -D warnings
           cargo clippy -p bl-hal --no-default-features --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
 
       - name: Build and clippy examples

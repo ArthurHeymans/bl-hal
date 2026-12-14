@@ -7,9 +7,6 @@ const MTU: usize = 1514;
 const SUBFRAME: usize = MTU + 8;
 const BODY: usize = SUBFRAME.next_multiple_of(4) + SUBFRAME;
 pub(super) const MPDU: usize = BODY + 26 + 8 + 8;
-/// Maximum RX MPDU length when A-MSDU reception is enabled (HT Cap bit 11 = 0:
-/// 3839-byte A-MSDU + 26 QoS + 8 CCMP IV + 8 MIC + 4 FCS = 3885, 32B aligned).
-pub(super) const RX_MPDU: usize = 3904;
 
 /// Parse one IEEE 802.11 A-MSDU subframe at the start of `buf`, writing the
 /// decapsulated Ethernet II frame into `out` and returning `(eth_len, next_offset)`.

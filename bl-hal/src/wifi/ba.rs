@@ -145,7 +145,6 @@ impl Default for RxStorage {
 struct Agreement {
     tid: u8,
     token: u8,
-    amsdu: bool,
     size: u16,
     requested_at: u64,
     head: u16,
@@ -733,7 +732,6 @@ impl Wifi<'_> {
         let proposal = Agreement {
             tid,
             token,
-            amsdu: params & 1 != 0,
             size,
             requested_at: mtime_now_us(),
             head,
@@ -748,7 +746,7 @@ impl Wifi<'_> {
             w.state = State::AwaitingKey(proposal);
             return;
         }
-        self.answer_addba(proposal, params & 63, frame[1] & 8 != 0);
+        self.answer_addba(proposal, params & 62, frame[1] & 8 != 0);
     }
 
     pub(super) fn finish_rx_setup(&mut self) {
@@ -764,7 +762,7 @@ impl Wifi<'_> {
                     EXPIRED.fetch_add(1, Relaxed);
                     continue;
                 }
-                let params = (u16::from(proposal.tid) << 2) | 2 | u16::from(proposal.amsdu);
+                let params = (u16::from(proposal.tid) << 2) | 2;
                 self.answer_addba(proposal, params, false);
             }
         }
@@ -786,8 +784,9 @@ impl Wifi<'_> {
         rsp[16..22].copy_from_slice(&self.bssid);
         rsp[22..24].copy_from_slice(&self.next_seq_ctrl());
         rsp[24..29].copy_from_slice(&[3, 1, token, if accept { 0 } else { 37 }, 0]);
-        // Immediate BA with A-MSDU support (bit 0) when requested by the AP.
-        rsp[29..31].copy_from_slice(&((size << 6) | (params & 63)).to_le_bytes());
+        // Immediate BA only (1 MSDU per MPDU guarantees every advertised window
+        // slot has dedicated reorder storage without exceeding E907 stack budget).
+        rsp[29..31].copy_from_slice(&((size << 6) | (params & 62)).to_le_bytes());
         // The AP can start transmitting even if its ACK to our response is
         // lost. Install before sending, but never rewind on a retry.
         if accept

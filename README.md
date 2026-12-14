@@ -22,8 +22,10 @@ Embassy-native Rust HAL, PAC, and chip metadata workspace for Bouffalo Lab BL616
 - **GPADC**: 16-bit oversampled blocking + async `Adc` (`GPADC_DMA` IRQ 41).
 - **USB**: High-Speed (480 Mbps) / Full-Speed FOTG210 `embassy-usb-driver` with static uncached DMA buffers (`USB` IRQ 37).
 - **Flash**: Internal SPI NOR flash (`embedded-storage` `NorFlash` / `ReadNorFlash`).
-- **TRNG**: `SEC_ENG` hardware TRNG (`rand_core::RngCore` + `CryptoRng`).
+- **TRNG & Crypto (`crypto`)**: `SEC_ENG` hardware TRNG (`rand_core::RngCore` + `CryptoRng`), SHA-1/SHA-256 + PBKDF2-HMAC-SHA1, and AES-128-CCM DMA offload.
 - **Timer & Watchdog**: `TIMER0` split into two 32-bit `HardwareTimer` channels and a 16-bit key-unlocked `Watchdog`.
+- **Wi-Fi 6 (`wifi`)**: Pure-Rust 2.4 GHz driver with passive scan, STA mode (Open, WPA2-PSK, optional WPA3-SAE Group 19 + PMF/BIP-CMAC-128 via `wifi-wpa3`), SoftAP mode (Open & WPA2-PSK), HT20 & HE20 (1SS MCS 0–9, LDPC, 0.8 µs GI, adaptive MCS, TX A-MPDU/A-MSDU, 24-slot RX Block Ack), `embassy-net` driver, channel rediscovery, and DTIM-aware MAC idle.
+- **IEEE 802.15.4 (`m154`)**: Pure-Rust 2.4 GHz 802.15.4 radio with hardware auto-ACK, extended-address filtering, shared `rf::RadioLease` coexistence arbiter, and optional `openthread-driver` `Radio` implementation.
 
 ## Quick Start (BL618)
 

@@ -10,6 +10,15 @@ use crate::wifi_wpa2::{
 
 /// Maximum number of concurrently associated SoftAP stations.
 pub const MAX_STATIONS: usize = 4;
+/// Expire incomplete authentication/handshake entries after 10 seconds.
+const HANDSHAKE_TIMEOUT_US: u64 = 10_000_000;
+/// Expire silent authorized stations after 5 minutes of inactivity.
+const IDLE_TIMEOUT_US: u64 = 300_000_000;
+/// Retransmit unacknowledged EAPOL-Key M1/M3 every 1 second, up to 3 retries.
+#[cfg(feature = "wifi-net")]
+const HANDSHAKE_RETRY_US: u64 = 1_000_000;
+#[cfg(feature = "wifi-net")]
+const MAX_HANDSHAKE_RETRIES: u8 = 3;
 
 /// Configuration for starting a SoftAP BSS.
 #[derive(Clone, Copy)]
@@ -33,11 +42,16 @@ enum StationState {
     WaitM2 {
         anonce: [u8; 32],
         replay: u64,
+        last_tx_us: u64,
+        retries: u8,
     },
     #[cfg(feature = "wifi-net")]
     WaitM4 {
+        anonce: [u8; 32],
         ptk: Ptk,
         replay: u64,
+        last_tx_us: u64,
+        retries: u8,
     },
     Authorized {
         #[cfg(feature = "wifi-net")]
@@ -48,6 +62,7 @@ enum StationState {
 struct Station {
     mac: [u8; 6],
     aid: u16,
+    last_seen_us: u64,
     state: StationState,
 }
 
@@ -56,6 +71,7 @@ impl Station {
         Self {
             mac: [0; 6],
             aid,
+            last_seen_us: 0,
             state: StationState::Idle,
         }
     }
@@ -215,16 +231,86 @@ impl SoftAp {
         pos
     }
 
-    fn find_or_alloc_station(&mut self, mac: [u8; 6]) -> Option<usize> {
+    /// Reclaim stations that abandoned authentication/handshake or went silent.
+    pub fn expire_stations(&mut self, now_us: u64) {
+        for s in &mut self.stations {
+            let timeout = match s.state {
+                StationState::Idle => continue,
+                StationState::Authorized { .. } => IDLE_TIMEOUT_US,
+                _ => HANDSHAKE_TIMEOUT_US,
+            };
+            if now_us.wrapping_sub(s.last_seen_us) >= timeout {
+                s.state = StationState::Idle;
+            }
+        }
+    }
+
+    /// Retransmit one pending EAPOL-Key M1 or M3 if its retry interval elapsed,
+    /// returning the station to `Idle` once `MAX_HANDSHAKE_RETRIES` are exhausted.
+    #[cfg(feature = "wifi-net")]
+    pub fn poll_handshake_retransmit(&mut self, now_us: u64, tx_mpdu: &mut [u8]) -> Option<usize> {
+        for idx in 0..MAX_STATIONS {
+            let mac = self.stations[idx].mac;
+            match self.stations[idx].state {
+                StationState::WaitM2 {
+                    anonce,
+                    replay,
+                    last_tx_us,
+                    retries,
+                } if now_us.wrapping_sub(last_tx_us) >= HANDSHAKE_RETRY_US => {
+                    if retries >= MAX_HANDSHAKE_RETRIES {
+                        self.stations[idx].state = StationState::Idle;
+                        continue;
+                    }
+                    let next_replay = replay + 1;
+                    self.stations[idx].state = StationState::WaitM2 {
+                        anonce,
+                        replay: next_replay,
+                        last_tx_us: now_us,
+                        retries: retries + 1,
+                    };
+                    return Some(self.build_eapol_m1(&mac, next_replay, &anonce, tx_mpdu));
+                }
+                StationState::WaitM4 {
+                    anonce,
+                    ptk,
+                    replay,
+                    last_tx_us,
+                    retries,
+                } if now_us.wrapping_sub(last_tx_us) >= HANDSHAKE_RETRY_US => {
+                    if retries >= MAX_HANDSHAKE_RETRIES {
+                        self.stations[idx].state = StationState::Idle;
+                        continue;
+                    }
+                    let next_replay = replay + 1;
+                    self.stations[idx].state = StationState::WaitM4 {
+                        anonce,
+                        ptk,
+                        replay: next_replay,
+                        last_tx_us: now_us,
+                        retries: retries + 1,
+                    };
+                    return Some(self.build_eapol_m3(&mac, &ptk, &anonce, next_replay, tx_mpdu));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn find_or_alloc_station(&mut self, mac: [u8; 6], now_us: u64) -> Option<usize> {
+        self.expire_stations(now_us);
         if let Some(i) = self
             .stations
             .iter()
             .position(|s| s.is_active() && s.mac == mac)
         {
+            self.stations[i].last_seen_us = now_us;
             return Some(i);
         }
         let slot = self.stations.iter().position(|s| !s.is_active())?;
         self.stations[slot].mac = mac;
+        self.stations[slot].last_seen_us = now_us;
         Some(slot)
     }
 
@@ -279,7 +365,7 @@ impl SoftAp {
                 if algo != 0 || seq != 1 {
                     return SoftApEvent::None;
                 }
-                let Some(idx) = self.find_or_alloc_station(sa) else {
+                let Some(idx) = self.find_or_alloc_station(sa, tsf_us) else {
                     return SoftApEvent::None;
                 };
                 self.stations[idx].state = StationState::Authenticated;
@@ -299,6 +385,7 @@ impl SoftAp {
                 let Some(idx) = self.find_station(&sa) else {
                     return SoftApEvent::None;
                 };
+                self.stations[idx].last_seen_us = tsf_us;
                 let aid = self.stations[idx].aid;
                 tx_mgmt[0..30].fill(0);
                 tx_mgmt[0] = 0x10; // Assoc Resp
@@ -321,7 +408,12 @@ impl SoftAp {
                 if self.pmk.is_some() {
                     let anonce = self.next_anonce(tsf_us, &sa);
                     let replay = 1u64;
-                    self.stations[idx].state = StationState::WaitM2 { anonce, replay };
+                    self.stations[idx].state = StationState::WaitM2 {
+                        anonce,
+                        replay,
+                        last_tx_us: tsf_us,
+                        retries: 0,
+                    };
                     let m1_len = self.build_eapol_m1(&sa, replay, &anonce, tx_second);
                     return SoftApEvent::TxMgmtPair(pos, m1_len);
                 }
@@ -361,7 +453,8 @@ impl SoftAp {
                     if llc.len() >= 8 + 99
                         && llc[0..8] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]
                     {
-                        return self.handle_eapol(idx, &sa, &llc[8..], tx_mgmt);
+                        self.stations[idx].last_seen_us = tsf_us;
+                        return self.handle_eapol(idx, &sa, &llc[8..], tsf_us, tx_mgmt);
                     }
                     return SoftApEvent::None;
                 }
@@ -419,6 +512,7 @@ impl SoftAp {
                 rx_eth[0..6].copy_from_slice(dst_eth);
                 rx_eth[6..12].copy_from_slice(&sa);
                 rx_eth[12..eth_len].copy_from_slice(&llc[6..]);
+                self.stations[idx].last_seen_us = tsf_us;
                 SoftApEvent::RxEthernet(eth_len)
             }
             _ => SoftApEvent::None,
@@ -481,11 +575,54 @@ impl SoftAp {
     }
 
     #[cfg(feature = "wifi-net")]
+    fn build_eapol_m3(
+        &mut self,
+        dst: &[u8; 6],
+        ptk: &Ptk,
+        anonce: &[u8; 32],
+        replay: u64,
+        out: &mut [u8],
+    ) -> usize {
+        let rsn = build_rsn_ie(CIPHER_CCMP);
+        // Plain key data: RSN IE (22B) + GTK KDE (24B) + 2B padding (0xDD, 0x00) = 48B (multiple of 8)
+        let mut kd_plain = [0u8; 48];
+        kd_plain[0..22].copy_from_slice(&rsn);
+        kd_plain[22] = 0xDD;
+        kd_plain[23] = 22;
+        kd_plain[24..28].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x01]);
+        kd_plain[28] = 1; // Key ID 1
+        kd_plain[29] = 0;
+        kd_plain[30..46].copy_from_slice(&self.gtk);
+        kd_plain[46] = 0xDD;
+        kd_plain[47] = 0x00;
+
+        let mut kd_wrapped = [0u8; 56];
+        let wlen = aes_key_wrap(&ptk.kek, &kd_plain, &mut kd_wrapped).unwrap();
+
+        let mut ep = [0u8; 4 + 95 + 56];
+        ep[0] = 2;
+        ep[1] = 3;
+        ep[2..4].copy_from_slice(&((95 + wlen) as u16).to_be_bytes());
+        ep[4] = 2;
+        // Ver=2 | Pairwise | Install | Ack | MIC | Secure | EncryptedKeyData = 0x13CA
+        ep[5..7].copy_from_slice(&0x13CAu16.to_be_bytes());
+        ep[7..9].copy_from_slice(&16u16.to_be_bytes());
+        ep[9..17].copy_from_slice(&replay.to_be_bytes());
+        ep[17..49].copy_from_slice(anonce);
+        ep[97..99].copy_from_slice(&(wlen as u16).to_be_bytes());
+        ep[99..99 + wlen].copy_from_slice(&kd_wrapped[..wlen]);
+        let mic = eapol_key_mic(&ptk.kck, &ep[..99 + wlen]);
+        ep[81..97].copy_from_slice(&mic);
+        self.build_eapol_mpdu(dst, &ep[..99 + wlen], out)
+    }
+
+    #[cfg(feature = "wifi-net")]
     fn handle_eapol(
         &mut self,
         idx: usize,
         sta_mac: &[u8; 6],
         eapol: &[u8],
+        now_us: u64,
         tx_mgmt: &mut [u8],
     ) -> SoftApEvent {
         if eapol.len() < 99 || eapol[1] != 3 || eapol[4] != 2 {
@@ -499,7 +636,7 @@ impl SoftAp {
         };
 
         match self.stations[idx].state {
-            StationState::WaitM2 { anonce, replay } if rx_replay == replay => {
+            StationState::WaitM2 { anonce, replay, .. } if rx_replay == replay => {
                 // M2: Pairwise (0x0008) | MIC (0x0100), Ack (0x0080) == 0
                 if (key_info & 0x0188) != 0x0108 {
                     return SoftApEvent::None;
@@ -511,47 +648,18 @@ impl SoftAp {
                     return SoftApEvent::None;
                 }
 
-                // Build M3 with RSN IE + GTK KDE wrapped via RFC 3394 AES Key Wrap.
-                let rsn = build_rsn_ie(CIPHER_CCMP);
-                // Plain key data: RSN IE (22B) + GTK KDE (24B) + 2B padding (0xDD, 0x00) = 48B (multiple of 8)
-                let mut kd_plain = [0u8; 48];
-                kd_plain[0..22].copy_from_slice(&rsn);
-                kd_plain[22] = 0xDD;
-                kd_plain[23] = 22;
-                kd_plain[24..28].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x01]);
-                kd_plain[28] = 1; // Key ID 1
-                kd_plain[29] = 0;
-                kd_plain[30..46].copy_from_slice(&self.gtk);
-                kd_plain[46] = 0xDD;
-                kd_plain[47] = 0x00;
-
-                let mut kd_wrapped = [0u8; 56];
-                let wlen = aes_key_wrap(&ptk.kek, &kd_plain, &mut kd_wrapped).unwrap();
-
                 let next_replay = replay + 1;
-                let mut ep = [0u8; 4 + 95 + 56];
-                ep[0] = 2;
-                ep[1] = 3;
-                ep[2..4].copy_from_slice(&((95 + wlen) as u16).to_be_bytes());
-                ep[4] = 2;
-                // Ver=2 | Pairwise | Install | Ack | MIC | Secure | EncryptedKeyData = 0x13CA
-                ep[5..7].copy_from_slice(&0x13CAu16.to_be_bytes());
-                ep[7..9].copy_from_slice(&16u16.to_be_bytes());
-                ep[9..17].copy_from_slice(&next_replay.to_be_bytes());
-                ep[17..49].copy_from_slice(&anonce);
-                ep[97..99].copy_from_slice(&(wlen as u16).to_be_bytes());
-                ep[99..99 + wlen].copy_from_slice(&kd_wrapped[..wlen]);
-                let mic = eapol_key_mic(&ptk.kck, &ep[..99 + wlen]);
-                ep[81..97].copy_from_slice(&mic);
-
+                let m3_len = self.build_eapol_m3(sta_mac, &ptk, &anonce, next_replay, tx_mgmt);
                 self.stations[idx].state = StationState::WaitM4 {
+                    anonce,
                     ptk,
                     replay: next_replay,
+                    last_tx_us: now_us,
+                    retries: 0,
                 };
-                let m3_len = self.build_eapol_mpdu(sta_mac, &ep[..99 + wlen], tx_mgmt);
                 SoftApEvent::TxMgmt(m3_len)
             }
-            StationState::WaitM4 { ptk, replay } if rx_replay == replay => {
+            StationState::WaitM4 { ptk, replay, .. } if rx_replay == replay => {
                 // M4: Pairwise | MIC | Secure
                 if (key_info & 0x0388) != 0x0308 || !verify_eapol_key_mic(&ptk.kck, eapol) {
                     return SoftApEvent::None;
@@ -648,12 +756,19 @@ impl Wifi<'_> {
         rx_eth: &mut [u8],
     ) -> Result<Option<usize>, Error> {
         let now = mtime_now_us();
+        ap.expire_stations(now);
         let interval_us = u64::from(ap.beacon_interval_tu) * 1024;
         if now.wrapping_sub(ap.last_beacon_us) >= interval_us {
             ap.last_beacon_us = now;
             let mut beacon = [0u8; 160];
             let len = ap.build_beacon_or_probe_resp(0x80, &[0xFF; 6], now, &mut beacon);
             let _ = self.send_raw_80211(&beacon[..len], RATE_1M_DSSS);
+        }
+
+        let mut tx1 = [0u8; 256];
+        #[cfg(feature = "wifi-net")]
+        if let Some(n) = ap.poll_handshake_retransmit(now, &mut tx1) {
+            let _ = self.send_raw_80211(&tx1[..n], RATE_1M_DSSS);
         }
 
         let mut rx_buf = [0u8; 1600];
@@ -663,17 +778,17 @@ impl Wifi<'_> {
         if copied < frmlen || copied < 28 {
             return Ok(None);
         }
-        let mut tx1 = [0u8; 256];
         let mut tx2 = [0u8; 256];
         match ap.handle_rx_frame(&rx_buf[..copied - 4], now, &mut tx1, &mut tx2, rx_eth) {
             SoftApEvent::None => Ok(None),
             SoftApEvent::TxMgmt(n) => {
-                let _ = self.send_raw_80211(&tx1[..n], RATE_1M_DSSS);
+                self.send_raw_80211(&tx1[..n], RATE_1M_DSSS)?;
                 Ok(None)
             }
             SoftApEvent::TxMgmtPair(n1, n2) => {
-                let _ = self.send_raw_80211(&tx1[..n1], RATE_1M_DSSS);
-                let _ = self.send_raw_80211(&tx2[..n2], RATE_1M_DSSS);
+                if self.send_raw_80211(&tx1[..n1], RATE_1M_DSSS)? {
+                    let _ = self.send_raw_80211(&tx2[..n2], RATE_1M_DSSS);
+                }
                 Ok(None)
             }
             SoftApEvent::RxEthernet(n) => Ok(Some(n)),
@@ -852,5 +967,71 @@ mod tests {
             .expect("decrypt AP->STA");
         assert!(sta_ccmp.release(pn).is_some());
         assert_eq!(&plain[6..12], &[0x08, 0x00, 0xCA, 0xFE, 0xBA, 0xBE]);
+    }
+
+    #[test]
+    fn softap_retransmits_m1_and_reclaims_abandoned_and_idle_stations() {
+        let bssid = [0x02, 0xB6, 0x16, 0x11, 0x22, 0x33];
+        let cfg = SoftApConfig {
+            ssid: b"BL618-Test",
+            channel: 6,
+            beacon_interval_tu: 100,
+            passphrase: Some(b"testpassphrase123"),
+        };
+        let mut ap = SoftAp::new(bssid, &cfg, [0x55; 16]).unwrap();
+        let mut tx1 = [0u8; 256];
+        let mut tx2 = [0u8; 256];
+        let mut rx_eth = [0u8; 1536];
+
+        // Fill all 4 slots with stations that stop after Auth.
+        for i in 0u8..4 {
+            let sta = [0x02, 0, 0, 0, 0, i + 1];
+            let mut auth = [0u8; 30];
+            auth[0] = 0xB0;
+            auth[4..10].copy_from_slice(&bssid);
+            auth[10..16].copy_from_slice(&sta);
+            auth[16..22].copy_from_slice(&bssid);
+            auth[26..28].copy_from_slice(&1u16.to_le_bytes());
+            assert_eq!(
+                ap.handle_rx_frame(&auth, 1_000, &mut tx1, &mut tx2, &mut rx_eth),
+                SoftApEvent::TxMgmt(30)
+            );
+        }
+        // A 5th station is rejected while all 4 are fresh, then accepted after HANDSHAKE_TIMEOUT_US.
+        let sta5 = [0x02, 0, 0, 0, 0, 5];
+        let mut auth5 = [0u8; 30];
+        auth5[0] = 0xB0;
+        auth5[4..10].copy_from_slice(&bssid);
+        auth5[10..16].copy_from_slice(&sta5);
+        auth5[16..22].copy_from_slice(&bssid);
+        auth5[26..28].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            ap.handle_rx_frame(&auth5, 2_000, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::None
+        );
+        let t_expire = 1_000 + HANDSHAKE_TIMEOUT_US;
+        assert_eq!(
+            ap.handle_rx_frame(&auth5, t_expire, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::TxMgmt(30)
+        );
+
+        // Assoc puts sta5 in WaitM2; verify 3 bounded M1 retransmissions then Idle.
+        let mut assoc5 = [0u8; 32];
+        assoc5[0] = 0x00;
+        assoc5[4..10].copy_from_slice(&bssid);
+        assoc5[10..16].copy_from_slice(&sta5);
+        assoc5[16..22].copy_from_slice(&bssid);
+        assert!(matches!(
+            ap.handle_rx_frame(&assoc5, t_expire + 1_000, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::TxMgmtPair(_, _)
+        ));
+        for r in 1..=u64::from(MAX_HANDSHAKE_RETRIES) {
+            let t = t_expire + 1_000 + r * HANDSHAKE_RETRY_US;
+            assert!(ap.poll_handshake_retransmit(t, &mut tx1).is_some());
+        }
+        // Next tick exhausts retries and returns station to Idle.
+        let t_done = t_expire + 1_000 + (u64::from(MAX_HANDSHAKE_RETRIES) + 1) * HANDSHAKE_RETRY_US;
+        assert!(ap.poll_handshake_retransmit(t_done, &mut tx1).is_none());
+        assert!(ap.find_station(&sta5).is_none());
     }
 }

@@ -2271,11 +2271,7 @@ impl<'d> Wifi<'d> {
         if !self.ingress_pending() {
             return None;
         }
-        #[cfg(feature = "wifi-ht")]
-        const RX_MPDU_LEN: usize = amsdu::RX_MPDU;
-        #[cfg(not(feature = "wifi-ht"))]
-        const RX_MPDU_LEN: usize = 1600;
-        let mut storage = AlignedFrame([0u8; RX_MPDU_LEN]);
+        let mut storage = AlignedFrame([0u8; 1600]);
         let mpdu = &mut storage.0;
         let (copied, frmlen, _, _format, status) = self.poll_mpdu(mpdu)?;
         #[cfg(not(feature = "wifi-ht"))]
