@@ -212,6 +212,22 @@ pub struct SaeSession {
     send_confirm: u16,
 }
 
+impl Drop for SaeSession {
+    fn drop(&mut self) {
+        use p256::elliptic_curve::zeroize::Zeroize;
+        self.pwe = ProjectivePoint::IDENTITY;
+        self.own_scalar.zeroize();
+        self.rand = NonZeroScalar::from_repr(p256::FieldBytes::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1,
+        ]))
+        .unwrap();
+        scrub_bytes(&mut self.own_commit.scalar);
+        scrub_bytes(&mut self.own_commit.element_x);
+        scrub_bytes(&mut self.own_commit.element_y);
+    }
+}
+
 impl SaeSession {
     /// Start a new SAE session from a PWE and two 32-byte random seeds (from TRNG).
     pub fn new(

@@ -218,7 +218,8 @@ impl Write for SliceWriter<'_> {
 struct ControllerConfig {
     public_addr: BdAddr,
     random_addr: Option<BdAddr>,
-    own_addr_type: AddrType,
+    adv_own_addr_type: AddrType,
+    scan_own_addr_type: AddrType,
     adv_connectable: bool,
     adv_interval_ms: u32,
     adv_channels: AdvChannels,
@@ -238,7 +239,8 @@ impl ControllerConfig {
         Self {
             public_addr,
             random_addr: None,
-            own_addr_type: AddrType::Public,
+            adv_own_addr_type: AddrType::Public,
+            scan_own_addr_type: AddrType::Public,
             adv_connectable: true,
             adv_interval_ms: 50,
             adv_channels: AdvChannels::ALL,
@@ -254,10 +256,10 @@ impl ControllerConfig {
         }
     }
 
-    fn active_addr(&self) -> BdAddr {
-        match self.own_addr_type {
-            AddrType::Public => self.public_addr,
-            AddrType::Random => self.random_addr.unwrap_or(self.public_addr),
+    fn active_addr(&self, addr_type: AddrType) -> Option<BdAddr> {
+        match addr_type {
+            AddrType::Public => Some(self.public_addr),
+            AddrType::Random => self.random_addr,
         }
     }
 
@@ -267,7 +269,8 @@ impl ControllerConfig {
         self.scan_type = ScanType::Passive;
         self.adv_data_len = 0;
         self.scan_rsp_len = 0;
-        self.own_addr_type = AddrType::Public;
+        self.adv_own_addr_type = AddrType::Public;
+        self.scan_own_addr_type = AddrType::Public;
     }
 }
 
@@ -399,63 +402,76 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
 
             // 1. Service advertising if due.
             if self.cfg.advertising && now >= next_adv {
-                self.ble.set_bd_addr(self.cfg.active_addr());
-                let connect_req = if self.cfg.adv_connectable {
-                    self.ble
-                        .advertise_connectable_once_async(
-                            self.cfg.own_addr_type,
-                            &self.cfg.adv_data[..self.cfg.adv_data_len],
-                            &self.cfg.scan_rsp[..self.cfg.scan_rsp_len],
-                            self.cfg.adv_channels,
-                        )
-                        .await
-                        .ok()
-                        .flatten()
+                if let Some(addr) = self.cfg.active_addr(self.cfg.adv_own_addr_type) {
+                    self.ble.set_bd_addr(addr);
+                    let connect_req = if self.cfg.adv_connectable {
+                        self.ble
+                            .advertise_connectable_once_async(
+                                self.cfg.adv_own_addr_type,
+                                &self.cfg.adv_data[..self.cfg.adv_data_len],
+                                &self.cfg.scan_rsp[..self.cfg.scan_rsp_len],
+                                self.cfg.adv_channels,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        let _ = self
+                            .ble
+                            .advertise_once_async(
+                                self.cfg.adv_own_addr_type,
+                                &self.cfg.adv_data[..self.cfg.adv_data_len],
+                                self.cfg.adv_channels,
+                            )
+                            .await;
+                        None
+                    };
+
+                    next_adv = Instant::now()
+                        + Duration::from_millis(u64::from(self.cfg.adv_interval_ms.clamp(20, 500)));
+
+                    if let Some(req) = connect_req {
+                        self.cfg.advertising = false;
+                        self.run_connection(req).await;
+                        let after = Instant::now();
+                        next_adv = after;
+                        next_scan = after;
+                        continue;
+                    }
                 } else {
-                    let _ = self
-                        .ble
-                        .advertise_once_async(
-                            self.cfg.own_addr_type,
-                            &self.cfg.adv_data[..self.cfg.adv_data_len],
-                            self.cfg.adv_channels,
-                        )
-                        .await;
-                    None
-                };
-
-                next_adv = Instant::now()
-                    + Duration::from_millis(u64::from(self.cfg.adv_interval_ms.clamp(20, 500)));
-
-                if let Some(req) = connect_req {
                     self.cfg.advertising = false;
-                    self.run_connection(req).await;
-                    let after = Instant::now();
-                    next_adv = after;
-                    next_scan = after;
-                    continue;
                 }
             }
 
             // 2. Service passive/active scanning if due.
             if self.cfg.scanning && Instant::now() >= next_scan {
-                self.ble.set_bd_addr(self.cfg.active_addr());
-                let mut reports = [const { HciFrame::empty(PacketKind::Event) }; 8];
-                let mut report_count = 0usize;
-                let win_ms = self.cfg.scan_window_ms.clamp(5, 50);
-                let _ = self
-                    .ble
-                    .scan_async(self.cfg.scan_type, self.cfg.own_addr_type, win_ms, |pkt| {
-                        if report_count < reports.len() {
-                            reports[report_count] = encode_le_adv_report(pkt);
-                            report_count += 1;
-                        }
-                    })
-                    .await;
-                for frame in reports.into_iter().take(report_count) {
-                    self.state.to_host.send(frame).await;
+                if let Some(addr) = self.cfg.active_addr(self.cfg.scan_own_addr_type) {
+                    self.ble.set_bd_addr(addr);
+                    let mut reports = [const { HciFrame::empty(PacketKind::Event) }; 8];
+                    let mut report_count = 0usize;
+                    let win_ms = self.cfg.scan_window_ms.clamp(5, 50);
+                    let _ = self
+                        .ble
+                        .scan_async(
+                            self.cfg.scan_type,
+                            self.cfg.scan_own_addr_type,
+                            win_ms,
+                            |pkt| {
+                                if report_count < reports.len() {
+                                    reports[report_count] = encode_le_adv_report(pkt);
+                                    report_count += 1;
+                                }
+                            },
+                        )
+                        .await;
+                    for frame in reports.into_iter().take(report_count) {
+                        self.state.to_host.send(frame).await;
+                    }
+                    next_scan = Instant::now()
+                        + Duration::from_millis(u64::from(self.cfg.scan_interval_ms.clamp(20, 500)));
+                } else {
+                    self.cfg.scanning = false;
                 }
-                next_scan = Instant::now()
-                    + Duration::from_millis(u64::from(self.cfg.scan_interval_ms.clamp(20, 500)));
             }
 
             // 3. Sleep cooperatively until the next scheduled radio activity or host command.
@@ -851,7 +867,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                 let ch_map = params[13];
                 cfg.adv_interval_ms = ((u32::from(intv_min) * 5) / 8).clamp(20, 500);
                 cfg.adv_connectable = adv_type == 0x00;
-                cfg.own_addr_type = if own_type == 0x01 {
+                cfg.adv_own_addr_type = if own_type == 0x01 {
                     AddrType::Random
                 } else {
                     AddrType::Public
@@ -888,26 +904,40 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
             }
             // LE_Set_Advertising_Enable
             0x200A if !params.is_empty() => {
-                cfg.advertising = params[0] != 0;
-                state
-                    .to_host
-                    .send(encode_cmd_complete(opcode, &[0x00]))
-                    .await;
+                let enable = params[0] != 0;
+                if enable && cfg.active_addr(cfg.adv_own_addr_type).is_none() {
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x12]))
+                        .await;
+                } else {
+                    cfg.advertising = enable;
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x00]))
+                        .await;
+                }
             }
             // LE_Set_Scan_Parameters
             0x200B if params.len() == 7 => {
-                let scan_type = params[0];
+                let scan_type = match params[0] {
+                    0x00 => ScanType::Passive,
+                    0x01 => ScanType::Active,
+                    _ => {
+                        state
+                            .to_host
+                            .send(encode_cmd_complete(opcode, &[0x12]))
+                            .await;
+                        return false;
+                    }
+                };
                 let interval = u16::from_le_bytes([params[1], params[2]]);
                 let window = u16::from_le_bytes([params[3], params[4]]);
                 let own_type = params[5];
-                cfg.scan_type = if scan_type == 0x01 {
-                    ScanType::Active
-                } else {
-                    ScanType::Passive
-                };
+                cfg.scan_type = scan_type;
                 cfg.scan_interval_ms = ((u32::from(interval) * 5) / 8).clamp(20, 500);
                 cfg.scan_window_ms = ((u32::from(window) * 5) / 8).clamp(5, 50) as u16;
-                cfg.own_addr_type = if own_type == 0x01 {
+                cfg.scan_own_addr_type = if own_type == 0x01 {
                     AddrType::Random
                 } else {
                     AddrType::Public
@@ -919,11 +949,19 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
             }
             // LE_Set_Scan_Enable
             0x200C if params.len() >= 2 => {
-                cfg.scanning = params[0] != 0;
-                state
-                    .to_host
-                    .send(encode_cmd_complete(opcode, &[0x00]))
-                    .await;
+                let enable = params[0] != 0;
+                if enable && cfg.active_addr(cfg.scan_own_addr_type).is_none() {
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x12]))
+                        .await;
+                } else {
+                    cfg.scanning = enable;
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x00]))
+                        .await;
+                }
             }
             // LE_Read_Filter_Accept_List_Size
             0x200F => {

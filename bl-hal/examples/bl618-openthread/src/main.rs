@@ -105,7 +105,7 @@ async fn openthread_task(p: bl_hal::Peripherals) {
     let mut beacon_req = [0x03, 0x08, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0x00, 0x00];
     let mut tx_info = PsduTxInfo::new();
     let mut ack_buf = [0u8; 127];
-    let tx_ok = radio
+    let tx_res = radio
         .transmit(
             &mut beacon_req,
             &mut tx_info,
@@ -114,10 +114,10 @@ async fn openthread_task(p: bl_hal::Peripherals) {
             Some(-75),
             &mut ack_buf,
         )
-        .await
-        .is_ok();
+        .await;
+    let tx_ok = tx_res.is_ok();
     line.clear();
-    let _ = writeln!(line, "Beacon Request TX on ch=15: ok={tx_ok}\r");
+    let _ = writeln!(line, "Beacon Request TX on ch=15: {tx_res:?}\r");
     let _ = console.write_all(line.as_bytes()).await;
 
     // 3. Listen for 1.5 s via openthread_driver::Radio::next_event.
@@ -143,10 +143,11 @@ async fn openthread_task(p: bl_hal::Peripherals) {
 
     radio.set_sleep().await.expect("set_sleep failed");
 
+    let verdict = if tx_ok { "PASS" } else { "FAIL" };
     line.clear();
     let _ = writeln!(
         line,
-        "=== OPENTHREAD RADIO CHECK: PASS (tx_ok={tx_ok} rx_frames={rx_count}) ===\r"
+        "=== OPENTHREAD RADIO CHECK: {verdict} (tx_ok={tx_ok} rx_frames={rx_count}) ===\r"
     );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;

@@ -25,7 +25,20 @@ const HANDSHAKE_RETRY_US: u64 = 1_000_000;
 #[cfg(feature = "wifi-net")]
 const MAX_HANDSHAKE_RETRIES: u8 = 3;
 
+/// Independent TRNG-sourced secrets for a [`SoftAp`] BSS.
+///
+/// `secret` must never be derived from `gtk` (which is distributed to all authorized clients).
+pub struct SoftApEntropy {
+    /// Group Temporal Key (distributed in EAPOL-Key M3).
+    pub gtk: [u8; 16],
+    /// Integrity Group Temporal Key for PMF/WPA3 (independent of `gtk`).
+    pub igtk: [u8; 16],
+    /// Private AP-only key used to derive ANonces and SAE ephemeral scalars (never shared).
+    pub secret: [u8; 32],
+}
+
 /// Security mode for a SoftAP BSS.
+#[non_exhaustive]
 #[derive(Clone, Copy)]
 pub enum SoftApSecurity<'a> {
     /// Open (unencrypted) network.
@@ -54,6 +67,38 @@ pub struct SoftApConfig<'a> {
     pub security: SoftApSecurity<'a>,
 }
 
+/// Authenticated AKM state carried from Authentication through the 4-way handshake.
+#[cfg(feature = "wifi-net")]
+enum StationAkm {
+    Psk,
+    #[cfg(feature = "wifi-wpa3")]
+    Sae {
+        pmk: crate::crypto::SecretBuf<32>,
+        pmkid: [u8; 16],
+    },
+}
+
+#[cfg(feature = "wifi-net")]
+impl StationAkm {
+    #[cfg(feature = "wifi-wpa3")]
+    fn is_sae(&self) -> bool {
+        matches!(self, Self::Sae { .. })
+    }
+
+    #[cfg(not(feature = "wifi-wpa3"))]
+    fn is_sae(&self) -> bool {
+        false
+    }
+
+    fn pmkid(&self) -> Option<[u8; 16]> {
+        match self {
+            Self::Psk => None,
+            #[cfg(feature = "wifi-wpa3")]
+            Self::Sae { pmkid, .. } => Some(*pmkid),
+        }
+    }
+}
+
 /// Security state of a single SoftAP client.
 #[allow(clippy::large_enum_variant)]
 enum StationState {
@@ -63,17 +108,15 @@ enum StationState {
         sae: SaeSession,
         peer_commit: SaeCommit,
         keys: SaeKeys,
-        sae_h2e: bool,
     },
     Authenticated {
-        #[cfg(all(feature = "wifi-net", feature = "wifi-wpa3"))]
-        sae_auth: Option<(crate::crypto::SecretBuf<32>, [u8; 16], bool)>,
+        #[cfg(feature = "wifi-net")]
+        akm: Option<StationAkm>,
     },
     #[cfg(feature = "wifi-net")]
     WaitM2 {
         anonce: [u8; 32],
-        #[cfg(feature = "wifi-wpa3")]
-        sae_auth: Option<(crate::crypto::SecretBuf<32>, [u8; 16], bool)>,
+        akm: StationAkm,
         replay: u64,
         last_tx_us: u64,
         retries: u8,
@@ -82,8 +125,7 @@ enum StationState {
     WaitM4 {
         anonce: [u8; 32],
         ptk: Ptk,
-        #[cfg(feature = "wifi-wpa3")]
-        sae_h2e: Option<bool>,
+        is_sae: bool,
         replay: u64,
         last_tx_us: u64,
         retries: u8,
@@ -91,6 +133,8 @@ enum StationState {
     Authorized {
         #[cfg(feature = "wifi-net")]
         ccmp: Option<CcmpSession>,
+        #[cfg(feature = "wifi-net")]
+        pmf: bool,
     },
 }
 
@@ -128,6 +172,16 @@ pub enum SoftApEvent {
     RxEthernet(usize),
 }
 
+#[cfg(all(feature = "wifi-net", feature = "wifi-wpa3"))]
+struct SecretPoint(p256::AffinePoint);
+
+#[cfg(all(feature = "wifi-net", feature = "wifi-wpa3"))]
+impl Drop for SecretPoint {
+    fn drop(&mut self) {
+        self.0 = p256::AffinePoint::IDENTITY;
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum SoftApKeyState {
     Open,
@@ -137,7 +191,7 @@ enum SoftApKeyState {
     },
     #[cfg(all(feature = "wifi-net", feature = "wifi-wpa3"))]
     Wpa3Sae {
-        pt_h2e: p256::AffinePoint,
+        pt_h2e: SecretPoint,
         passphrase: crate::crypto::SecretBuf<64>,
         pass_len: u8,
         igtk: crate::crypto::SecretBuf<16>,
@@ -157,14 +211,16 @@ pub struct SoftAp {
     #[cfg(feature = "wifi-net")]
     gtk: crate::crypto::SecretBuf<16>,
     #[cfg(feature = "wifi-net")]
+    ap_secret: crate::crypto::SecretBuf<32>,
+    #[cfg(feature = "wifi-net")]
     nonce_counter: u64,
     stations: [Station; MAX_STATIONS],
 }
 
 impl SoftAp {
     /// Initialize SoftAP state. For WPA2-PSK, precomputes PMK; for WPA3-SAE, precomputes
-    /// the H2E Password Element (`PT`). `gtk` should come from TRNG.
-    pub fn new(bssid: [u8; 6], cfg: &SoftApConfig<'_>, gtk: [u8; 16]) -> Result<Self, Error> {
+    /// the H2E Password Element (`PT`). All fields of `entropy` should come from TRNG.
+    pub fn new(bssid: [u8; 6], cfg: &SoftApConfig<'_>, entropy: SoftApEntropy) -> Result<Self, Error> {
         if cfg.ssid.is_empty() || cfg.ssid.len() > 32 || !(1..=13).contains(&cfg.channel) {
             return Err(Error::InvalidChannel);
         }
@@ -189,25 +245,16 @@ impl SoftAp {
                     .map_err(|_| Error::ConnectFailed)?;
                 let mut pbuf = crate::crypto::SecretBuf::<64>::zeroed();
                 pbuf[..pass.len()].copy_from_slice(pass);
-                // Derive IGTK from GTK with domain separation.
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(b"BL618-IGTK");
-                h.update(gtk);
-                h.update(bssid);
-                let digest = h.finalize();
-                let mut igtk = [0u8; 16];
-                igtk.copy_from_slice(&digest[..16]);
                 SoftApKeyState::Wpa3Sae {
-                    pt_h2e,
+                    pt_h2e: SecretPoint(pt_h2e),
                     passphrase: pbuf,
                     pass_len: pass.len() as u8,
-                    igtk: crate::crypto::SecretBuf::new(igtk),
+                    igtk: crate::crypto::SecretBuf::new(entropy.igtk),
                 }
             }
         };
         #[cfg(not(feature = "wifi-net"))]
-        let _ = gtk;
+        let _ = entropy;
 
         Ok(Self {
             bssid,
@@ -219,7 +266,9 @@ impl SoftAp {
             seq: 1,
             security,
             #[cfg(feature = "wifi-net")]
-            gtk: crate::crypto::SecretBuf::new(gtk),
+            gtk: crate::crypto::SecretBuf::new(entropy.gtk),
+            #[cfg(feature = "wifi-net")]
+            ap_secret: crate::crypto::SecretBuf::new(entropy.secret),
             #[cfg(feature = "wifi-net")]
             nonce_counter: 1,
             stations: [
@@ -350,8 +399,7 @@ impl SoftAp {
                     }
                     let StationState::WaitM2 {
                         anonce,
-                        #[cfg(feature = "wifi-wpa3")]
-                        sae_auth,
+                        akm,
                         replay,
                         retries,
                         ..
@@ -360,15 +408,10 @@ impl SoftAp {
                         unreachable!();
                     };
                     let next_replay = replay + 1;
-                    #[cfg(feature = "wifi-wpa3")]
-                    let sae_pmkid = sae_auth.as_ref().map(|(_, pmkid, _)| *pmkid);
-                    #[cfg(not(feature = "wifi-wpa3"))]
-                    let sae_pmkid: Option<[u8; 16]> = None;
-                    let len = self.build_eapol_m1(&mac, next_replay, &anonce, sae_pmkid, tx_mpdu);
+                    let len = self.build_eapol_m1(&mac, next_replay, &anonce, akm.pmkid(), tx_mpdu);
                     self.stations[idx].state = StationState::WaitM2 {
                         anonce,
-                        #[cfg(feature = "wifi-wpa3")]
-                        sae_auth,
+                        akm,
                         replay: next_replay,
                         last_tx_us: now_us,
                         retries: retries + 1,
@@ -387,8 +430,7 @@ impl SoftAp {
                     let StationState::WaitM4 {
                         anonce,
                         ptk,
-                        #[cfg(feature = "wifi-wpa3")]
-                        sae_h2e,
+                        is_sae,
                         replay,
                         retries,
                         ..
@@ -397,24 +439,19 @@ impl SoftAp {
                         unreachable!();
                     };
                     let next_replay = replay + 1;
-                    #[cfg(feature = "wifi-wpa3")]
-                    let m3_sae = sae_h2e;
-                    #[cfg(not(feature = "wifi-wpa3"))]
-                    let m3_sae: Option<bool> = None;
                     let len = self.build_eapol_m3(
                         &mac,
                         &ptk,
                         &anonce,
                         next_replay,
-                        m3_sae,
+                        is_sae,
                         tx_mpdu,
                         &mut SoftCrypto,
                     );
                     self.stations[idx].state = StationState::WaitM4 {
                         anonce,
                         ptk,
-                        #[cfg(feature = "wifi-wpa3")]
-                        sae_h2e,
+                        is_sae,
                         replay: next_replay,
                         last_tx_us: now_us,
                         retries: retries + 1,
@@ -582,7 +619,7 @@ impl SoftAp {
                 let Some(idx) = self.find_station(&sa) else {
                     return SoftApEvent::None;
                 };
-                if !matches!(self.stations[idx].state, StationState::Authorized {}) {
+                if !matches!(self.stations[idx].state, StationState::Authorized { .. }) {
                     return SoftApEvent::None;
                 }
                 let dst_eth = &mpdu[16..22];
@@ -655,12 +692,23 @@ impl SoftAp {
                         return SoftApEvent::None;
                     }
                     if seq == 1 && (status == 126 || status == 0) && mpdu.len() >= 30 + 98 {
+                        // Under PMF, never let an unauthenticated Commit clobber a live Authorized station.
+                        if let Some(existing) = self.find_station(&sa)
+                            && matches!(
+                                self.stations[existing].state,
+                                StationState::Authorized { pmf: true, .. }
+                            )
+                        {
+                            return SoftApEvent::None;
+                        }
                         let Some(peer_commit) = SaeCommit::from_bytes(&mpdu[30..30 + 98]) else {
                             return SoftApEvent::None;
                         };
                         let sae_h2e = status == 126;
-                        let rand_seed = self.next_anonce(tsf_us, &sa);
-                        let mask_seed = self.next_anonce(tsf_us ^ 0xA5A5, &sa);
+                        let rand_seed =
+                            crate::crypto::SecretBuf::new(self.next_anonce(tsf_us, &sa));
+                        let mask_seed =
+                            crate::crypto::SecretBuf::new(self.next_anonce(tsf_us ^ 0xA5A5, &sa));
                         let sae = match &self.security {
                             SoftApKeyState::Wpa3Sae {
                                 pt_h2e,
@@ -670,11 +718,11 @@ impl SoftAp {
                             } => {
                                 if sae_h2e {
                                     SaeSession::from_pt(
-                                        pt_h2e,
+                                        &pt_h2e.0,
                                         &self.bssid,
                                         &sa,
-                                        rand_seed,
-                                        mask_seed,
+                                        *rand_seed,
+                                        *mask_seed,
                                         crypto,
                                     )
                                 } else {
@@ -686,7 +734,9 @@ impl SoftAp {
                                     )
                                     .ok()
                                     .flatten();
-                                    pwe.and_then(|p| SaeSession::new(p, rand_seed, mask_seed, crypto))
+                                    pwe.and_then(|p| {
+                                        SaeSession::new(p, *rand_seed, *mask_seed, crypto)
+                                    })
                                 }
                             }
                             _ => None,
@@ -705,7 +755,6 @@ impl SoftAp {
                             sae,
                             peer_commit,
                             keys,
-                            sae_h2e,
                         };
                         tx_mgmt[0..30 + 98].fill(0);
                         tx_mgmt[0] = 0xB0;
@@ -723,17 +772,25 @@ impl SoftAp {
                         let Some(idx) = self.find_station(&sa) else {
                             return SoftApEvent::None;
                         };
+                        // Check state BEFORE taking ownership so duplicate Confirms never clobber
+                        // an Authenticated, WaitM2, WaitM4, or Authorized station.
+                        if !matches!(self.stations[idx].state, StationState::SaeCommitted { .. }) {
+                            return SoftApEvent::None;
+                        }
                         let StationState::SaeCommitted {
                             mut sae,
                             peer_commit,
                             keys,
-                            sae_h2e,
                         } = core::mem::replace(&mut self.stations[idx].state, StationState::Idle)
                         else {
-                            return SoftApEvent::None;
+                            unreachable!();
                         };
-                        if !sae.verify_peer_confirm(&keys.kck, &peer_commit, &mpdu[30..30 + 34], crypto)
-                        {
+                        if !sae.verify_peer_confirm(
+                            &keys.kck,
+                            &peer_commit,
+                            &mpdu[30..30 + 34],
+                            crypto,
+                        ) {
                             return SoftApEvent::None;
                         }
                         let Some(own_confirm) = sae.build_confirm(&keys.kck, &peer_commit, crypto)
@@ -744,7 +801,7 @@ impl SoftAp {
                         let pmkid = keys.pmkid;
                         self.stations[idx].last_seen_us = tsf_us;
                         self.stations[idx].state = StationState::Authenticated {
-                            sae_auth: Some((pmk, pmkid, sae_h2e)),
+                            akm: Some(StationAkm::Sae { pmk, pmkid }),
                         };
                         tx_mgmt[0..30 + 34].fill(0);
                         tx_mgmt[0] = 0xB0;
@@ -768,8 +825,7 @@ impl SoftAp {
                     return SoftApEvent::None;
                 };
                 self.stations[idx].state = StationState::Authenticated {
-                    #[cfg(feature = "wifi-wpa3")]
-                    sae_auth: None,
+                    akm: self.is_protected_bss().then_some(StationAkm::Psk),
                 };
                 tx_mgmt[0..30].fill(0);
                 tx_mgmt[0] = 0xB0;
@@ -810,24 +866,17 @@ impl SoftAp {
                 pos += 2 + SUPPORTED_RATES_IE.len();
 
                 if self.is_protected_bss() {
-                    let StationState::Authenticated {
-                        #[cfg(feature = "wifi-wpa3")]
-                        sae_auth,
-                    } = core::mem::replace(&mut self.stations[idx].state, StationState::Idle)
+                    let StationState::Authenticated { akm: Some(akm) } =
+                        core::mem::replace(&mut self.stations[idx].state, StationState::Idle)
                     else {
-                        unreachable!();
+                        return SoftApEvent::None;
                     };
                     let anonce = self.next_anonce(tsf_us, &sa);
                     let replay = 1u64;
-                    #[cfg(feature = "wifi-wpa3")]
-                    let sae_pmkid = sae_auth.as_ref().map(|(_, pmkid, _)| *pmkid);
-                    #[cfg(not(feature = "wifi-wpa3"))]
-                    let sae_pmkid: Option<[u8; 16]> = None;
-                    let m1_len = self.build_eapol_m1(&sa, replay, &anonce, sae_pmkid, tx_second);
+                    let m1_len = self.build_eapol_m1(&sa, replay, &anonce, akm.pmkid(), tx_second);
                     self.stations[idx].state = StationState::WaitM2 {
                         anonce,
-                        #[cfg(feature = "wifi-wpa3")]
-                        sae_auth,
+                        akm,
                         replay,
                         last_tx_us: tsf_us,
                         retries: 0,
@@ -835,13 +884,23 @@ impl SoftAp {
                     return SoftApEvent::TxMgmtPair(pos, m1_len);
                 }
 
-                self.stations[idx].state = StationState::Authorized { ccmp: None };
+                self.stations[idx].state = StationState::Authorized {
+                    ccmp: None,
+                    pmf: false,
+                };
                 SoftApEvent::TxMgmt(pos)
             }
-            // Deauth / Disassoc
+            // Deauth / Disassoc (ignore unprotected frames for PMF-protected Authorized stations)
             0xC0 | 0xA0 if da == self.bssid => {
                 if let Some(idx) = self.find_station(&sa) {
-                    self.stations[idx].state = StationState::Idle;
+                    let protected = (fc1 & 0x40) != 0;
+                    if !matches!(
+                        self.stations[idx].state,
+                        StationState::Authorized { pmf: true, .. }
+                    ) || protected
+                    {
+                        self.stations[idx].state = StationState::Idle;
+                    }
                 }
                 SoftApEvent::None
             }
@@ -874,7 +933,7 @@ impl SoftAp {
 
                 let mut dec_buf = [0u8; 1600];
                 let llc: &[u8] = match &mut self.stations[idx].state {
-                    StationState::Authorized { ccmp } => {
+                    StationState::Authorized { ccmp, .. } => {
                         if let Some(session) = ccmp.as_mut() {
                             if !protected || mpdu.len() > dec_buf.len() {
                                 return SoftApEvent::None;
@@ -934,14 +993,14 @@ impl SoftAp {
         use sha1::Sha1;
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
         let mut anonce = [0u8; 32];
-        let mut m1 = <Hmac<Sha1> as Mac>::new_from_slice(&self.gtk[..]).expect("HMAC key");
+        let mut m1 = <Hmac<Sha1> as Mac>::new_from_slice(&self.ap_secret[..]).expect("HMAC key");
         m1.update(&self.bssid);
         m1.update(sta_mac);
         m1.update(&tsf_us.to_le_bytes());
         m1.update(&self.nonce_counter.to_le_bytes());
         let d1 = m1.finalize().into_bytes();
         anonce[0..20].copy_from_slice(&d1);
-        let mut m2 = <Hmac<Sha1> as Mac>::new_from_slice(&self.gtk[..]).expect("HMAC key");
+        let mut m2 = <Hmac<Sha1> as Mac>::new_from_slice(&self.ap_secret[..]).expect("HMAC key");
         m2.update(&d1);
         m2.update(&[1]);
         let d2 = m2.finalize().into_bytes();
@@ -1003,7 +1062,7 @@ impl SoftAp {
         ptk: &Ptk,
         anonce: &[u8; 32],
         replay: u64,
-        sae_h2e: Option<bool>,
+        is_sae: bool,
         out: &mut [u8],
         crypto: &mut impl CryptoBackend,
     ) -> usize {
@@ -1011,14 +1070,14 @@ impl SoftAp {
         let mut pos = 0usize;
 
         #[cfg(feature = "wifi-wpa3")]
-        if let (Some(is_h2e), SoftApKeyState::Wpa3Sae { igtk, .. }) = (sae_h2e, &self.security) {
+        if is_sae && let SoftApKeyState::Wpa3Sae { igtk, .. } = &self.security {
+            // Always echo the exact Beacon/ProbeResp RSN IE + RSNXE (even for H&P clients)
+            // so supplicants never reject M3 for Beacon/M3 RSNXE mismatch.
             let rsn = build_wpa3_rsn_ie(CIPHER_CCMP);
             kd_plain[pos..pos + rsn.len()].copy_from_slice(&rsn);
             pos += rsn.len();
-            if is_h2e {
-                kd_plain[pos..pos + 3].copy_from_slice(&[244, 1, 0x20]);
-                pos += 3;
-            }
+            kd_plain[pos..pos + 3].copy_from_slice(&[244, 1, 0x20]);
+            pos += 3;
             // GTK KDE (24B)
             kd_plain[pos] = 0xDD;
             kd_plain[pos + 1] = 22;
@@ -1050,7 +1109,7 @@ impl SoftAp {
 
         #[cfg(not(feature = "wifi-wpa3"))]
         {
-            let _ = sae_h2e;
+            let _ = is_sae;
             let rsn = build_rsn_ie(CIPHER_CCMP);
             kd_plain[pos..pos + rsn.len()].copy_from_slice(&rsn);
             pos += rsn.len();
@@ -1082,7 +1141,7 @@ impl SoftAp {
         ep[2..4].copy_from_slice(&((95 + wlen) as u16).to_be_bytes());
         ep[4] = 2;
         // Ver=0 for AKM 8 (0x13C8), Ver=2 for WPA2-PSK (0x13CA).
-        let key_info: u16 = if sae_h2e.is_some() { 0x13C8 } else { 0x13CA };
+        let key_info: u16 = if is_sae { 0x13C8 } else { 0x13CA };
         ep[5..7].copy_from_slice(&key_info.to_be_bytes());
         ep[7..9].copy_from_slice(&16u16.to_be_bytes());
         ep[9..17].copy_from_slice(&replay.to_be_bytes());
@@ -1090,7 +1149,7 @@ impl SoftAp {
         ep[97..99].copy_from_slice(&(wlen as u16).to_be_bytes());
         ep[99..99 + wlen].copy_from_slice(&kd_wrapped[..wlen]);
         #[cfg(feature = "wifi-wpa3")]
-        let mic = if sae_h2e.is_some() {
+        let mic = if is_sae {
             eapol_key_mic_cmac(&ptk.kck, &ep[..99 + wlen], crypto).expect("cmac")
         } else {
             eapol_key_mic(&ptk.kck, &ep[..99 + wlen], crypto).expect("hmac")
@@ -1120,8 +1179,7 @@ impl SoftAp {
         match self.stations[idx].state {
             StationState::WaitM2 {
                 anonce,
-                #[cfg(feature = "wifi-wpa3")]
-                ref sae_auth,
+                ref akm,
                 replay,
                 retries,
                 ..
@@ -1132,38 +1190,30 @@ impl SoftAp {
                 }
                 let mut snonce = [0u8; 32];
                 snonce.copy_from_slice(&eapol[17..49]);
+                let is_sae = akm.is_sae();
 
-                #[cfg(feature = "wifi-wpa3")]
-                let (ptk, m3_sae) = if let Some((pmk, _, is_h2e)) = sae_auth.as_ref() {
-                    let ptk = derive_ptk_sha256(pmk, &self.bssid, sta_mac, &anonce, &snonce, crypto)
-                        .expect("sha256 ptk");
-                    if !verify_eapol_key_mic_cmac(&ptk.kck, eapol, crypto) {
-                        return SoftApEvent::None;
+                let ptk = match akm {
+                    #[cfg(feature = "wifi-wpa3")]
+                    StationAkm::Sae { pmk, .. } => {
+                        let ptk =
+                            derive_ptk_sha256(pmk, &self.bssid, sta_mac, &anonce, &snonce, crypto)
+                                .expect("sha256 ptk");
+                        if !verify_eapol_key_mic_cmac(&ptk.kck, eapol, crypto) {
+                            return SoftApEvent::None;
+                        }
+                        ptk
                     }
-                    (ptk, Some(*is_h2e))
-                } else {
-                    let SoftApKeyState::Wpa2Psk { pmk } = &self.security else {
-                        return SoftApEvent::None;
-                    };
-                    let ptk = derive_ptk(pmk, &self.bssid, sta_mac, &anonce, &snonce, crypto)
-                        .expect("soft ptk");
-                    if !verify_eapol_key_mic(&ptk.kck, eapol, crypto) {
-                        return SoftApEvent::None;
+                    StationAkm::Psk => {
+                        let SoftApKeyState::Wpa2Psk { pmk } = &self.security else {
+                            return SoftApEvent::None;
+                        };
+                        let ptk = derive_ptk(pmk, &self.bssid, sta_mac, &anonce, &snonce, crypto)
+                            .expect("soft ptk");
+                        if !verify_eapol_key_mic(&ptk.kck, eapol, crypto) {
+                            return SoftApEvent::None;
+                        }
+                        ptk
                     }
-                    (ptk, None)
-                };
-
-                #[cfg(not(feature = "wifi-wpa3"))]
-                let (ptk, m3_sae) = {
-                    let SoftApKeyState::Wpa2Psk { pmk } = &self.security else {
-                        return SoftApEvent::None;
-                    };
-                    let ptk = derive_ptk(pmk, &self.bssid, sta_mac, &anonce, &snonce, crypto)
-                        .expect("soft ptk");
-                    if !verify_eapol_key_mic(&ptk.kck, eapol, crypto) {
-                        return SoftApEvent::None;
-                    }
-                    (ptk, None)
                 };
 
                 let next_replay = replay + 1;
@@ -1172,15 +1222,14 @@ impl SoftAp {
                     &ptk,
                     &anonce,
                     next_replay,
-                    m3_sae,
+                    is_sae,
                     tx_mgmt,
                     crypto,
                 );
                 self.stations[idx].state = StationState::WaitM4 {
                     anonce,
                     ptk,
-                    #[cfg(feature = "wifi-wpa3")]
-                    sae_h2e: m3_sae,
+                    is_sae,
                     replay: next_replay,
                     last_tx_us: now_us,
                     retries: 0,
@@ -1189,8 +1238,7 @@ impl SoftAp {
             }
             StationState::WaitM4 {
                 ref ptk,
-                #[cfg(feature = "wifi-wpa3")]
-                sae_h2e,
+                is_sae,
                 replay,
                 retries,
                 ..
@@ -1200,7 +1248,7 @@ impl SoftAp {
                     return SoftApEvent::None;
                 }
                 #[cfg(feature = "wifi-wpa3")]
-                let mic_ok = if sae_h2e.is_some() {
+                let mic_ok = if is_sae {
                     verify_eapol_key_mic_cmac(&ptk.kck, eapol, crypto)
                 } else {
                     verify_eapol_key_mic(&ptk.kck, eapol, crypto)
@@ -1216,6 +1264,7 @@ impl SoftAp {
                         Pairwise::Host(*tk),
                         Some((1, *self.gtk)),
                     )),
+                    pmf: is_sae,
                 };
                 SoftApEvent::None
             }
@@ -1247,6 +1296,7 @@ impl SoftAp {
             StationState::Authorized {
                 #[cfg(feature = "wifi-net")]
                 ccmp,
+                ..
             } => {
                 #[cfg(feature = "wifi-net")]
                 if let Some(session) = ccmp.as_mut() {
@@ -1387,7 +1437,16 @@ mod tests {
             beacon_interval_tu: 100,
             security: SoftApSecurity::Wpa2Psk(pass),
         };
-        let mut ap = SoftAp::new(bssid, &cfg, gtk).expect("SoftAp init");
+        let mut ap = SoftAp::new(
+            bssid,
+            &cfg,
+            SoftApEntropy {
+                gtk,
+                igtk: [0x88; 16],
+                secret: [0x42; 32],
+            },
+        )
+        .expect("SoftAp init");
 
         // 1. Beacon contains SSID, DS channel 6, and RSN IE.
         let mut beacon = [0u8; 160];
@@ -1547,7 +1606,16 @@ mod tests {
             beacon_interval_tu: 100,
             security: SoftApSecurity::Wpa2Psk(b"testpassphrase123"),
         };
-        let mut ap = SoftAp::new(bssid, &cfg, [0x55; 16]).unwrap();
+        let mut ap = SoftAp::new(
+            bssid,
+            &cfg,
+            SoftApEntropy {
+                gtk: [0x55; 16],
+                igtk: [0x66; 16],
+                secret: [0x77; 32],
+            },
+        )
+        .unwrap();
         let mut tx1 = [0u8; 256];
         let mut tx2 = [0u8; 256];
         let mut rx_eth = [0u8; 1536];
@@ -1625,7 +1693,16 @@ mod tests {
             beacon_interval_tu: 100,
             security: SoftApSecurity::Wpa3Sae(pass),
         };
-        let mut ap = SoftAp::new(bssid, &cfg, gtk).expect("WPA3 SoftAp init");
+        let mut ap = SoftAp::new(
+            bssid,
+            &cfg,
+            SoftApEntropy {
+                gtk,
+                igtk: [0xAA; 16],
+                secret: [0xBB; 32],
+            },
+        )
+        .expect("WPA3 SoftAp init");
         let mut tx1 = [0u8; 256];
         let mut tx2 = [0u8; 256];
         let mut rx_eth = [0u8; 1536];
@@ -1778,5 +1855,150 @@ mod tests {
             SoftApEvent::None
         );
         assert_eq!(ap.authorized_count(), 1);
+
+        // 6. PMF & state-machine hardening checks:
+        // Duplicate SAE Confirm, spoofed Commit, and unprotected Deauth must NOT tear down the live STA.
+        assert_eq!(
+            ap.handle_rx_frame(&confirm, 5100, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::None
+        );
+        assert_eq!(
+            ap.handle_rx_frame(&commit, 5200, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::None
+        );
+        let mut unprot_deauth = [0u8; 26];
+        unprot_deauth[0] = 0xC0;
+        unprot_deauth[4..10].copy_from_slice(&bssid);
+        unprot_deauth[10..16].copy_from_slice(&sta);
+        unprot_deauth[16..22].copy_from_slice(&bssid);
+        assert_eq!(
+            ap.handle_rx_frame(&unprot_deauth, 5300, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::None
+        );
+        assert_eq!(ap.authorized_count(), 1);
+
+        // 7. Bidirectional CCMP data still succeeds after the spoofed management frames.
+        let mut sta_ccmp = CcmpSession::new(Pairwise::Host(sta_ptk.tk), Some((1, gtk)));
+        let mut sta_data = [0u8; 256];
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0x08;
+        hdr[1] = 0x01;
+        hdr[4..10].copy_from_slice(&bssid);
+        hdr[10..16].copy_from_slice(&sta);
+        hdr[16..22].copy_from_slice(&bssid);
+        let dlen = sta_ccmp
+            .encrypt_data_mpdu(&hdr, 12, &mut sta_data, &mut SoftCrypto, |b| {
+                b[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+                b[6..12].copy_from_slice(&[0x08, 0x00, 0x12, 0x34, 0x56, 0x78]);
+            })
+            .expect("encrypt STA->AP");
+        assert_eq!(
+            ap.handle_rx_frame(&sta_data[..dlen], 6000, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::RxEthernet(18)
+        );
+        assert_eq!(&rx_eth[12..18], &[0x08, 0x00, 0x12, 0x34, 0x56, 0x78]);
+
+        // 8. Verify M3 RSNXE matches Beacon even for an H&P client (status=0).
+        let sta_hnp = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+        let pwe_hnp = derive_pwe_hnp(pass, &sta_hnp, &bssid, &mut SoftCrypto)
+            .unwrap()
+            .unwrap();
+        let mut hnp_sae = SaeSession::new(pwe_hnp, [0x33; 32], [0x44; 32], &mut SoftCrypto).unwrap();
+        let mut hnp_commit = [0u8; 30 + 98];
+        hnp_commit[0] = 0xB0;
+        hnp_commit[4..10].copy_from_slice(&bssid);
+        hnp_commit[10..16].copy_from_slice(&sta_hnp);
+        hnp_commit[16..22].copy_from_slice(&bssid);
+        hnp_commit[24..26].copy_from_slice(&3u16.to_le_bytes());
+        hnp_commit[26..28].copy_from_slice(&1u16.to_le_bytes());
+        hnp_commit[30..].copy_from_slice(&hnp_sae.own_commit().to_bytes());
+        let SoftApEvent::TxMgmt(n) =
+            ap.handle_rx_frame(&hnp_commit, 7000, &mut tx1, &mut tx2, &mut rx_eth)
+        else {
+            panic!("expected H&P Commit reply");
+        };
+        assert_eq!(u16::from_le_bytes([tx1[28], tx1[29]]), 0);
+        let ap_hnp_commit = SaeCommit::from_bytes(&tx1[30..n]).unwrap();
+        let hnp_keys = hnp_sae
+            .process_peer_commit(&ap_hnp_commit, &mut SoftCrypto)
+            .unwrap();
+        let hnp_conf_bytes = hnp_sae
+            .build_confirm(&hnp_keys.kck, &ap_hnp_commit, &mut SoftCrypto)
+            .unwrap();
+        let mut hnp_conf = [0u8; 30 + 34];
+        hnp_conf[0] = 0xB0;
+        hnp_conf[4..10].copy_from_slice(&bssid);
+        hnp_conf[10..16].copy_from_slice(&sta_hnp);
+        hnp_conf[16..22].copy_from_slice(&bssid);
+        hnp_conf[24..26].copy_from_slice(&3u16.to_le_bytes());
+        hnp_conf[26..28].copy_from_slice(&2u16.to_le_bytes());
+        hnp_conf[30..].copy_from_slice(&hnp_conf_bytes);
+        assert!(matches!(
+            ap.handle_rx_frame(&hnp_conf, 7100, &mut tx1, &mut tx2, &mut rx_eth),
+            SoftApEvent::TxMgmt(64)
+        ));
+        let mut hnp_assoc = [0u8; 32];
+        hnp_assoc[0] = 0x00;
+        hnp_assoc[4..10].copy_from_slice(&bssid);
+        hnp_assoc[10..16].copy_from_slice(&sta_hnp);
+        hnp_assoc[16..22].copy_from_slice(&bssid);
+        let SoftApEvent::TxMgmtPair(_, hnp_m1_len) =
+            ap.handle_rx_frame(&hnp_assoc, 7200, &mut tx1, &mut tx2, &mut rx_eth)
+        else {
+            panic!("expected H&P M1");
+        };
+        let hnp_m1 = &tx2[32..hnp_m1_len];
+        let mut hnp_anonce = [0u8; 32];
+        hnp_anonce.copy_from_slice(&hnp_m1[17..49]);
+        let hnp_ptk = derive_ptk_sha256(
+            &hnp_keys.pmk,
+            &bssid,
+            &sta_hnp,
+            &hnp_anonce,
+            &snonce,
+            &mut SoftCrypto,
+        )
+        .unwrap();
+        let mut hnp_m2 = [0u8; 32 + 99 + 28];
+        hnp_m2[0] = 0x08;
+        hnp_m2[1] = 0x01;
+        hnp_m2[4..10].copy_from_slice(&bssid);
+        hnp_m2[10..16].copy_from_slice(&sta_hnp);
+        hnp_m2[16..22].copy_from_slice(&bssid);
+        hnp_m2[24..32].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+        let ep2h = &mut hnp_m2[32..];
+        ep2h[0] = 2;
+        ep2h[1] = 3;
+        ep2h[2..4].copy_from_slice(&((95 + rsn.len()) as u16).to_be_bytes());
+        ep2h[4] = 2;
+        ep2h[5..7].copy_from_slice(&0x0108u16.to_be_bytes());
+        ep2h[7..9].copy_from_slice(&16u16.to_be_bytes());
+        ep2h[9..17].copy_from_slice(&hnp_m1[9..17]);
+        ep2h[17..49].copy_from_slice(&snonce);
+        ep2h[97..99].copy_from_slice(&(rsn.len() as u16).to_be_bytes());
+        ep2h[99..99 + rsn.len()].copy_from_slice(&rsn);
+        let mic2h = eapol_key_mic_cmac(&hnp_ptk.kck, ep2h, &mut SoftCrypto).unwrap();
+        ep2h[81..97].copy_from_slice(&mic2h);
+        let SoftApEvent::TxMgmt(hnp_m3_len) =
+            ap.handle_rx_frame(&hnp_m2, 7300, &mut tx1, &mut tx2, &mut rx_eth)
+        else {
+            panic!("expected H&P M3");
+        };
+        let hnp_m3 = &tx1[32..hnp_m3_len];
+        let hnp_wlen = u16::from_be_bytes([hnp_m3[97], hnp_m3[98]]) as usize;
+        let mut hnp_unwrapped = [0u8; 96];
+        let hnp_ulen = aes_key_unwrap(
+            &hnp_ptk.kek,
+            &hnp_m3[99..99 + hnp_wlen],
+            &mut hnp_unwrapped,
+            &mut SoftCrypto,
+        )
+        .unwrap();
+        assert!(
+            hnp_unwrapped[..hnp_ulen]
+                .windows(3)
+                .any(|w| w == [244, 1, 0x20]),
+            "H&P M3 must carry the AP's Beacon RSNXE"
+        );
     }
 }

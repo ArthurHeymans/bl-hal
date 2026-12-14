@@ -34,6 +34,7 @@ jobs:
         run: |
           cargo clippy -p bl-hal --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
           cargo clippy -p bl-hal --features bl616 --target riscv32imac-unknown-none-elf -- -D warnings
+          cargo clippy -p bl-hal --features bl618,wifi-net --target riscv32imac-unknown-none-elf -- -D warnings
           cargo clippy -p bl-hal --features bl618,wifi-he,wifi-wpa3,ble-hci,openthread,embassy-crypto --target riscv32imac-unknown-none-elf -- -D warnings
           cargo clippy -p bl-hal --no-default-features --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
 

@@ -30,7 +30,7 @@ pub use amsdu::TxStorage;
 pub use ba::{BssColor, HeMaxMcs};
 #[cfg(feature = "wifi-ht")]
 pub use ba::{Mode, RxSetup, RxStorage};
-pub use softap::{SoftAp, SoftApConfig, SoftApEvent, SoftApSecurity};
+pub use softap::{SoftAp, SoftApConfig, SoftApEntropy, SoftApEvent, SoftApSecurity};
 
 /// Snapshot receive agreement negotiation separately from the traffic counters.
 #[cfg(feature = "wifi-ht")]
@@ -1617,9 +1617,8 @@ impl<'d> Wifi<'d> {
 
         let start_us = mtime_now_us();
         while mtime_now_us().wrapping_sub(start_us) < dur_us {
-            if let Some((copied, frmlen, _)) = self.poll_rx_raw(&mut rx_buf) {
-                if copied == frmlen
-                    && copied >= 34
+            if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
+                if copied >= 30
                     && rx_buf[0] == 0x10
                     && rx_buf[4..10] == self.mac
                     && rx_buf[10..16] == ap.bssid
@@ -2040,7 +2039,7 @@ impl<'d> Wifi<'d> {
         let rsn_ie = build_wpa3_rsn_ie(group_cipher);
         let aid = self.assoc_with_rsn(ap, Some(&rsn_ie), rsnxe, timeout_ms)?;
 
-        // 4. AKM 8 4-way EAPOL-Key handshake (KDF-SHA256-384, HMAC-SHA256-128 MIC, Version 0)
+        // 4. AKM 8 4-way EAPOL-Key handshake (KDF-SHA256-384, AES-128-CMAC MIC, Version 0)
         let mut eth_buf = [0u8; 512];
         let start_us = mtime_now_us();
         let mut msg1_replay = [0u8; 8];
