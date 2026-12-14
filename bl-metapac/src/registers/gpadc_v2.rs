@@ -132,6 +132,15 @@ pub mod regs {
             self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
         }
         #[inline(always)]
+        pub const fn dwa_en(&self) -> bool {
+            let val = (self.0 >> 18usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dwa_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 18usize)) | (((val as u32) & 0x01) << 18usize);
+        }
+        #[inline(always)]
         pub const fn mic2_diff(&self) -> bool {
             let val = (self.0 >> 19usize) & 0x01;
             val != 0
@@ -139,6 +148,33 @@ pub mod regs {
         #[inline(always)]
         pub fn set_mic2_diff(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 19usize)) | (((val as u32) & 0x01) << 19usize);
+        }
+        #[inline(always)]
+        pub const fn chip_sen_pu(&self) -> bool {
+            let val = (self.0 >> 27usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_chip_sen_pu(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 27usize)) | (((val as u32) & 0x01) << 27usize);
+        }
+        #[inline(always)]
+        pub const fn sen_sel(&self) -> u8 {
+            let val = (self.0 >> 28usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_sen_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 28usize)) | (((val as u32) & 0x07) << 28usize);
+        }
+        #[inline(always)]
+        pub const fn sen_test_en(&self) -> bool {
+            let val = (self.0 >> 31usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_sen_test_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 31usize)) | (((val as u32) & 0x01) << 31usize);
         }
     }
     impl Default for Cmd {
@@ -325,6 +361,15 @@ pub mod regs {
             self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
         }
         #[inline(always)]
+        pub const fn pga_vcmi_en(&self) -> bool {
+            let val = (self.0 >> 14usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_pga_vcmi_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 14usize)) | (((val as u32) & 0x01) << 14usize);
+        }
+        #[inline(always)]
         pub const fn chop_mode(&self) -> u8 {
             let val = (self.0 >> 15usize) & 0x03;
             val as u8
@@ -332,6 +377,24 @@ pub mod regs {
         #[inline(always)]
         pub fn set_chop_mode(&mut self, val: u8) {
             self.0 = (self.0 & !(0x03 << 15usize)) | (((val as u32) & 0x03) << 15usize);
+        }
+        #[inline(always)]
+        pub const fn test_en(&self) -> bool {
+            let val = (self.0 >> 18usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_test_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 18usize)) | (((val as u32) & 0x01) << 18usize);
+        }
+        #[inline(always)]
+        pub const fn test_sel(&self) -> u8 {
+            let val = (self.0 >> 19usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_test_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 19usize)) | (((val as u32) & 0x07) << 19usize);
         }
         #[inline(always)]
         pub const fn pga2_gain(&self) -> u8 {

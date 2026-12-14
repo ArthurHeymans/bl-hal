@@ -492,6 +492,27 @@ pub const METADATA: Metadata = Metadata {
             interrupts: &[],
         },
         Peripheral {
+            name: "CKS",
+            address: 0x2000a700,
+            kind: "cks",
+            version: "v2",
+            block: "Cks",
+            interrupts: &[],
+        },
+        Peripheral {
+            name: "MJPEG",
+            address: 0x20059000,
+            kind: "mjpeg",
+            version: "v2",
+            block: "Mjpeg",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "MJPEG",
+                },
+            ],
+        },
+        Peripheral {
             name: "M154",
             address: 0x2c000000,
             kind: "m154",

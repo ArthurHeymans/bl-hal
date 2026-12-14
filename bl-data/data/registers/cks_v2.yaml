@@ -1,0 +1,42 @@
+# BL616/BL618 Hardware 16-bit Internet Checksum (RFC 1071) peripheral (CKS_BASE = 0x2000_A700).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/cks_reg.h
+block/Cks:
+  description: Hardware 16-bit one's-complement checksum engine (BL616/BL618).
+  items:
+    - name: config
+      description: Checksum clear and byte-order configuration.
+      byte_offset: 0x00
+      fieldset: Config
+    - name: data_in
+      description: Byte input register (low 8 bits accumulated per write).
+      byte_offset: 0x04
+      access: Write
+      fieldset: DataIn
+    - name: out
+      description: Current 16-bit checksum output.
+      byte_offset: 0x08
+      access: Read
+      fieldset: Out
+
+fieldset/Config:
+  fields:
+    - name: clr
+      description: Write 1 to clear the checksum accumulator.
+      bit_offset: 0
+      bit_size: 1
+    - name: byte_swap
+      description: 0 = little-endian byte order, 1 = big-endian (network) byte order.
+      bit_offset: 1
+      bit_size: 1
+
+fieldset/DataIn:
+  fields:
+    - name: data
+      bit_offset: 0
+      bit_size: 8
+
+fieldset/Out:
+  fields:
+    - name: cks
+      bit_offset: 0
+      bit_size: 16

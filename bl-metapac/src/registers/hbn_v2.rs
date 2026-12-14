@@ -67,6 +67,11 @@ impl Hbn {
     pub const fn irq_clr(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x1cusize) as _) }
     }
+    ///Brown-out detector (BOD/BOR) configuration and comparator status (0x2C).
+    #[inline(always)]
+    pub const fn bor_cfg(self) -> crate::common::Reg<regs::BorCfg, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x2cusize) as _) }
+    }
     ///Global clock source selection in HBN domain.
     #[inline(always)]
     pub const fn glb(self) -> crate::common::Reg<regs::HbnGlb, crate::common::RW> {
@@ -87,6 +92,62 @@ impl Hbn {
     }
 }
 pub mod regs {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct BorCfg(pub u32);
+    impl BorCfg {
+        ///0 = POR-independent (interrupt/status only), 1 = POR-relevant (reset on brown-out).
+        #[inline(always)]
+        pub const fn bod_sel(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        ///0 = POR-independent (interrupt/status only), 1 = POR-relevant (reset on brown-out).
+        #[inline(always)]
+        pub fn set_bod_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        ///Brown-out detection voltage threshold (2.05 V .. 2.40 V).
+        #[inline(always)]
+        pub const fn bod_vth(&self) -> super::vals::BodThreshold {
+            let val = (self.0 >> 1usize) & 0x07;
+            super::vals::BodThreshold::from_bits(val as u8)
+        }
+        ///Brown-out detection voltage threshold (2.05 V .. 2.40 V).
+        #[inline(always)]
+        pub fn set_bod_vth(&mut self, val: super::vals::BodThreshold) {
+            self.0 = (self.0 & !(0x07 << 1usize))
+                | (((val.to_bits() as u32) & 0x07) << 1usize);
+        }
+        ///Power up brown-out detector comparator.
+        #[inline(always)]
+        pub const fn pu_bod(&self) -> bool {
+            let val = (self.0 >> 4usize) & 0x01;
+            val != 0
+        }
+        ///Power up brown-out detector comparator.
+        #[inline(always)]
+        pub fn set_pu_bod(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+        ///Read-only BOD comparator output (1 = supply below threshold).
+        #[inline(always)]
+        pub const fn r_bod_out(&self) -> bool {
+            let val = (self.0 >> 5usize) & 0x01;
+            val != 0
+        }
+        ///Read-only BOD comparator output (1 = supply below threshold).
+        #[inline(always)]
+        pub fn set_r_bod_out(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u32) & 0x01) << 5usize);
+        }
+    }
+    impl Default for BorCfg {
+        #[inline(always)]
+        fn default() -> BorCfg {
+            BorCfg(0)
+        }
+    }
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct HbnCtl(pub u32);
@@ -412,6 +473,40 @@ pub mod regs {
     }
 }
 pub mod vals {
+    #[repr(u8)]
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+    pub enum BodThreshold {
+        V2P05 = 0x0,
+        V2P10 = 0x01,
+        V2P15 = 0x02,
+        V2P20 = 0x03,
+        V2P25 = 0x04,
+        V2P30 = 0x05,
+        V2P35 = 0x06,
+        V2P40 = 0x07,
+    }
+    impl BodThreshold {
+        #[inline(always)]
+        pub const fn from_bits(val: u8) -> BodThreshold {
+            unsafe { core::mem::transmute(val & 0x07) }
+        }
+        #[inline(always)]
+        pub const fn to_bits(self) -> u8 {
+            unsafe { core::mem::transmute(self) }
+        }
+    }
+    impl From<u8> for BodThreshold {
+        #[inline(always)]
+        fn from(val: u8) -> BodThreshold {
+            BodThreshold::from_bits(val)
+        }
+    }
+    impl From<BodThreshold> for u8 {
+        #[inline(always)]
+        fn from(val: BodThreshold) -> u8 {
+            BodThreshold::to_bits(val)
+        }
+    }
     #[repr(u8)]
     #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
     pub enum RootClkSel1 {

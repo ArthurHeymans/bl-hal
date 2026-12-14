@@ -51,6 +51,7 @@ pub const ALL_CHIPS: &[&str] = &["bl616", "bl618"];
 pub const ALL_FAMILIES: &[&str] = &["bl616"];
 pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
     "BLE",
+    "CKS",
     "DMA0",
     "EFUSE",
     "GLB",
@@ -61,6 +62,7 @@ pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
     "I2C1",
     "M154",
     "MCU_MISC",
+    "MJPEG",
     "PDS",
     "PWM0",
     "SEC_ENG",
@@ -73,6 +75,7 @@ pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
 ];
 pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
     ("ble", &["v2"]),
+    ("cks", &["v2"]),
     ("dma", &["v2"]),
     ("ef_data", &["v2"]),
     ("glb", &["v2"]),
@@ -82,6 +85,7 @@ pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
     ("i2c", &["v2"]),
     ("m154", &["v2"]),
     ("mcu_misc", &["v2"]),
+    ("mjpeg", &["v2"]),
     ("pds", &["v2"]),
     ("pwm", &["v2"]),
     ("sec_eng", &["v2"]),

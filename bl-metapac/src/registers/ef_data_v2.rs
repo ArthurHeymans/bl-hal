@@ -71,8 +71,60 @@ impl EfData {
     pub const fn mac_slot2_high(self) -> crate::common::Reg<u32, crate::common::R> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x74usize) as _) }
     }
+    ///Factory GPADC TSEN offset trim (ef_dat_1_rsvd_0 @ 0xF0, read-only shadow).
+    #[inline(always)]
+    pub const fn tsen_trim(
+        self,
+    ) -> crate::common::Reg<regs::TsenTrim, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0xf0usize) as _) }
+    }
 }
 pub mod regs {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct TsenTrim(pub u32);
+    impl TsenTrim {
+        ///12-bit factory TSEN offset trim value.
+        #[inline(always)]
+        pub const fn value(&self) -> u16 {
+            let val = (self.0 >> 0usize) & 0x0fff;
+            val as u16
+        }
+        ///12-bit factory TSEN offset trim value.
+        #[inline(always)]
+        pub fn set_value(&mut self, val: u16) {
+            self.0 = (self.0 & !(0x0fff << 0usize))
+                | (((val as u32) & 0x0fff) << 0usize);
+        }
+        ///Odd/even popcount parity bit over the 12-bit trim value.
+        #[inline(always)]
+        pub const fn parity(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        ///Odd/even popcount parity bit over the 12-bit trim value.
+        #[inline(always)]
+        pub fn set_parity(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        ///Non-zero when factory TSEN trim is programmed.
+        #[inline(always)]
+        pub const fn en(&self) -> bool {
+            let val = (self.0 >> 13usize) & 0x01;
+            val != 0
+        }
+        ///Non-zero when factory TSEN trim is programmed.
+        #[inline(always)]
+        pub fn set_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
+        }
+    }
+    impl Default for TsenTrim {
+        #[inline(always)]
+        fn default() -> TsenTrim {
+            TsenTrim(0)
+        }
+    }
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct WifiMacHigh(pub u32);

@@ -134,6 +134,19 @@ peripherals:
     kind: ef_data
     version: v2
     block: EfData
+  - name: CKS
+    address: 0x2000a700
+    kind: cks
+    version: v2
+    block: Cks
+  - name: MJPEG
+    address: 0x20059000
+    kind: mjpeg
+    version: v2
+    block: Mjpeg
+    interrupts:
+      - signal: GLOBAL
+        interrupt: MJPEG
   - name: M154
     address: 0x2c000000
     kind: m154

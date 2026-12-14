@@ -249,6 +249,10 @@ fieldset/CgenCfg1:
       description: Timer0 / Watchdog AHB clock gate.
       bit_offset: 21
       bit_size: 1
+    - name: cks
+      description: Hardware checksum (CKS) AHB clock gate.
+      bit_offset: 23
+      bit_size: 1
     - name: i2c1
       bit_offset: 25
       bit_size: 1
@@ -259,6 +263,10 @@ fieldset/CgenCfg2:
     - name: bt_ble2
       description: Bluetooth / BLE2 baseband AHB clock gate (GLB_CGEN_S3_BT_BLE2).
       bit_offset: 10
+      bit_size: 1
+    - name: emi_misc
+      description: External / MM subsystem clock gate (GLB_CGEN_S1_EXT_EMI_MISC).
+      bit_offset: 16
       bit_size: 1
     - name: usb
       description: USB 2.0 controller AHB clock gate (GLB_CGEN_S1_EXT_USB).

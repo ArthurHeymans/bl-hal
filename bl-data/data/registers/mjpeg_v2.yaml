@@ -1,0 +1,362 @@
+# BL616/BL618 MJPEG hardware encoder registers (MJPEG_BASE = 0x2005_9000).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/mjpeg_reg.h and bflb_mjpeg.c
+block/Mjpeg:
+  description: Hardware MJPEG encoder peripheral (BL616/BL618).
+  items:
+    - name: control_1
+      description: Encoder enable, YUV format, burst length, and boundary handling.
+      byte_offset: 0x00
+      fieldset: Control1
+    - name: control_2
+      description: Software trigger, kick mode, DVP2AXI selection, and wait cycles.
+      byte_offset: 0x04
+      fieldset: Control2
+    - name: yy_frame_addr
+      description: Input luminance (or packed YUV422) frame base address (16-byte aligned).
+      byte_offset: 0x08
+    - name: uv_frame_addr
+      description: Input chrominance plane base address for semi-planar formats (16-byte aligned).
+      byte_offset: 0x0c
+    - name: yuv_mem
+      description: Input frame memory height in 8-row blocks.
+      byte_offset: 0x10
+      fieldset: YuvMem
+    - name: jpeg_frame_addr
+      description: Output JPEG bitstream buffer base address (16-byte aligned).
+      byte_offset: 0x14
+    - name: jpeg_store_memory
+      description: Output JPEG buffer capacity in 128-byte burst units.
+      byte_offset: 0x18
+    - name: control_3
+      description: Interrupt enables, status flags, FSM state, and valid frame count.
+      byte_offset: 0x1c
+      fieldset: Control3
+    - name: frame_fifo_pop
+      description: Frame FIFO pop and write-1-to-clear interrupt flags.
+      byte_offset: 0x20
+      access: Write
+      fieldset: FrameFifoPop
+    - name: frame_size
+      description: Frame dimensions in MCU blocks (width and height).
+      byte_offset: 0x24
+      fieldset: FrameSize
+    - name: header_byte
+      description: JPEG header byte count, EOI tail enable, and YUV422 byte order.
+      byte_offset: 0x28
+      fieldset: HeaderByte
+    - name: swap_mode
+      description: Double-buffered output swap mode control and status.
+      byte_offset: 0x30
+      fieldset: SwapMode
+    - name: swap_bit_cnt
+      description: Encoded bit count at swap frame end.
+      byte_offset: 0x34
+      access: Read
+    - name: yuv_mem_sw
+      description: Software kick horizontal block count.
+      byte_offset: 0x38
+      fieldset: YuvMemSw
+    - name: start_addr0
+      description: Completed frame 0 output start address.
+      byte_offset: 0x80
+      access: Read
+    - name: bit_cnt0
+      description: Completed frame 0 encoded bitstream length in bits.
+      byte_offset: 0x84
+      access: Read
+    - name: start_addr1
+      description: Completed frame 1 output start address.
+      byte_offset: 0x88
+      access: Read
+    - name: bit_cnt1
+      description: Completed frame 1 encoded bitstream length in bits.
+      byte_offset: 0x8c
+      access: Read
+    - name: start_addr2
+      description: Completed frame 2 output start address.
+      byte_offset: 0x90
+      access: Read
+    - name: bit_cnt2
+      description: Completed frame 2 encoded bitstream length in bits.
+      byte_offset: 0x94
+      access: Read
+    - name: start_addr3
+      description: Completed frame 3 output start address.
+      byte_offset: 0x98
+      access: Read
+    - name: bit_cnt3
+      description: Completed frame 3 encoded bitstream length in bits.
+      byte_offset: 0x9c
+      access: Read
+    - name: q_enc
+      description: Quantization SRAM bank switch and status.
+      byte_offset: 0x100
+      fieldset: QEnc
+    - name: q_param_y
+      description: Luminance (Y) reciprocal quantization table SRAM (32 x 32-bit packed pairs).
+      byte_offset: 0x400
+      array:
+        len: 32
+        stride: 4
+    - name: q_param_uv
+      description: Chrominance (UV) reciprocal quantization table SRAM (32 x 32-bit packed pairs).
+      byte_offset: 0x480
+      array:
+        len: 32
+        stride: 4
+    - name: header_sram
+      description: JPEG header template SRAM (up to 800 bytes, 200 x 32-bit words).
+      byte_offset: 0x800
+      array:
+        len: 200
+        stride: 4
+
+enum/YuvMode:
+  bit_size: 2
+  variants:
+    - name: YUV420
+      value: 0
+    - name: GRAY
+      value: 1
+    - name: YUV422_SP
+      value: 2
+    - name: YUV422_INTERLEAVE
+      value: 3
+
+fieldset/Control1:
+  fields:
+    - name: mjpeg_enable
+      bit_offset: 0
+      bit_size: 1
+    - name: mjpeg_bit_order
+      bit_offset: 1
+      bit_size: 1
+    - name: order_u_even
+      bit_offset: 2
+      bit_size: 1
+    - name: hw_mode_swen
+      bit_offset: 3
+      bit_size: 1
+    - name: last_hf_wblk_dmy
+      bit_offset: 4
+      bit_size: 1
+    - name: last_hf_hblk_dmy
+      bit_offset: 5
+      bit_size: 1
+    - name: reflect_dmy
+      bit_offset: 6
+      bit_size: 1
+    - name: read_fwrap
+      bit_offset: 7
+      bit_size: 1
+    - name: w_xlen
+      bit_offset: 8
+      bit_size: 3
+    - name: yuv_mode
+      bit_offset: 12
+      bit_size: 2
+      enum: YuvMode
+    - name: mjpeg_hw_frame
+      bit_offset: 24
+      bit_size: 6
+
+fieldset/Control2:
+  fields:
+    - name: sw_frame
+      bit_offset: 0
+      bit_size: 5
+    - name: sw_kick
+      bit_offset: 6
+      bit_size: 1
+    - name: sw_kick_mode
+      bit_offset: 7
+      bit_size: 1
+    - name: mjpeg_sw_mode
+      bit_offset: 8
+      bit_size: 1
+    - name: mjpeg_sw_run
+      bit_offset: 9
+      bit_size: 1
+    - name: yy_dvp2axi_sel
+      bit_offset: 10
+      bit_size: 3
+    - name: uv_dvp2axi_sel
+      bit_offset: 13
+      bit_size: 3
+    - name: mjpeg_wait_cycle
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/YuvMem:
+  fields:
+    - name: yy_mem_hblk
+      bit_offset: 0
+      bit_size: 13
+    - name: uv_mem_hblk
+      bit_offset: 16
+      bit_size: 13
+
+fieldset/Control3:
+  fields:
+    - name: int_normal_en
+      bit_offset: 0
+      bit_size: 1
+    - name: int_cam_en
+      bit_offset: 1
+      bit_size: 1
+    - name: int_mem_en
+      bit_offset: 2
+      bit_size: 1
+    - name: int_frame_en
+      bit_offset: 3
+      bit_size: 1
+    - name: sts_normal_int
+      bit_offset: 4
+      bit_size: 1
+    - name: sts_cam_int
+      bit_offset: 5
+      bit_size: 1
+    - name: sts_mem_int
+      bit_offset: 6
+      bit_size: 1
+    - name: sts_frame_int
+      bit_offset: 7
+      bit_size: 1
+    - name: idle
+      bit_offset: 8
+      bit_size: 1
+    - name: func
+      bit_offset: 9
+      bit_size: 1
+    - name: wait
+      bit_offset: 10
+      bit_size: 1
+    - name: flsh
+      bit_offset: 11
+      bit_size: 1
+    - name: mans
+      bit_offset: 12
+      bit_size: 1
+    - name: manf
+      bit_offset: 13
+      bit_size: 1
+    - name: axi_read_idle
+      bit_offset: 14
+      bit_size: 1
+    - name: axi_write_idle
+      bit_offset: 15
+      bit_size: 1
+    - name: frame_cnt_trgr_int
+      bit_offset: 16
+      bit_size: 5
+    - name: int_idle_en
+      bit_offset: 21
+      bit_size: 1
+    - name: sts_idle_int
+      bit_offset: 22
+      bit_size: 1
+    - name: frame_valid_cnt
+      bit_offset: 24
+      bit_size: 5
+    - name: int_swap_en
+      bit_offset: 29
+      bit_size: 1
+    - name: sts_swap_int
+      bit_offset: 30
+      bit_size: 1
+
+fieldset/FrameFifoPop:
+  fields:
+    - name: rfifo_pop
+      bit_offset: 0
+      bit_size: 1
+    - name: w_swap_clr
+      bit_offset: 1
+      bit_size: 1
+    - name: int_normal_clr
+      bit_offset: 8
+      bit_size: 1
+    - name: int_cam_clr
+      bit_offset: 9
+      bit_size: 1
+    - name: int_mem_clr
+      bit_offset: 10
+      bit_size: 1
+    - name: int_frame_clr
+      bit_offset: 11
+      bit_size: 1
+    - name: int_idle_clr
+      bit_offset: 12
+      bit_size: 1
+    - name: int_swap_clr
+      bit_offset: 13
+      bit_size: 1
+
+fieldset/FrameSize:
+  fields:
+    - name: frame_wblk
+      bit_offset: 0
+      bit_size: 12
+    - name: frame_hblk
+      bit_offset: 16
+      bit_size: 12
+
+fieldset/HeaderByte:
+  fields:
+    - name: head_byte
+      bit_offset: 0
+      bit_size: 12
+    - name: tail_exp
+      bit_offset: 16
+      bit_size: 1
+    - name: y0_order
+      bit_offset: 24
+      bit_size: 2
+    - name: u0_order
+      bit_offset: 26
+      bit_size: 2
+    - name: y1_order
+      bit_offset: 28
+      bit_size: 2
+    - name: v0_order
+      bit_offset: 30
+      bit_size: 2
+
+fieldset/SwapMode:
+  fields:
+    - name: w_swap_mode
+      bit_offset: 0
+      bit_size: 1
+    - name: sts_swap0_full
+      bit_offset: 8
+      bit_size: 1
+    - name: sts_swap1_full
+      bit_offset: 9
+      bit_size: 1
+    - name: sts_read_swap_idx
+      bit_offset: 10
+      bit_size: 1
+    - name: sts_swap_fstart
+      bit_offset: 11
+      bit_size: 1
+    - name: sts_swap_fend
+      bit_offset: 12
+      bit_size: 1
+
+fieldset/YuvMemSw:
+  fields:
+    - name: sw_kick_hblk
+      bit_offset: 0
+      bit_size: 13
+
+fieldset/QEnc:
+  fields:
+    - name: frame_q_sram
+      bit_offset: 0
+      bit_size: 4
+    - name: q_sram_sw
+      bit_offset: 24
+      bit_size: 1
+    - name: sts_q_sram_enc
+      bit_offset: 25
+      bit_size: 1

@@ -30,6 +30,10 @@ block/Hbn:
     - name: irq_clr
       description: HBN wakeup/interrupt clear register (0x1C).
       byte_offset: 0x1c
+    - name: bor_cfg
+      description: Brown-out detector (BOD/BOR) configuration and comparator status (0x2C).
+      byte_offset: 0x2c
+      fieldset: BorCfg
     - name: glb
       description: Global clock source selection in HBN domain.
       byte_offset: 0x30
@@ -168,3 +172,43 @@ enum/RootClkSel2:
       value: 0
     - name: PLL
       value: 1
+
+enum/BodThreshold:
+  bit_size: 3
+  variants:
+    - name: V2P05
+      value: 0
+    - name: V2P10
+      value: 1
+    - name: V2P15
+      value: 2
+    - name: V2P20
+      value: 3
+    - name: V2P25
+      value: 4
+    - name: V2P30
+      value: 5
+    - name: V2P35
+      value: 6
+    - name: V2P40
+      value: 7
+
+fieldset/BorCfg:
+  fields:
+    - name: bod_sel
+      description: 0 = POR-independent (interrupt/status only), 1 = POR-relevant (reset on brown-out).
+      bit_offset: 0
+      bit_size: 1
+    - name: bod_vth
+      description: Brown-out detection voltage threshold (2.05 V .. 2.40 V).
+      bit_offset: 1
+      bit_size: 3
+      enum: BodThreshold
+    - name: pu_bod
+      description: Power up brown-out detector comparator.
+      bit_offset: 4
+      bit_size: 1
+    - name: r_bod_out
+      description: Read-only BOD comparator output (1 = supply below threshold).
+      bit_offset: 5
+      bit_size: 1

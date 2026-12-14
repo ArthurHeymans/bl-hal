@@ -53,8 +53,20 @@ fieldset/Cmd:
     - name: neg_gnd
       bit_offset: 13
       bit_size: 1
+    - name: dwa_en
+      bit_offset: 18
+      bit_size: 1
     - name: mic2_diff
       bit_offset: 19
+      bit_size: 1
+    - name: chip_sen_pu
+      bit_offset: 27
+      bit_size: 1
+    - name: sen_sel
+      bit_offset: 28
+      bit_size: 3
+    - name: sen_test_en
+      bit_offset: 31
       bit_size: 1
 
 fieldset/Config1:
@@ -116,9 +128,18 @@ fieldset/Config2:
     - name: pga_en
       bit_offset: 13
       bit_size: 1
+    - name: pga_vcmi_en
+      bit_offset: 14
+      bit_size: 1
     - name: chop_mode
       bit_offset: 15
       bit_size: 2
+    - name: test_en
+      bit_offset: 18
+      bit_size: 1
+    - name: test_sel
+      bit_offset: 19
+      bit_size: 3
     - name: pga2_gain
       bit_offset: 22
       bit_size: 3

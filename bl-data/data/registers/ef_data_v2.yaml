@@ -45,6 +45,11 @@ block/EfData:
       description: MAC slot 2 high 16 bits + 6-bit zero-count parity (key_slot_11_w2).
       byte_offset: 0x74
       access: Read
+    - name: tsen_trim
+      description: Factory GPADC TSEN offset trim (ef_dat_1_rsvd_0 @ 0xF0, read-only shadow).
+      byte_offset: 0xf0
+      access: Read
+      fieldset: TsenTrim
 
 fieldset/WifiMacHigh:
   fields:
@@ -67,3 +72,18 @@ fieldset/WifiMacHigh:
     - name: version
       bit_offset: 29
       bit_size: 3
+
+fieldset/TsenTrim:
+  fields:
+    - name: value
+      description: 12-bit factory TSEN offset trim value.
+      bit_offset: 0
+      bit_size: 12
+    - name: parity
+      description: Odd/even popcount parity bit over the 12-bit trim value.
+      bit_offset: 12
+      bit_size: 1
+    - name: en
+      description: Non-zero when factory TSEN trim is programmed.
+      bit_offset: 13
+      bit_size: 1

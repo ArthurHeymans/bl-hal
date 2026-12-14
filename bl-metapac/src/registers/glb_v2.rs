@@ -326,6 +326,17 @@ pub mod regs {
         pub fn set_timer(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
         }
+        ///Hardware checksum (CKS) AHB clock gate.
+        #[inline(always)]
+        pub const fn cks(&self) -> bool {
+            let val = (self.0 >> 23usize) & 0x01;
+            val != 0
+        }
+        ///Hardware checksum (CKS) AHB clock gate.
+        #[inline(always)]
+        pub fn set_cks(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 23usize)) | (((val as u32) & 0x01) << 23usize);
+        }
         #[inline(always)]
         pub const fn i2c1(&self) -> bool {
             let val = (self.0 >> 25usize) & 0x01;
@@ -357,6 +368,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_bt_ble2(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 10usize)) | (((val as u32) & 0x01) << 10usize);
+        }
+        ///External / MM subsystem clock gate (GLB_CGEN_S1_EXT_EMI_MISC).
+        #[inline(always)]
+        pub const fn emi_misc(&self) -> bool {
+            let val = (self.0 >> 16usize) & 0x01;
+            val != 0
+        }
+        ///External / MM subsystem clock gate (GLB_CGEN_S1_EXT_EMI_MISC).
+        #[inline(always)]
+        pub fn set_emi_misc(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 16usize)) | (((val as u32) & 0x01) << 16usize);
         }
         ///USB 2.0 controller AHB clock gate (GLB_CGEN_S1_EXT_USB).
         #[inline(always)]

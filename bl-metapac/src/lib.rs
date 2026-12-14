@@ -4,6 +4,7 @@
 pub mod common;
 pub mod registers {
     pub mod ble_v2;
+    pub mod cks_v2;
     pub mod dma_v2;
     pub mod ef_data_v2;
     pub mod glb_v2;
@@ -13,6 +14,7 @@ pub mod registers {
     pub mod i2c_v2;
     pub mod m154_v2;
     pub mod mcu_misc_v2;
+    pub mod mjpeg_v2;
     pub mod pds_v2;
     pub mod pwm_v2;
     pub mod sec_eng_v2;
