@@ -694,6 +694,10 @@ fn m154_init_hw(config: Config) {
         w.set_pan_id(config.pan_id);
         w.set_short_addr(config.short_addr);
     });
+    m.pan_short_2().modify(|w| {
+        w.set_pan_id(config.pan_id);
+        w.set_short_addr(config.short_addr);
+    });
     set_promiscuous_hw(config.promiscuous);
 }
 
@@ -946,13 +950,47 @@ mod openthread_impl {
             let ch = Channel::new(channel).ok_or(Error::InvalidChannel)?;
             let prev_ch = self.channel;
             let was_rx = self.in_rx;
+
+            struct OtScanGuard<'a, 'd> {
+                radio: &'a mut Radio<'d, Async>,
+                prev_ch: Channel,
+                was_rx: bool,
+            }
+            impl Drop for OtScanGuard<'_, '_> {
+                fn drop(&mut self) {
+                    critical_section::with(|_| {
+                        if self.radio.channel != self.prev_ch {
+                            self.radio.set_channel(self.prev_ch);
+                        }
+                        if self.was_rx {
+                            RX_ACTIVE.store(true, Ordering::Release);
+                            pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
+                            super::rx_on_if_idle();
+                            self.radio.in_rx = true;
+                        } else {
+                            RX_ACTIVE.store(false, Ordering::Release);
+                            pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                            rx_off();
+                            self.radio.in_rx = false;
+                        }
+                    });
+                }
+            }
+
+            let guard = OtScanGuard {
+                radio: self,
+                prev_ch,
+                was_rx,
+            };
+
             if was_rx {
                 RX_ACTIVE.store(false, Ordering::Release);
                 pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
                 rx_off();
+                guard.radio.in_rx = false;
             }
             if ch != prev_ch {
-                self.set_channel(ch);
+                guard.radio.set_channel(ch);
             }
 
             let start_us = mtime_now_us();
@@ -960,7 +998,7 @@ mod openthread_impl {
             let mut max_rssi = i8::MIN;
             let mut sampled = false;
             loop {
-                if let Ok(cca) = self.cca() {
+                if let Ok(cca) = guard.radio.cca() {
                     max_rssi = max_rssi.max(cca.rssi_dbm);
                     sampled = true;
                 }
@@ -970,12 +1008,7 @@ mod openthread_impl {
                 embassy_futures::yield_now().await;
             }
 
-            if ch != prev_ch {
-                self.set_channel(prev_ch);
-            }
-            if was_rx {
-                self.set_receive(prev_ch.number()).await?;
-            }
+            drop(guard);
             Ok(if sampled { max_rssi } else { RSSI_INVALID })
         }
 
@@ -1063,10 +1096,11 @@ mod openthread_impl {
                 Err(e) => Err(e),
                 Ok(()) if !ack_req => Ok(None),
                 Ok(()) => {
-                    // Wait up to 2 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ISR ACK.
-                    let deadline_us = mtime_now_us().wrapping_add(2000);
-                    let mut ack_pkt = None;
-                    while mtime_now_us() < deadline_us {
+                    // Wait up to 2 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ISR ACK,
+                    // registering ACK_WAKER and yielding between polls so other tasks can run.
+                    let start_us = mtime_now_us();
+                    let ack_pkt = core::future::poll_fn(|cx| {
+                        ACK_WAKER.register(cx.waker());
                         let ready = critical_section::with(|_| {
                             if ACK_READY.load(Ordering::Acquire) {
                                 ACK_READY.store(false, Ordering::Release);
@@ -1076,13 +1110,15 @@ mod openthread_impl {
                             }
                         });
                         if let Some(pkt) = ready {
-                            ack_pkt = Some(pkt);
-                            break;
+                            return Poll::Ready(Some(pkt));
                         }
-                        core::hint::spin_loop();
-                    }
-                    // Yield once in case other tasks are runnable; ACK_WAKER is registered if awaited.
-                    let _ = &ACK_WAKER;
+                        if mtime_now_us().wrapping_sub(start_us) >= 2000 {
+                            return Poll::Ready(None);
+                        }
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })
+                    .await;
                     match ack_pkt {
                         Some(pkt) => {
                             let bytes = pkt.psdu();
