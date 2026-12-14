@@ -26,7 +26,8 @@ const MAX_HCI_BODY: usize = 258;
 /// Advertised HCI LE ACL packet length, matching the Link Layer's 27-byte `LL_LENGTH_RSP`.
 const LE_ACL_PACKET_LEN: u16 = 27;
 /// Number of controller ACL TX buffers advertised in `LE_Read_Buffer_Size`.
-const LE_ACL_BUFFER_COUNT: u8 = 4;
+/// Reserves 2 of the 4 hardware TX descriptors for LLCP responses and `LL_TERMINATE_IND`.
+const LE_ACL_BUFFER_COUNT: u8 = 2;
 const CONN_HANDLE: u16 = 0x0001;
 
 /// Convenience alias for the `bt-hci` controller passed to `trouble_host::new`.
@@ -558,6 +559,12 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                                 .await;
                         }
                     }
+                } else {
+                    // Invalid/ignored ACL frame: return credit so host does not leak buffers.
+                    state
+                        .to_host
+                        .send(encode_num_completed_packets(handle, 1))
+                        .await;
                 }
                 false
             }
@@ -777,13 +784,14 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 ret[1..9].copy_from_slice(&r);
                 state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
             }
-            // LE_Read_Supported_States (non-conn adv, scannable adv, connectable adv, passive scan, peripheral)
+            // LE_Read_Supported_States: bits 0..3 (non-conn/scannable/connectable adv + passive scan)
+            // and bits 8..9 (peripheral connection states).
             0x201C => {
                 state
                     .to_host
                     .send(encode_cmd_complete(
                         opcode,
-                        &[0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        &[0x00, 0x0F, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
                     ))
                     .await;
             }

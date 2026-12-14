@@ -288,15 +288,19 @@ impl From<RfError> for BleError {
 /// 160 KiB to 128 KiB) before initializing [`crate::wifi::Wifi`] in concurrent Wi-Fi + BLE mode.
 ///
 /// Must be called before `Wifi::new()` if you intend to initialize Wi-Fi before [`Ble::new()`].
-/// (Initializing `Ble::new()` before `Wifi::new()` reserves `EM_32K` automatically.)
-pub fn reserve_exchange_memory() {
+/// Returns [`BleError::ExchangeMemoryConflict`] if Wi-Fi is already active with `EM_0K`.
+pub fn reserve_exchange_memory() -> Result<(), BleError> {
     critical_section::with(|_| {
         if pac::GLB.sram_cfg3().read().em_sel() == ExchangeMemory::EM_0K {
+            if rf::wifi_active() {
+                return Err(BleError::ExchangeMemoryConflict);
+            }
             pac::GLB
                 .sram_cfg3()
                 .modify(|w| w.set_em_sel(ExchangeMemory::EM_32K));
         }
-    });
+        Ok(())
+    })
 }
 
 /// Pure-Rust BL616/BL618 BLE 5.x baseband controller.
@@ -810,10 +814,13 @@ impl<'d> Ble<'d> {
             pending_ch_map: None,
             tx_wr_idx: 0,
             acl_tx_pending: [false; EM_CON_TXDESC_COUNT],
+            completed_acl_tx: 0,
             first_event: true,
             missed_events: 0,
             last_rx_us: mtime_us(),
-            local_terminating: false,
+            pending_terminate: None,
+            terminate_slot: None,
+            terminate_attempts: 0,
             remote_terminate_reason: None,
             terminated: false,
         }
@@ -1145,16 +1152,24 @@ pub struct BleConnection<'a, 'd> {
     pending_ch_map: Option<PendingChMapUpdate>,
     tx_wr_idx: usize,
     acl_tx_pending: [bool; EM_CON_TXDESC_COUNT],
+    completed_acl_tx: u16,
     first_event: bool,
     missed_events: u32,
     last_rx_us: u64,
-    local_terminating: bool,
+    pending_terminate: Option<u8>,
+    terminate_slot: Option<usize>,
+    terminate_attempts: u8,
     remote_terminate_reason: Option<u8>,
     terminated: bool,
 }
 
 impl BleConnection<'_, '_> {
-    fn queue_tx_inner(&mut self, llid: u8, payload: &[u8], is_acl: bool) -> Result<(), BleError> {
+    fn queue_tx_inner(
+        &mut self,
+        llid: u8,
+        payload: &[u8],
+        is_acl: bool,
+    ) -> Result<usize, BleError> {
         if payload.len() > MAX_DATA_PDU_LEN {
             return Err(BleError::PayloadTooLong);
         }
@@ -1163,6 +1178,13 @@ impl BleConnection<'_, '_> {
         let txcntl = em::read_u16(desc);
         if txcntl & 0x8000 == 0 {
             return Err(BleError::TxQueueFull);
+        }
+        fence_i_r();
+        // If this completed slot previously held a host ACL PDU whose credit was not yet
+        // reclaimed, preserve the credit before overwriting the slot (e.g. for an LLCP reply).
+        if self.acl_tx_pending[slot] {
+            self.acl_tx_pending[slot] = false;
+            self.completed_acl_tx = self.completed_acl_tx.saturating_add(1);
         }
         let buf_off = EM_CON_TXBUF_BASE + (slot as u16) * EM_CON_TXBUF_STRIDE;
         em::write_bytes(buf_off as usize, payload);
@@ -1174,30 +1196,31 @@ impl BleConnection<'_, '_> {
         em::write_u16(desc, txcntl & 0x7FFF);
         self.acl_tx_pending[slot] = is_acl;
         self.tx_wr_idx = (slot + 1) % EM_CON_TXDESC_COUNT;
-        Ok(())
+        Ok(slot)
     }
 
     /// Queue a raw BLE Data Channel PDU (`LLID_START`, `LLID_CONT_OR_EMPTY`, or `LLID_CTRL`).
     pub fn queue_tx(&mut self, llid: u8, payload: &[u8]) -> Result<(), BleError> {
-        self.queue_tx_inner(llid, payload, false)
+        self.queue_tx_inner(llid, payload, false).map(|_| ())
     }
 
     /// Queue a host ACL Data Channel PDU and track its hardware TX descriptor for credit reclaim.
     #[cfg(feature = "ble-hci")]
     pub(crate) fn queue_acl_tx(&mut self, llid: u8, payload: &[u8]) -> Result<(), BleError> {
-        self.queue_tx_inner(llid, payload, true)
+        self.queue_tx_inner(llid, payload, true).map(|_| ())
     }
 
     /// Reclaim completed ACL TX descriptors (`TXDONE == 1`) and return the number completed.
     #[cfg(feature = "ble-hci")]
     pub(crate) fn reclaim_completed_acl_tx(&mut self) -> u16 {
-        let mut completed = 0u16;
+        let mut completed = core::mem::take(&mut self.completed_acl_tx);
         for (slot, pending) in self.acl_tx_pending.iter_mut().enumerate() {
             if *pending {
                 let desc = EM_CON_TXDESC_BASE + slot * 0x10;
                 if em::read_u16(desc) & 0x8000 != 0 {
+                    fence_i_r();
                     *pending = false;
-                    completed += 1;
+                    completed = completed.saturating_add(1);
                 }
             }
         }
@@ -1223,11 +1246,40 @@ impl BleConnection<'_, '_> {
         }
     }
 
-    /// Queue `LL_TERMINATE_IND` with `reason` so the next connection event transmits it before
-    /// closing the connection.
+    /// Queue `LL_TERMINATE_IND` with `reason` so the connection closes after the PDU is transmitted
+    /// (retrying automatically if the TX ring is momentarily full).
     pub fn disconnect(&mut self, reason: u8) {
-        let _ = self.queue_tx(LLID_CTRL, &[0x02, reason]);
-        self.local_terminating = true;
+        if self.terminate_slot.is_none() {
+            match self.queue_tx_inner(LLID_CTRL, &[0x02, reason], false) {
+                Ok(slot) => {
+                    self.terminate_slot = Some(slot);
+                    self.pending_terminate = None;
+                }
+                Err(_) => {
+                    self.pending_terminate = Some(reason);
+                }
+            }
+        }
+    }
+
+    fn flush_pending_terminate(&mut self) {
+        if let Some(reason) = self.pending_terminate
+            && let Ok(slot) = self.queue_tx_inner(LLID_CTRL, &[0x02, reason], false)
+        {
+            self.terminate_slot = Some(slot);
+            self.pending_terminate = None;
+        }
+    }
+
+    fn check_local_terminate_done(&mut self) {
+        if let Some(slot) = self.terminate_slot {
+            self.terminate_attempts = self.terminate_attempts.saturating_add(1);
+            let desc = EM_CON_TXDESC_BASE + slot * 0x10;
+            if (em::read_u16(desc) & 0x8000 != 0) || self.terminate_attempts >= 3 {
+                fence_i_r();
+                self.terminated = true;
+            }
+        }
     }
 
     /// Frame and queue an L2CAP SDU (`cid = 0x0004` for ATT) as a single `LLID_START` PDU.
@@ -1359,11 +1411,10 @@ impl BleConnection<'_, '_> {
             self.missed_events = self.missed_events.saturating_add(1);
         }
 
-        // If a local disconnect was requested, this event was our final transmit opportunity
-        // for `LL_TERMINATE_IND`; close the connection cleanly now.
-        if self.local_terminating {
-            self.terminated = true;
-        }
+        // Retry queuing `LL_TERMINATE_IND` if it previously hit `TxQueueFull`.
+        self.flush_pending_terminate();
+        // Close cleanly once the hardware TX descriptor for `LL_TERMINATE_IND` completes (or after 3 tries).
+        self.check_local_terminate_done();
 
         // Advance anchor, event counter, and CSA #1 unmapped channel to next connection event.
         (self.anchor_hs, self.anchor_hus) =
@@ -1501,9 +1552,8 @@ impl BleConnection<'_, '_> {
             self.missed_events = self.missed_events.saturating_add(1);
         }
 
-        if self.local_terminating {
-            self.terminated = true;
-        }
+        self.flush_pending_terminate();
+        self.check_local_terminate_done();
 
         (self.anchor_hs, self.anchor_hus) =
             add_ble_time(self.anchor_hs, self.anchor_hus, self.interval_hs, 0);
@@ -1723,6 +1773,9 @@ pub(crate) fn rssi_from_raw(raw: u8) -> i8 {
 /// Parse an advertising PDU from RX descriptor header + RSSI word + raw EM payload bytes.
 pub(crate) fn parse_adv_rx(rxphadv: u16, rxchass: u16, payload: &[u8]) -> Option<AdvPacket> {
     let pdu_type = AdvPduType::from_bits((rxphadv & 0x0F) as u8)?;
+    if matches!(pdu_type, AdvPduType::ScanReq | AdvPduType::ConnectInd) {
+        return None;
+    }
     if payload.len() < 6 {
         return None;
     }

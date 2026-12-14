@@ -73,7 +73,7 @@ async fn coex_task(p: bl_hal::Peripherals) {
     let pkg = efuse.device_info().package;
 
     // 1. Reserve EM_32K, initialize Wi-Fi on channel 1, then initialize BLE on the shared RF/PTA.
-    ble::reserve_exchange_memory();
+    ble::reserve_exchange_memory().expect("EM_32K reserve failed");
     let mut wifi = Wifi::new(p.WIFI).expect("Wi-Fi init failed");
     wifi.set_mac_address(mac);
     wifi.set_monitor_mode();

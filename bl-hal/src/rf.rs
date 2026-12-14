@@ -198,8 +198,9 @@ pub(crate) fn apply_ble_modem_tuning() {
 /// Restore shared BZ/PHY modem registers back to `init_40mhz` defaults when BLE is dropped.
 pub(crate) fn restore_bz_modem_defaults() {
     critical_section::with(|_| {
-        mmio_rmw(0x2000_2C84, 0xF000_0000, 0x0208_102B);
-        mmio_rmw(0x2000_2808, 0xFF7F_FFFF, 0x0000_0000);
+        // Clear bit 28 (set by `0x1208_102B`) and restore `0x0208_102B` default.
+        mmio_rmw(0x2000_2C84, 0xE000_0000, 0x0208_102B);
+        mmio_rmw(0x2000_2808, 0xF77F_FFFF, 0x0000_0000);
         mmio_write(0x2000_28A8, 200);
     });
 }
