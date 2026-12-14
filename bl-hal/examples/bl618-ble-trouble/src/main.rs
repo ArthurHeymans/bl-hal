@@ -26,11 +26,16 @@ static BLE_IRQ_EXEC: StaticCell<raw::Executor> = StaticCell::new();
 static BLE_IRQ_EXEC_PTR: core::sync::atomic::AtomicPtr<raw::Executor> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-const BLE_IRQ_CTX: *mut () = core::ptr::dangling_mut::<()>();
+static BLE_IRQ_CTX_TAG: u8 = 0;
+
+#[inline]
+fn ble_irq_ctx() -> *mut () {
+    core::ptr::addr_of!(BLE_IRQ_CTX_TAG) as *mut ()
+}
 
 #[unsafe(export_name = "__pender")]
 fn __pender(context: *mut ()) {
-    if context == BLE_IRQ_CTX {
+    if context == ble_irq_ctx() {
         bl_hal::rt::pend_irq(Interrupt::CLIC_SOFT_PEND);
     } else {
         SIGNAL_THREAD.store(true, Ordering::SeqCst);
@@ -63,7 +68,9 @@ static HCI_STATE: StaticCell<HciState> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 2>> = StaticCell::new();
 
 #[embassy_executor::task]
-async fn ble_runner_task(mut ble_runner: BleHciRunner<'static, 'static>) {
+async fn ble_runner_task(
+    mut ble_runner: BleHciRunner<'static, 'static, ble::SharedBleCrypto>,
+) {
     ble_runner.run().await
 }
 
@@ -113,6 +120,7 @@ async fn trouble_task(p: bl_hal::Peripherals) {
     let pkg = efuse.device_info().package;
 
     let crypto = bl_hal::crypto::split(p.SEC_ENG);
+    bl_hal::embassy_crypto::install(crypto);
     let wb = bl_hal::wb::Wb::new(p.WB)
         .em32()
         .initialize(pkg)
@@ -120,11 +128,11 @@ async fn trouble_task(p: bl_hal::Peripherals) {
     let (mut ble, _reunion) = wb.into_ble(bd_addr).expect("BLE init failed");
     ble.enable_dm_irq(Irqs);
     let hci_state = HCI_STATE.init(HciState::new());
-    let (controller, ble_runner) = ble_hci::new(ble, crypto.trng, crypto.aes, hci_state);
+    let (controller, ble_runner) = ble_hci::new_shared(ble, hci_state);
 
     // Run the real-time BLE Link Layer on a preemptive CLIC software IRQ (priority 0x80)
     // so heavy thread-mode host crypto (e.g. LESC P-256 ECDH) never starves 45 ms BLE events.
-    let ble_exec = BLE_IRQ_EXEC.init(raw::Executor::new(BLE_IRQ_CTX));
+    let ble_exec = BLE_IRQ_EXEC.init(raw::Executor::new(ble_irq_ctx()));
     BLE_IRQ_EXEC_PTR.store(ble_exec as *mut raw::Executor, Ordering::Release);
     bl_hal::rt::enable_sw_irq(Interrupt::CLIC_SOFT_PEND, 0x80);
     ble_exec

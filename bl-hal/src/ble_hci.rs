@@ -13,11 +13,14 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io::{ErrorKind, ErrorType, Read, Write};
 
+#[cfg(feature = "embassy-crypto")]
+use crate::ble::SharedBleCrypto;
 use crate::ble::{
-    AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble, BleConnection, BleError,
+    AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble, BleConnection, BleCrypto, BleError,
     ConnectRequest, LLID_CONT_OR_EMPTY, LLID_START, MAX_ADV_DATA_LEN, MAX_DATA_PDU_LEN,
+    OwnedBleCrypto,
 };
-use crate::crypto::{Aes, AesKey};
+use crate::crypto::{Aes, scrub_bytes};
 use crate::trng::Trng;
 
 /// Maximum HCI packet body size (3-byte command header + 255-byte params = 258 B, which also
@@ -107,16 +110,29 @@ impl HciState {
 /// Create a paired `bt-hci` [`BleController`] and async [`BleHciRunner`].
 ///
 /// Consumes owned [`Trng`] and [`Aes`] handles (from [`crate::crypto::split`]) so
-/// `LE_Rand` and `LE_Encrypt` never alias user `SEC_ENG` operations.
+/// `LE_Rand`, `LE_Encrypt`, and Link-Layer AES-CCM never alias user `SEC_ENG` operations.
 pub fn new<'a, 'd>(
     ble: Ble<'d>,
     trng: Trng<'d>,
     aes: Aes<'d>,
     state: &'a mut HciState,
-) -> (BleController<'a>, BleHciRunner<'a, 'd>) {
+) -> (BleController<'a>, BleHciRunner<'a, 'd, OwnedBleCrypto<'d>>) {
     let transport = BleHciTransport { state };
     let controller = ExternalController::new(transport);
-    let runner = BleHciRunner::new(ble, trng, aes, state);
+    let runner = BleHciRunner::new_with_crypto(ble, OwnedBleCrypto { trng, aes }, state);
+    (controller, runner)
+}
+
+/// Create a paired `bt-hci` [`BleController`] and async [`BleHciRunner`] sharing the
+/// singleton `SEC_ENG` installed via [`crate::embassy_crypto::install`].
+#[cfg(feature = "embassy-crypto")]
+pub fn new_shared<'a, 'd>(
+    ble: Ble<'d>,
+    state: &'a mut HciState,
+) -> (BleController<'a>, BleHciRunner<'a, 'd, SharedBleCrypto>) {
+    let transport = BleHciTransport { state };
+    let controller = ExternalController::new(transport);
+    let runner = BleHciRunner::new_with_crypto(ble, SharedBleCrypto, state);
     (controller, runner)
 }
 
@@ -253,33 +269,76 @@ impl ControllerConfig {
     }
 }
 
-struct SecEngines<'d> {
-    trng: Trng<'d>,
-    aes: Aes<'d>,
+/// Bounded FIFO of host ACL TX packets buffered while Link-Layer encryption is paused
+/// or the hardware TX ring is temporarily full. Capacity exceeds `LE_ACL_BUFFER_COUNT`
+/// so `from_host` never stalls waiting on ACL backpressure (preventing `WaitingLtk` deadlock).
+struct PendingAclQueue {
+    slots: [(u8, u16, [u8; MAX_DATA_PDU_LEN]); 4],
+    head: usize,
+    len: usize,
+}
+
+impl PendingAclQueue {
+    const fn new() -> Self {
+        Self {
+            slots: [(0, 0, [0u8; MAX_DATA_PDU_LEN]); 4],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, llid: u8, payload: &[u8]) -> bool {
+        if self.len >= self.slots.len() || payload.len() > MAX_DATA_PDU_LEN {
+            return false;
+        }
+        let idx = (self.head + self.len) % self.slots.len();
+        self.slots[idx].0 = llid;
+        self.slots[idx].1 = payload.len() as u16;
+        self.slots[idx].2[..payload.len()].copy_from_slice(payload);
+        self.len += 1;
+        true
+    }
+
+    fn front(&self) -> Option<(u8, &[u8])> {
+        if self.len == 0 {
+            return None;
+        }
+        let (llid, plen, ref buf) = self.slots[self.head];
+        Some((llid, &buf[..usize::from(plen)]))
+    }
+
+    fn pop(&mut self) {
+        if self.len > 0 {
+            self.head = (self.head + 1) % self.slots.len();
+            self.len -= 1;
+        }
+    }
 }
 
 /// Async Link Layer runner driving [`Ble`] on behalf of [`BleController`].
-pub struct BleHciRunner<'a, 'd> {
+pub struct BleHciRunner<'a, 'd, C: BleCrypto = OwnedBleCrypto<'d>> {
     ble: Ble<'d>,
-    sec: SecEngines<'d>,
+    sec: C,
     state: &'a HciState,
     cfg: ControllerConfig,
 }
 
-impl<'a, 'd> BleHciRunner<'a, 'd> {
-    fn new(ble: Ble<'d>, trng: Trng<'d>, aes: Aes<'d>, state: &'a HciState) -> Self {
-        let public_addr = ble.bd_addr();
-        Self {
-            ble,
-            sec: SecEngines { trng, aes },
-            state,
-            cfg: ControllerConfig::new(public_addr),
-        }
-    }
-
+impl<'a, 'd> BleHciRunner<'a, 'd, OwnedBleCrypto<'d>> {
     /// Recover the owned [`Ble`], [`Trng`], and [`Aes`] handles (e.g. for `Wb` reunion / PDS1).
     pub fn into_parts(self) -> (Ble<'d>, Trng<'d>, Aes<'d>) {
         (self.ble, self.sec.trng, self.sec.aes)
+    }
+}
+
+impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
+    fn new_with_crypto(ble: Ble<'d>, sec: C, state: &'a HciState) -> Self {
+        let public_addr = ble.bd_addr();
+        Self {
+            ble,
+            sec,
+            state,
+            cfg: ControllerConfig::new(public_addr),
+        }
     }
 
     /// Run the HCI command dispatcher, advertising/scanning scheduler, and connection loop forever.
@@ -289,8 +348,8 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
 
         loop {
             if !self.cfg.advertising && !self.cfg.scanning {
-                let frame = self.state.from_host.receive().await;
-                Self::handle_cmd_common(self.state, &mut self.cfg, &mut self.sec, &frame, None)
+                let mut frame = self.state.from_host.receive().await;
+                Self::handle_cmd_common(self.state, &mut self.cfg, &mut self.sec, &mut frame, None)
                     .await;
                 let now = Instant::now();
                 next_adv = now;
@@ -369,12 +428,12 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 (false, false) => continue,
             };
 
-            if let Either::First(frame) =
+            if let Either::First(mut frame) =
                 select(self.state.from_host.receive(), Timer::at(next_wake)).await
             {
                 let was_adv = self.cfg.advertising;
                 let was_scan = self.cfg.scanning;
-                Self::handle_cmd_common(self.state, &mut self.cfg, &mut self.sec, &frame, None)
+                Self::handle_cmd_common(self.state, &mut self.cfg, &mut self.sec, &mut frame, None)
                     .await;
                 let now = Instant::now();
                 if !was_adv && self.cfg.advertising {
@@ -403,31 +462,38 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 .await;
         }
         let mut local_disconnect = false;
-        let mut pending_acl_tx: Option<(u8, u16, [u8; MAX_DATA_PDU_LEN])> = None;
+        let mut pending_acl_tx = PendingAclQueue::new();
 
         loop {
-            // Try flushing any backpressured ACL TX packet once encryption is not paused.
-            if !conn.is_encryption_paused()
-                && let Some((llid, len, ref buf)) = pending_acl_tx
-                && conn
-                    .queue_acl_tx(llid, &buf[..len as usize], &mut sec.aes)
-                    .is_ok()
-            {
-                pending_acl_tx = None;
+            // Flush any backpressured ACL TX packets once encryption is not paused.
+            while !conn.is_encryption_paused() {
+                let Some((llid, payload)) = pending_acl_tx.front() else {
+                    break;
+                };
+                match conn.queue_acl_tx(llid, payload, sec) {
+                    Ok(()) => pending_acl_tx.pop(),
+                    Err(BleError::TxQueueFull) => break,
+                    Err(_) => {
+                        // Unsendable or crypto failure: drop and return credit so host never leaks.
+                        pending_acl_tx.pop();
+                        state
+                            .to_host
+                            .send(encode_num_completed_packets(CONN_HANDLE, 1))
+                            .await;
+                    }
+                }
             }
 
-            // Service host commands/ACL TX cooperatively until close to the next anchor.
+            // Always service host commands/ACL TX cooperatively until close to the next anchor,
+            // even while ACL TX is paused for `WaitingLtk`/`Starting`.
             loop {
-                while pending_acl_tx.is_none() {
-                    let Ok(frame) = state.from_host.try_receive() else {
-                        break;
-                    };
+                while let Ok(mut frame) = state.from_host.try_receive() {
                     if Self::handle_frame_connected(
                         state,
                         cfg,
                         sec,
                         &mut conn,
-                        &frame,
+                        &mut frame,
                         &mut pending_acl_tx,
                     )
                     .await
@@ -445,12 +511,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 }
 
                 let sleep_us = u64::from(rem_us - 2_000).min(20_000);
-                if pending_acl_tx.is_some() {
-                    Timer::after(Duration::from_micros(sleep_us)).await;
-                    break;
-                }
-
-                if let Either::First(frame) = select(
+                if let Either::First(mut frame) = select(
                     state.from_host.receive(),
                     Timer::after(Duration::from_micros(sleep_us)),
                 )
@@ -460,7 +521,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                         cfg,
                         sec,
                         &mut conn,
-                        &frame,
+                        &mut frame,
                         &mut pending_acl_tx,
                     )
                     .await
@@ -473,7 +534,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             let mut rx_count = 0usize;
 
             let res = conn
-                .poll_event_async(&mut sec.trng, &mut sec.aes, |llid, payload| {
+                .poll_event_async(sec, |llid, payload| {
                     if rx_count < rx_frames.len() {
                         let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
                         rx_frames[rx_count] = encode_acl_rx(CONN_HANDLE, pb, payload);
@@ -542,10 +603,10 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
     async fn handle_frame_connected(
         state: &HciState,
         cfg: &mut ControllerConfig,
-        sec: &mut SecEngines<'_>,
+        sec: &mut C,
         conn: &mut BleConnection<'_, '_>,
-        frame: &HciFrame,
-        pending_acl_tx: &mut Option<(u8, u16, [u8; MAX_DATA_PDU_LEN])>,
+        frame: &mut HciFrame,
+        pending_acl_tx: &mut PendingAclQueue,
     ) -> bool {
         let body = frame.as_slice();
         match frame.kind {
@@ -567,17 +628,23 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                         LLID_START
                     };
                     let payload = &body[4..4 + len];
-                    if conn.is_encryption_paused() {
-                        let mut saved = [0u8; MAX_DATA_PDU_LEN];
-                        saved[..len].copy_from_slice(payload);
-                        *pending_acl_tx = Some((llid, len as u16, saved));
+                    if conn.is_encryption_paused() || pending_acl_tx.front().is_some() {
+                        if !pending_acl_tx.push(llid, payload) {
+                            state
+                                .to_host
+                                .send(encode_num_completed_packets(CONN_HANDLE, 1))
+                                .await;
+                        }
                     } else {
-                        match conn.queue_acl_tx(llid, payload, &mut sec.aes) {
+                        match conn.queue_acl_tx(llid, payload, sec) {
                             Ok(()) => {}
                             Err(BleError::TxQueueFull) => {
-                                let mut saved = [0u8; MAX_DATA_PDU_LEN];
-                                saved[..len].copy_from_slice(payload);
-                                *pending_acl_tx = Some((llid, len as u16, saved));
+                                if !pending_acl_tx.push(llid, payload) {
+                                    state
+                                        .to_host
+                                        .send(encode_num_completed_packets(CONN_HANDLE, 1))
+                                        .await;
+                                }
                             }
                             Err(_) => {
                                 // Unsendable payload: return credit so host does not leak.
@@ -607,8 +674,8 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
     async fn handle_cmd_common(
         state: &HciState,
         cfg: &mut ControllerConfig,
-        sec: &mut SecEngines<'_>,
-        frame: &HciFrame,
+        sec: &mut C,
+        frame: &mut HciFrame,
         conn: Option<&mut BleConnection<'_, '_>>,
     ) -> bool {
         if frame.kind != PacketKind::Cmd {
@@ -633,7 +700,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                     && let Some(c) = conn
                 {
                     let reason = params[2];
-                    c.disconnect_encrypted(reason, &mut sec.aes);
+                    c.disconnect_secured(reason, sec);
                     state.to_host.send(encode_cmd_status(opcode, 0x00)).await;
                     return true;
                 }
@@ -645,7 +712,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 cfg.reset();
                 let was_connected = conn.is_some();
                 if let Some(c) = conn {
-                    c.disconnect(0x13);
+                    c.disconnect_secured(0x13, sec);
                 }
                 state
                     .to_host
@@ -798,11 +865,10 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 plain.copy_from_slice(&params[16..32]);
                 key.reverse();
                 plain.reverse();
-                if sec
-                    .aes
-                    .encrypt_ecb(AesKey::Aes128(&key), &plain, &mut cipher)
-                    .is_ok()
-                {
+                let ok = sec.encrypt_ecb(&key, &plain, &mut cipher).is_ok();
+                scrub_bytes(&mut key);
+                scrub_bytes(&mut plain);
+                if ok {
                     cipher.reverse();
                     let mut ret = [0u8; 17];
                     ret[0] = 0x00;
@@ -817,10 +883,11 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             }
             // LE_Rand (hardware SEC_ENG TRNG)
             0x2018 => {
-                if let Ok(r) = sec.trng.next_u64() {
+                let mut r = [0u8; 8];
+                if sec.fill_random(&mut r).is_ok() {
                     let mut ret = [0u8; 9];
                     ret[0] = 0x00;
-                    ret[1..9].copy_from_slice(&r.to_le_bytes());
+                    ret[1..9].copy_from_slice(&r);
                     state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
                 } else {
                     state
@@ -838,7 +905,9 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 {
                     let mut ltk = [0u8; 16];
                     ltk.copy_from_slice(&params[2..18]);
-                    if c.reply_ltk(&ltk, &mut sec.aes).is_ok() {
+                    let ok = c.reply_ltk(&ltk, sec).is_ok();
+                    scrub_bytes(&mut ltk);
+                    if ok {
                         0x00
                     } else {
                         0x0C // Command Disallowed
@@ -846,6 +915,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 } else {
                     0x02 // Unknown Connection Identifier
                 };
+                scrub_bytes(&mut frame.data[5..21]);
                 state
                     .to_host
                     .send(encode_cmd_complete(opcode, &[status, h[0], h[1]]))
@@ -858,7 +928,11 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 let status = if req_handle == CONN_HANDLE
                     && let Some(c) = conn
                 {
-                    if c.reject_ltk().is_ok() { 0x00 } else { 0x0C }
+                    if c.reject_ltk(sec).is_ok() {
+                        0x00
+                    } else {
+                        0x0C
+                    }
                 } else {
                     0x02
                 };

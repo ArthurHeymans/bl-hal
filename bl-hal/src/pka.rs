@@ -125,7 +125,8 @@ impl<'d> Pka<'d> {
         }
     }
 
-    /// Clear PKA working registers and disable the PKA engine so no secret coordinates remain.
+    /// Clear PKA working registers synchronously and disable the PKA engine so no secret
+    /// coordinates remain in the register file or command queue.
     fn scrub_regs(&mut self) {
         let zeros = [0u8; 32];
         for reg in [
@@ -133,6 +134,8 @@ impl<'d> Pka<'d> {
         ] {
             self.write_be(reg, &zeros);
         }
+        // Flush the PKA instruction queue synchronously before clearing `en`.
+        let _ = self.movdat(R_T6, R_T6, true);
         pac::SEC_ENG
             .se_pka_0_ctrl_0()
             .write_value(pac::sec_eng::regs::SePkaCtrl0(0));

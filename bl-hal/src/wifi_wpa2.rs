@@ -161,21 +161,25 @@ impl CryptoBackend for SoftCrypto {
     fn p256_rhs_sqrt_ct(&mut self, x_be: &[u8; 32]) -> Result<(u8, [u8; 32]), CryptoError> {
         use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
         use p256::{AffinePoint, EncodedPoint};
+        use subtle::ConditionallySelectable;
         let mut sec1 = [0u8; 33];
         sec1[0] = 0x02;
         sec1[1..33].copy_from_slice(x_be);
-        if let Ok(ep) = EncodedPoint::from_bytes(sec1) {
-            let ct_pt = AffinePoint::from_encoded_point(&ep);
-            if bool::from(ct_pt.is_some()) {
-                let enc = ct_pt.unwrap().to_encoded_point(false);
-                if let Some(y) = enc.y() {
-                    let mut y_be = [0u8; 32];
-                    y_be.copy_from_slice(y);
-                    return Ok((1, y_be));
-                }
-            }
+        let ct_pt = EncodedPoint::from_bytes(sec1)
+            .map(|ep| AffinePoint::from_encoded_point(&ep))
+            .unwrap_or_else(|_| subtle::CtOption::new(AffinePoint::GENERATOR, 0u8.into()));
+        let is_some = ct_pt.is_some();
+        let pt = AffinePoint::conditional_select(
+            &AffinePoint::GENERATOR,
+            &ct_pt.unwrap_or(AffinePoint::GENERATOR),
+            is_some,
+        );
+        let enc = pt.to_encoded_point(false);
+        let mut y_be = [0u8; 32];
+        if let Some(y) = enc.y() {
+            y_be.copy_from_slice(y);
         }
-        Ok((0, [0u8; 32]))
+        Ok((is_some.unwrap_u8(), y_be))
     }
 
     #[cfg(feature = "wifi-wpa3")]
@@ -388,10 +392,10 @@ pub fn eapol_key_mic(
     eapol_frame: &[u8],
     crypto: &mut impl CryptoBackend,
 ) -> Result<[u8; 16], CryptoError> {
-    if eapol_frame.len() > 256 {
+    if eapol_frame.len() > 512 {
         return Err(CryptoError::InvalidLength);
     }
-    let mut tmp = [0u8; 256];
+    let mut tmp = [0u8; 512];
     tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
     if eapol_frame.len() >= 97 {
         tmp[81..97].fill(0);

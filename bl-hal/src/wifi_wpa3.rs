@@ -426,10 +426,10 @@ pub fn eapol_key_mic_cmac(
     eapol_frame: &[u8],
     crypto: &mut impl CryptoBackend,
 ) -> Result<[u8; 16], CryptoError> {
-    if eapol_frame.len() > 256 {
+    if eapol_frame.len() > 512 {
         return Err(CryptoError::InvalidLength);
     }
-    let mut tmp = [0u8; 256];
+    let mut tmp = [0u8; 512];
     tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
     if eapol_frame.len() >= 97 {
         tmp[81..97].fill(0);
