@@ -23,12 +23,14 @@ mod ampdu;
 mod amsdu;
 #[cfg(feature = "wifi-ht")]
 mod ba;
+pub mod softap;
 #[cfg(feature = "wifi-ht")]
 pub use amsdu::TxStorage;
 #[cfg(feature = "wifi-he")]
 pub use ba::{BssColor, HeMaxMcs};
 #[cfg(feature = "wifi-ht")]
 pub use ba::{Mode, RxSetup, RxStorage};
+pub use softap::{SoftAp, SoftApConfig, SoftApEvent};
 
 /// Snapshot receive agreement negotiation separately from the traffic counters.
 #[cfg(feature = "wifi-ht")]

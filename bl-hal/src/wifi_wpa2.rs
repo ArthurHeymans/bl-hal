@@ -2,7 +2,7 @@
 //! RFC 3394 AES Key Unwrap, and AES-128-CCM CCMP) using audited RustCrypto primitives.
 
 use aes::Aes128;
-use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use ccm::Ccm;
 use ccm::aead::AeadInPlace;
 use ccm::consts::{U8, U13};
@@ -98,6 +98,35 @@ pub fn verify_eapol_key_mic(kck: &[u8; 16], eapol_frame: &[u8]) -> bool {
     }
     let expected = eapol_key_mic(kck, eapol_frame);
     bool::from(expected.ct_eq(&eapol_frame[81..97]))
+}
+
+/// RFC 3394 AES-128 Key Wrap. Returns the wrapped ciphertext length (`plain.len() + 8`)
+/// on success, or `None` on invalid length (`plain.len() < 16` or not a multiple of 8).
+pub fn aes_key_wrap(kek: &[u8; 16], plain: &[u8], out: &mut [u8]) -> Option<usize> {
+    if plain.len() < 16 || !plain.len().is_multiple_of(8) || out.len() < plain.len() + 8 {
+        return None;
+    }
+    let n = plain.len() / 8;
+    let cipher = Aes128::new(GenericArray::from_slice(kek));
+    let mut a = [0xA6u8; 8];
+    out[8..8 + plain.len()].copy_from_slice(plain);
+
+    let mut block = GenericArray::default();
+    for j in 0u64..6 {
+        for i in 1..=n as u64 {
+            let off = (i as usize) * 8;
+            block[0..8].copy_from_slice(&a);
+            block[8..16].copy_from_slice(&out[off..off + 8]);
+            cipher.encrypt_block(&mut block);
+            let t = ((n as u64) * j + i).to_be_bytes();
+            for k in 0..8 {
+                a[k] = block[k] ^ t[k];
+            }
+            out[off..off + 8].copy_from_slice(&block[8..16]);
+        }
+    }
+    out[0..8].copy_from_slice(&a);
+    Some(plain.len() + 8)
 }
 
 /// RFC 3394 AES-128 Key Unwrap. Returns the unwrapped plaintext length (`wrapped.len() - 8`) on
