@@ -76,6 +76,18 @@ pub const P256_N_BE: [u8; 32] = [
     0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
 ];
 
+/// Montgomery `(-n)^(-1) mod 2^256` for scalar arithmetic modulo P-256 order `n`.
+const P256_N_PRIME_N_BE: [u8; 32] = [
+    0x60, 0xD0, 0x66, 0x33, 0xA9, 0xD6, 0x28, 0x1C, 0x50, 0xFE, 0x77, 0xEC, 0xC5, 0x88, 0xC6, 0xF6,
+    0x48, 0xC9, 0x44, 0x08, 0x7D, 0x74, 0xD2, 0xE4, 0xCC, 0xD1, 0xC8, 0xAA, 0xEE, 0x00, 0xBC, 0x4F,
+];
+
+/// Montgomery `R^2 mod n = 2^512 mod n` for scalar arithmetic modulo P-256 order `n`.
+const P256_N_R2_BE: [u8; 32] = [
+    0x66, 0xE1, 0x2D, 0x94, 0xF3, 0xD9, 0x56, 0x20, 0x28, 0x45, 0xB2, 0x39, 0x2B, 0x6B, 0xEC, 0x59,
+    0x46, 0x99, 0x79, 0x9C, 0x49, 0xBD, 0x6F, 0xA6, 0x83, 0x24, 0x4C, 0x95, 0xBE, 0x79, 0xEE, 0xA2,
+];
+
 /// NIST P-256 curve parameter `b` (big-endian bytes).
 const P256_B_BE: [u8; 32] = [
     0x5A, 0xC6, 0x35, 0xD8, 0xAA, 0x3A, 0x93, 0xE7, 0xB3, 0xEB, 0xBD, 0x55, 0x76, 0x98, 0x86, 0xBC,
@@ -109,6 +121,9 @@ const THREE_BE: [u8; 32] = [
 const EIGHT_BE: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8,
 ];
+
+/// Affine NIST P-256 point `(x_be, y_be)`.
+pub type P256Affine = ([u8; 32], [u8; 32]);
 
 /// Hardware Public Key Accelerator (`SEC_ENG` `SE_PKA_0`) handle.
 pub struct Pka<'d> {
@@ -543,6 +558,289 @@ impl<'d> Pka<'d> {
         let (x, mut y) = self.p256_point_mul(scalar_be, peer_x_be, peer_y_be)?;
         crate::crypto::scrub_bytes(&mut y);
         Ok(x)
+    }
+
+    /// Add two affine NIST P-256 points `P + Q` on `SE_PKA_0`.
+    /// Returns `Ok(None)` if `P + Q = O` (point at infinity), `Err(Error::InvalidLength)` if
+    /// either coordinate is out of range.
+    pub fn p256_point_add(
+        &mut self,
+        px_be: &[u8; 32],
+        py_be: &[u8; 32],
+        qx_be: &[u8; 32],
+        qy_be: &[u8; 32],
+    ) -> Result<Option<P256Affine>, Error> {
+        if !ct_lt_be(px_be, &P256_P_BE)
+            || !ct_lt_be(py_be, &P256_P_BE)
+            || !ct_lt_be(qx_be, &P256_P_BE)
+            || !ct_lt_be(qy_be, &P256_P_BE)
+        {
+            return Err(Error::InvalidLength);
+        }
+        if px_be == qx_be {
+            if py_be != qy_be {
+                // P == -Q -> point at infinity
+                return Ok(None);
+            }
+            // P == Q -> point doubling via Jacobian double
+            self.init_p256_constants()?;
+            let res = (|| -> Result<Option<P256Affine>, Error> {
+                self.write_be(R_T1, px_be);
+                self.write_be(R_T2, py_be);
+                self.mmul(R_RX, R_T1, R_R2, true)?;
+                self.mmul(R_RY, R_T2, R_R2, true)?;
+                self.write_be(R_RZ, &P256_ONE_MONT_BE);
+                self.p256_double()?;
+                self.minv(R_T1, R_RZ, true)?;
+                self.msqr(R_T2, R_T1, true)?;
+                self.mmul(R_T3, R_T2, R_T1, true)?;
+                self.mmul(R_RX, R_RX, R_T2, true)?;
+                self.mmul(R_RY, R_RY, R_T3, true)?;
+                self.mmul(R_T1, R_RX, R_ONE, true)?;
+                self.mmul(R_T2, R_RY, R_ONE, true)?;
+                Ok(Some((self.read_be(R_T1)?, self.read_be(R_T2)?)))
+            })();
+            self.scrub_regs();
+            return res;
+        }
+
+        self.init_p256_constants()?;
+        let res = (|| -> Result<Option<P256Affine>, Error> {
+            self.write_be(R_T1, px_be);
+            self.write_be(R_T2, py_be);
+            self.mmul(R_RX, R_T1, R_R2, true)?;
+            self.mmul(R_RY, R_T2, R_R2, true)?;
+            self.write_be(R_RZ, &P256_ONE_MONT_BE);
+            self.write_be(R_T1, qx_be);
+            self.write_be(R_T2, qy_be);
+            self.mmul(R_PX, R_T1, R_R2, true)?;
+            self.mmul(R_PY, R_T2, R_R2, true)?;
+            self.p256_add_affine()?;
+            self.minv(R_T1, R_RZ, true)?;
+            self.msqr(R_T2, R_T1, true)?;
+            self.mmul(R_T3, R_T2, R_T1, true)?;
+            self.mmul(R_RX, R_RX, R_T2, true)?;
+            self.mmul(R_RY, R_RY, R_T3, true)?;
+            self.mmul(R_T1, R_RX, R_ONE, true)?;
+            self.mmul(R_T2, R_RY, R_ONE, true)?;
+            Ok(Some((self.read_be(R_T1)?, self.read_be(R_T2)?)))
+        })();
+        self.scrub_regs();
+        res
+    }
+
+    /// Compute ECDSA verification scalars `(u1 = z * s^-1 mod n, u2 = r * s^-1 mod n)` on `SE_PKA_0`.
+    fn p256_ecdsa_u1_u2(
+        &mut self,
+        digest_be: &[u8; 32],
+        r_be: &[u8; 32],
+        s_be: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), Error> {
+        let z = reduce_mod_n(digest_be);
+        self.reset();
+        let res = (|| -> Result<([u8; 32], [u8; 32]), Error> {
+            let mut one = [0u8; 32];
+            one[31] = 1;
+            self.write_be(R_P, &P256_N_BE);
+            self.write_be(R_PRIME_N, &P256_N_PRIME_N_BE);
+            self.write_be(R_R2, &P256_N_R2_BE);
+            self.write_be(R_ONE, &one);
+
+            self.write_be(R_T1, s_be);
+            self.mmul(R_T2, R_T1, R_R2, true)?; // s_mont
+            self.minv(R_T3, R_T2, true)?; // s^-1_mont
+
+            self.write_be(R_T1, &z);
+            self.mmul(R_T2, R_T1, R_R2, true)?; // z_mont
+            self.mmul(R_T4, R_T2, R_T3, true)?; // u1_mont
+            self.mmul(R_T5, R_T4, R_ONE, true)?; // u1
+            let u1 = self.read_be(R_T5)?;
+
+            self.write_be(R_T1, r_be);
+            self.mmul(R_T2, R_T1, R_R2, true)?; // r_mont
+            self.mmul(R_T4, R_T2, R_T3, true)?; // u2_mont
+            self.mmul(R_T5, R_T4, R_ONE, true)?; // u2
+            let u2 = self.read_be(R_T5)?;
+
+            Ok((u1, u2))
+        })();
+        self.scrub_regs();
+        res
+    }
+
+    /// Verify a NIST P-256 ECDSA signature `(r, s)` over `digest` against public key `(qx, qy)`
+    /// using `SE_PKA_0`.
+    ///
+    /// Returns `Err(Error::InvalidLength)` if `(qx, qy)` is not a valid P-256 curve point,
+    /// `Ok(true)` if the signature is valid (accepting both low-S and high-S), and `Ok(false)`
+    /// otherwise.
+    pub fn p256_ecdsa_verify(
+        &mut self,
+        qx_be: &[u8; 32],
+        qy_be: &[u8; 32],
+        digest_be: &[u8; 32],
+        r_be: &[u8; 32],
+        s_be: &[u8; 32],
+    ) -> Result<bool, Error> {
+        if !ct_lt_be(qx_be, &P256_P_BE) || !ct_lt_be(qy_be, &P256_P_BE) {
+            return Err(Error::InvalidLength);
+        }
+        // Validate Q is on curve even when r/s are invalid (per embassy-crypto contract).
+        let (has_sqrt, y_cand) = self.p256_rhs_sqrt_ct(qx_be)?;
+        if has_sqrt == 0 {
+            return Err(Error::InvalidLength);
+        }
+        let neg_y = sub_be(&P256_P_BE, &y_cand);
+        if qy_be != &y_cand && qy_be != &neg_y {
+            return Err(Error::InvalidLength);
+        }
+
+        if !ct_is_valid_p256_scalar(r_be) || !ct_is_valid_p256_scalar(s_be) {
+            return Ok(false);
+        }
+
+        let (u1, u2) = self.p256_ecdsa_u1_u2(digest_be, r_be, s_be)?;
+        let p2 = self.p256_point_mul(&u2, qx_be, qy_be)?;
+        let r_pt = if ct_is_valid_p256_scalar(&u1) {
+            let p1 = self.p256_point_mul(&u1, &P256_GX_BE, &P256_GY_BE)?;
+            match self.p256_point_add(&p1.0, &p1.1, &p2.0, &p2.1)? {
+                Some(pt) => pt,
+                None => return Ok(false),
+            }
+        } else {
+            p2
+        };
+
+        let rx_mod_n = reduce_mod_n(&r_pt.0);
+        Ok(ct_eq_32(&rx_mod_n, r_be) == 1)
+    }
+
+    /// Cooperative async counterpart to [`Pka::p256_point_mul`] that yields between ladder chunks
+    /// so other Embassy tasks never starve during ~55 ms P-256 scalar multiplications.
+    #[cfg(feature = "embassy")]
+    pub async fn p256_point_mul_async(
+        &mut self,
+        scalar_be: &[u8; 32],
+        px_be: &[u8; 32],
+        py_be: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), Error> {
+        if !ct_is_valid_p256_scalar(scalar_be)
+            || !ct_lt_be(px_be, &P256_P_BE)
+            || !ct_lt_be(py_be, &P256_P_BE)
+        {
+            return Err(Error::InvalidLength);
+        }
+        self.init_p256_constants()?;
+
+        let res = async {
+            self.write_be(R_T1, px_be);
+            self.write_be(R_T2, py_be);
+            self.mmul(R_PX, R_T1, R_R2, true)?;
+            self.mmul(R_PY, R_T2, R_R2, true)?;
+
+            self.msqr(R_T1, R_PY, true)?;
+            self.msqr(R_T2, R_PX, true)?;
+            self.mmul(R_T3, R_T2, R_PX, true)?;
+            self.mmul(R_T4, R_C3, R_PX, true)?;
+            self.msub(R_T3, R_T3, R_T4, true)?;
+            self.madd(R_T3, R_T3, R_B, true)?;
+            if self.read_be(R_T1)? != self.read_be(R_T3)? {
+                return Err(Error::InvalidLength);
+            }
+
+            let mut px_mont = self.read_be(R_PX)?;
+            let mut py_mont = self.read_be(R_PY)?;
+            let mut cur_x = px_mont;
+            let mut cur_y = py_mont;
+            let mut cur_z = P256_ONE_MONT_BE;
+            self.write_be(R_RX, &cur_x);
+            self.write_be(R_RY, &cur_y);
+            self.write_be(R_RZ, &cur_z);
+
+            let mut seen_one = 0u8;
+            for (byte_idx, &byte) in scalar_be.iter().enumerate() {
+                for shift in (0..8).rev() {
+                    let b = (byte >> shift) & 1;
+
+                    self.p256_double()?;
+                    let mut dx = self.read_be(R_RX)?;
+                    let mut dy = self.read_be(R_RY)?;
+                    let mut dz = self.read_be(R_RZ)?;
+
+                    self.p256_add_affine()?;
+                    let mut ax = self.read_be(R_RX)?;
+                    let mut ay = self.read_be(R_RY)?;
+                    let mut az = self.read_be(R_RZ)?;
+
+                    let mut da_x = ct_select_32(b, &ax, &dx);
+                    let mut da_y = ct_select_32(b, &ay, &dy);
+                    let mut da_z = ct_select_32(b, &az, &dz);
+
+                    cur_x = ct_select_32(seen_one, &da_x, &px_mont);
+                    cur_y = ct_select_32(seen_one, &da_y, &py_mont);
+                    cur_z = ct_select_32(seen_one, &da_z, &P256_ONE_MONT_BE);
+
+                    self.write_be(R_RX, &cur_x);
+                    self.write_be(R_RY, &cur_y);
+                    self.write_be(R_RZ, &cur_z);
+
+                    seen_one |= b;
+
+                    crate::crypto::scrub_bytes(&mut dx);
+                    crate::crypto::scrub_bytes(&mut dy);
+                    crate::crypto::scrub_bytes(&mut dz);
+                    crate::crypto::scrub_bytes(&mut ax);
+                    crate::crypto::scrub_bytes(&mut ay);
+                    crate::crypto::scrub_bytes(&mut az);
+                    crate::crypto::scrub_bytes(&mut da_x);
+                    crate::crypto::scrub_bytes(&mut da_y);
+                    crate::crypto::scrub_bytes(&mut da_z);
+                }
+                if (byte_idx & 1) == 1 {
+                    embassy_futures::yield_now().await;
+                }
+            }
+
+            crate::crypto::scrub_bytes(&mut px_mont);
+            crate::crypto::scrub_bytes(&mut py_mont);
+            crate::crypto::scrub_bytes(&mut cur_x);
+            crate::crypto::scrub_bytes(&mut cur_y);
+            crate::crypto::scrub_bytes(&mut cur_z);
+
+            self.minv(R_T1, R_RZ, true)?;
+            self.msqr(R_T2, R_T1, true)?;
+            self.mmul(R_T3, R_T2, R_T1, true)?;
+            self.mmul(R_RX, R_RX, R_T2, true)?;
+            self.mmul(R_RY, R_RY, R_T3, true)?;
+            self.mmul(R_T1, R_RX, R_ONE, true)?;
+            self.mmul(R_T2, R_RY, R_ONE, true)?;
+
+            Ok((self.read_be(R_T1)?, self.read_be(R_T2)?))
+        }
+        .await;
+        self.scrub_regs();
+        res
+    }
+}
+
+fn sub_be(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut borrow = 0u16;
+    for i in (0..32).rev() {
+        let diff = u16::from(a[i])
+            .wrapping_sub(u16::from(b[i]))
+            .wrapping_sub(borrow);
+        out[i] = diff as u8;
+        borrow = (diff >> 8) & 1;
+    }
+    out
+}
+
+fn reduce_mod_n(x: &[u8; 32]) -> [u8; 32] {
+    if ct_lt_be(x, &P256_N_BE) {
+        *x
+    } else {
+        sub_be(x, &P256_N_BE)
     }
 }
 

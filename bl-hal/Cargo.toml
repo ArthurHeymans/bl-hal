@@ -27,7 +27,7 @@ embedded-io-async = "0.7"
 embedded-storage = "0.3"
 hmac = { version = "0.12", default-features = false, optional = true }
 openthread-driver = { version = "0.1", optional = true }
-p256 = { version = "0.13", default-features = false, features = ["arithmetic"], optional = true }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "expose-field"], optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 rand_core = { version = "0.6", default-features = false }
 riscv = { version = "0.16" }

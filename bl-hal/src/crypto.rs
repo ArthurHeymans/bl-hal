@@ -6,6 +6,8 @@ use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+#[cfg(feature = "embassy")]
+use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
 use crate::pac;
@@ -14,14 +16,73 @@ use crate::trng::Trng;
 
 const TIMEOUT_SPINS: u32 = 2_000_000;
 
+#[cfg(feature = "embassy")]
+static SHA_WAKER: AtomicWaker = AtomicWaker::new();
+#[cfg(feature = "embassy")]
+pub(crate) static PKA_WAKER: AtomicWaker = AtomicWaker::new();
+#[cfg(feature = "embassy")]
+static SEC_ENG_IRQ_BOUND: AtomicBool = AtomicBool::new(false);
+
+/// Interrupt handler for `SEC_ENG_ID0` (IRQ 26): wakes async `SE_SHA_0` and `SE_PKA_0` waiters.
+#[cfg(feature = "embassy")]
+pub struct InterruptHandler;
+
+#[cfg(feature = "embassy")]
+impl crate::interrupt::typelevel::Handler<crate::interrupt::typelevel::SEC_ENG_ID0>
+    for InterruptHandler
+{
+    unsafe fn on_interrupt() {
+        let regs = pac::SEC_ENG;
+        if regs.se_sha_0_ctrl().read().int() {
+            regs.se_sha_0_ctrl().modify(|w| {
+                w.set_int_clr_1t(true);
+                w.set_int_mask(true);
+            });
+            SHA_WAKER.wake();
+        }
+        if regs.se_pka_0_ctrl_0().read().int() {
+            regs.se_pka_0_ctrl_0().modify(|w| {
+                w.set_int_clr_1t(true);
+                w.set_int_mask(true);
+            });
+            PKA_WAKER.wake();
+        }
+    }
+}
+
+/// Enable `SEC_ENG_ID0` (IRQ 26) for async `SE_SHA_0` and `SE_PKA_0` operations.
+#[cfg(feature = "embassy")]
+pub fn enable_irq(
+    _irq: impl crate::interrupt::typelevel::Binding<
+        crate::interrupt::typelevel::SEC_ENG_ID0,
+        InterruptHandler,
+    >,
+) {
+    use crate::interrupt::typelevel::Interrupt as _;
+    let regs = pac::SEC_ENG;
+    regs.se_sha_0_ctrl().modify(|w| {
+        w.set_int_clr_1t(true);
+        w.set_int_mask(true);
+    });
+    regs.se_pka_0_ctrl_0().modify(|w| {
+        w.set_int_clr_1t(true);
+        w.set_int_mask(true);
+    });
+    SEC_ENG_IRQ_BOUND.store(true, Ordering::Release);
+    crate::rt::enable_irq(crate::interrupt::typelevel::SEC_ENG_ID0::IRQ);
+}
+
 #[repr(align(32))]
 struct AlignedBuf<const N: usize>(UnsafeCell<[u8; N]>);
 unsafe impl<const N: usize> Sync for AlignedBuf<N> {}
 
-// Static uncached-alias DMA buffers for SHA-256 (64B block) and AES (256B = 16 blocks).
-static SHA_BLK: AlignedBuf<64> = AlignedBuf(UnsafeCell::new([0; 64]));
+// Static uncached-alias DMA buffers for SHA (256B = 4 blocks for 2-block PBKDF2 bursts),
+// AES (256B = 16 blocks), and GMAC link descriptor (40B padded to 64B) + data buffer (256B).
+static SHA_BLK: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
 static AES_IN: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
 static AES_OUT: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
+static GMAC_LINK: AlignedBuf<64> = AlignedBuf(UnsafeCell::new([0; 64]));
+static GMAC_BUF: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
 
 #[inline]
 fn uncached_addr(ptr: *mut u8) -> *mut u8 {
@@ -255,7 +316,7 @@ impl Sha256<'_> {
 
     fn cleanup_sha(&mut self) {
         pac::SEC_ENG.se_sha_0_ctrl().modify(|w| w.set_en(false));
-        scrub_uncached(SHA_BLK.0.get().cast::<u8>(), 64);
+        scrub_uncached(SHA_BLK.0.get().cast::<u8>(), 256);
         self.mode = 0;
         self.buf_len = 0;
         self.total_bytes = 0;
@@ -343,36 +404,219 @@ impl Sha256<'_> {
         res
     }
 
+    /// Run a single 2-block (128-byte) SHA-1 digest directly from uncached `src_addr`
+    /// and read the 5 little-endian digest words.
+    #[inline]
+    fn sha1_two_blocks_raw(src_addr: u32) -> Result<[u32; 5], Error> {
+        let regs = pac::SEC_ENG;
+        regs.se_sha_0_msa().write_value(src_addr);
+        let mut ctrl = pac::sec_eng::regs::SeShaCtrl(0);
+        ctrl.set_mode(2); // SHA-1
+        ctrl.set_en(true);
+        ctrl.set_hash_sel(false);
+        ctrl.set_msg_len(2);
+        regs.se_sha_0_ctrl().write_value(ctrl);
+        ctrl.set_trig_1t(true);
+        regs.se_sha_0_ctrl().write_value(ctrl);
+        Self::wait_idle()?;
+        Ok([
+            regs.se_sha_0_hash_l(0).read(),
+            regs.se_sha_0_hash_l(1).read(),
+            regs.se_sha_0_hash_l(2).read(),
+            regs.se_sha_0_hash_l(3).read(),
+            regs.se_sha_0_hash_l(4).read(),
+        ])
+    }
+
+    /// Pre-fill inner (0..128) and outer (128..256) 2-block SHA-1 frames for PBKDF2-HMAC-SHA1.
+    /// Every iteration hashes 64 B pad || 20 B digest = 84 bytes (672 bits).
+    fn fill_pbkdf2_pads(base: *mut u8, k_block: &[u8; 64]) {
+        let bit_len_84 = (84u64 * 8).to_be_bytes();
+        for (i, &kb) in k_block.iter().enumerate() {
+            unsafe {
+                base.add(i).write_volatile(kb ^ 0x36);
+                base.add(128 + i).write_volatile(kb ^ 0x5C);
+            }
+        }
+        for off in [0usize, 128usize] {
+            unsafe {
+                base.add(off + 84).write_volatile(0x80);
+                for j in 85..120 {
+                    base.add(off + j).write_volatile(0);
+                }
+                for (j, &b) in bit_len_84.iter().enumerate() {
+                    base.add(off + 120 + j).write_volatile(b);
+                }
+            }
+        }
+    }
+
     /// Derive a 32-byte key via PBKDF2-HMAC-SHA1 (e.g. WPA2-PSK PMK, 4096 iterations) using
-    /// `SEC_ENG` hardware SHA-1.
+    /// `SEC_ENG` hardware SHA-1 with precomputed `ipad`/`opad` and 2-block (128 B) DMA bursts.
     pub fn pbkdf2_hmac_sha1(
         &mut self,
         password: &[u8],
         salt: &[u8],
         iterations: u32,
     ) -> Result<[u8; 32], Error> {
-        let mut out = [0u8; 32];
+        let mut k_block = [0u8; 64];
+        if password.len() > 64 {
+            let h = self.digest_sha1(password)?;
+            k_block[..20].copy_from_slice(&h);
+        } else {
+            k_block[..password.len()].copy_from_slice(password);
+        }
+
+        let base = uncached_addr(SHA_BLK.0.get().cast::<u8>());
+        let inner_ptr = base;
+        let outer_ptr = unsafe { base.add(128) };
+
         let mut salt_blk = [0u8; 68];
         let slen = salt.len().min(64);
         salt_blk[..slen].copy_from_slice(&salt[..slen]);
 
-        for block_idx in 1u32..=2 {
-            salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
-            let mut u = self.hmac_sha1(password, &salt_blk[..slen + 4])?;
-            let mut t = u;
-            for _ in 1..iterations {
-                u = self.hmac_sha1(password, &u)?;
-                for j in 0..20 {
-                    t[j] ^= u[j];
+        let mut out = [0u8; 32];
+        let res = (|| -> Result<[u8; 32], Error> {
+            for block_idx in 1u32..=2 {
+                salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
+                let u0_bytes = self.hmac_sha1(password, &salt_blk[..slen + 4])?;
+                Self::fill_pbkdf2_pads(base, &k_block);
+                pac::SEC_ENG.se_sha_0_endian().write_value(1);
+
+                let mut u = [0u32; 5];
+                for i in 0..5 {
+                    u[i] = u32::from_le_bytes([
+                        u0_bytes[i * 4],
+                        u0_bytes[i * 4 + 1],
+                        u0_bytes[i * 4 + 2],
+                        u0_bytes[i * 4 + 3],
+                    ]);
                 }
+                let mut t = u;
+                let inner_msg = unsafe { inner_ptr.add(64) as *mut u32 };
+                let outer_msg = unsafe { outer_ptr.add(64) as *mut u32 };
+                let inner_addr = inner_ptr as u32;
+                let outer_addr = outer_ptr as u32;
+
+                for _ in 1..iterations {
+                    for (i, &w) in u.iter().enumerate() {
+                        unsafe { inner_msg.add(i).write_volatile(w) };
+                    }
+                    fence_before_dma();
+                    let inner_h = Self::sha1_two_blocks_raw(inner_addr)?;
+                    for (i, &w) in inner_h.iter().enumerate() {
+                        unsafe { outer_msg.add(i).write_volatile(w) };
+                    }
+                    fence_before_dma();
+                    u = Self::sha1_two_blocks_raw(outer_addr)?;
+                    for j in 0..5 {
+                        t[j] ^= u[j];
+                    }
+                }
+
+                let mut t_bytes = [0u8; 20];
+                for i in 0..5 {
+                    t_bytes[i * 4..(i + 1) * 4].copy_from_slice(&t[i].to_le_bytes());
+                }
+                if block_idx == 1 {
+                    out[0..20].copy_from_slice(&t_bytes);
+                } else {
+                    out[20..32].copy_from_slice(&t_bytes[0..12]);
+                }
+                scrub_bytes(&mut t_bytes);
             }
-            if block_idx == 1 {
-                out[0..20].copy_from_slice(&t);
-            } else {
-                out[20..32].copy_from_slice(&t[0..12]);
-            }
+            Ok(out)
+        })();
+        scrub_bytes(&mut k_block);
+        self.cleanup_sha();
+        res
+    }
+
+    /// Async counterpart to [`Sha256::pbkdf2_hmac_sha1`] that yields periodically so other
+    /// thread-mode Embassy tasks (such as TrouBLE SMP or `embassy-net`) never starve during
+    /// 4,096-round WPA2 key derivation.
+    #[cfg(feature = "embassy")]
+    pub async fn pbkdf2_hmac_sha1_async(
+        &mut self,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+    ) -> Result<[u8; 32], Error> {
+        let mut k_block = [0u8; 64];
+        if password.len() > 64 {
+            let h = self.digest_sha1(password)?;
+            k_block[..20].copy_from_slice(&h);
+        } else {
+            k_block[..password.len()].copy_from_slice(password);
         }
-        Ok(out)
+
+        let base = uncached_addr(SHA_BLK.0.get().cast::<u8>());
+        let inner_ptr = base;
+        let outer_ptr = unsafe { base.add(128) };
+
+        let mut salt_blk = [0u8; 68];
+        let slen = salt.len().min(64);
+        salt_blk[..slen].copy_from_slice(&salt[..slen]);
+
+        let mut out = [0u8; 32];
+        let res = async {
+            for block_idx in 1u32..=2 {
+                salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
+                let u0_bytes = self.hmac_sha1(password, &salt_blk[..slen + 4])?;
+                Self::fill_pbkdf2_pads(base, &k_block);
+                pac::SEC_ENG.se_sha_0_endian().write_value(1);
+
+                let mut u = [0u32; 5];
+                for i in 0..5 {
+                    u[i] = u32::from_le_bytes([
+                        u0_bytes[i * 4],
+                        u0_bytes[i * 4 + 1],
+                        u0_bytes[i * 4 + 2],
+                        u0_bytes[i * 4 + 3],
+                    ]);
+                }
+                let mut t = u;
+                let inner_msg = unsafe { inner_ptr.add(64) as *mut u32 };
+                let outer_msg = unsafe { outer_ptr.add(64) as *mut u32 };
+                let inner_addr = inner_ptr as u32;
+                let outer_addr = outer_ptr as u32;
+
+                for iter in 1..iterations {
+                    for (i, &w) in u.iter().enumerate() {
+                        unsafe { inner_msg.add(i).write_volatile(w) };
+                    }
+                    fence_before_dma();
+                    let inner_h = Self::sha1_two_blocks_raw(inner_addr)?;
+                    for (i, &w) in inner_h.iter().enumerate() {
+                        unsafe { outer_msg.add(i).write_volatile(w) };
+                    }
+                    fence_before_dma();
+                    u = Self::sha1_two_blocks_raw(outer_addr)?;
+                    for j in 0..5 {
+                        t[j] ^= u[j];
+                    }
+                    if (iter & 0x3F) == 0 {
+                        embassy_futures::yield_now().await;
+                    }
+                }
+
+                let mut t_bytes = [0u8; 20];
+                for i in 0..5 {
+                    t_bytes[i * 4..(i + 1) * 4].copy_from_slice(&t[i].to_le_bytes());
+                }
+                if block_idx == 1 {
+                    out[0..20].copy_from_slice(&t_bytes);
+                } else {
+                    out[20..32].copy_from_slice(&t_bytes[0..12]);
+                }
+                scrub_bytes(&mut t_bytes);
+            }
+            Ok(out)
+        }
+        .await;
+        scrub_bytes(&mut k_block);
+        self.cleanup_sha();
+        res
     }
 
     /// Feed arbitrary bytes into the running SHA-256 hash.
@@ -672,6 +916,17 @@ impl Aes<'_> {
     }
 
     /// AES-CTR encrypt/decrypt (`input.len() == output.len()`, multiple of 16 bytes).
+    pub fn crypt_ctr(
+        &mut self,
+        key: AesKey<'_>,
+        iv: &[u8; 16],
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        self.run(1, false, key, Some(iv), input, AesOutput::All(output))
+    }
+
+    /// AES-CTR encrypt/decrypt (`input.len() == output.len()`, multiple of 16 bytes).
     pub fn apply_ctr(
         &mut self,
         key: AesKey<'_>,
@@ -912,6 +1167,209 @@ impl Aes<'_> {
             payload.fill(0);
             return Ok(false);
         }
+        Ok(true)
+    }
+
+    /// Run `SE_GMAC_0` hardware GHASH over `blocks` (multiple of 16 bytes) updating the
+    /// 16-byte accumulator inside `GMAC_LINK` in-place.
+    fn gmac_run_blocks(link_ptr: *mut u8, buf_ptr: *mut u8, len: usize) -> Result<(), Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        debug_assert!(len.is_multiple_of(16) && len <= 256);
+        let regs = pac::SEC_ENG;
+        let link_words = link_ptr as *mut u32;
+        let ctrl_word = ((len / 16) as u32) << 16;
+        unsafe {
+            link_words.add(0).write_volatile(ctrl_word);
+            link_words.add(1).write_volatile(buf_ptr as u32);
+        }
+        fence_before_dma();
+
+        regs.se_gmac_0_lca().write_value(link_ptr as u32);
+        regs.se_gmac_0_ctrl_0().modify(|w| w.set_trig_1t(true));
+        delay_4_cycles();
+        for _ in 0..TIMEOUT_SPINS {
+            if !regs.se_gmac_0_ctrl_0().read().busy() {
+                fence_after_dma();
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(Error::Timeout)
+    }
+
+    /// Compute NIST SP 800-38D `GHASH(H, aad || pad || ct || pad || len(aad) || len(ct))`
+    /// using BL616/BL618 hardware `SE_GMAC_0`.
+    pub fn ghash(&mut self, h: &[u8; 16], aad: &[u8], ct: &[u8]) -> Result<[u8; 16], Error> {
+        let regs = pac::SEC_ENG;
+        regs.se_gmac_0_ctrl_0().modify(|w| {
+            w.set_t_endian(true);
+            w.set_h_endian(false);
+            w.set_x_endian(true);
+            w.set_en(true);
+        });
+
+        let link_ptr = uncached_addr(GMAC_LINK.0.get().cast::<u8>());
+        let buf_ptr = uncached_addr(GMAC_BUF.0.get().cast::<u8>());
+
+        // Zero link struct (including 16-byte result accumulator at offset 0x18) and write H at 0x08.
+        // SE_GMAC_0 expects H in reversed 32-bit big-endian word order (key0 = H[12..16]..key3 = H[0..4]).
+        for i in 0..40 {
+            unsafe { link_ptr.add(i).write_volatile(0) };
+        }
+        let link_words = link_ptr as *mut u32;
+        unsafe {
+            link_words.add(2).write_volatile(u32::from_be_bytes([h[12], h[13], h[14], h[15]]));
+            link_words.add(3).write_volatile(u32::from_be_bytes([h[8], h[9], h[10], h[11]]));
+            link_words.add(4).write_volatile(u32::from_be_bytes([h[4], h[5], h[6], h[7]]));
+            link_words.add(5).write_volatile(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+        }
+
+        let feed_padded = |data: &[u8]| -> Result<(), Error> {
+            let mut off = 0usize;
+            while off < data.len() {
+                let take = (data.len() - off).min(256);
+                let padded = (take + 15) & !15;
+                for i in 0..take {
+                    unsafe { buf_ptr.add(i).write_volatile(data[off + i]) };
+                }
+                for i in take..padded {
+                    unsafe { buf_ptr.add(i).write_volatile(0) };
+                }
+                Self::gmac_run_blocks(link_ptr, buf_ptr, padded)?;
+                off += take;
+            }
+            Ok(())
+        };
+
+        let res = (|| -> Result<[u8; 16], Error> {
+            feed_padded(aad)?;
+            feed_padded(ct)?;
+            let mut len_blk = [0u8; 16];
+            len_blk[0..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+            len_blk[8..16].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+            for (i, &b) in len_blk.iter().enumerate() {
+                unsafe { buf_ptr.add(i).write_volatile(b) };
+            }
+            Self::gmac_run_blocks(link_ptr, buf_ptr, 16)?;
+
+            let mut out = [0u8; 16];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = unsafe { link_ptr.add(24 + i).read_volatile() };
+            }
+            Ok(out)
+        })();
+
+        regs.se_gmac_0_ctrl_0().modify(|w| w.set_en(false));
+        scrub_uncached(GMAC_LINK.0.get().cast::<u8>(), 40);
+        scrub_uncached(GMAC_BUF.0.get().cast::<u8>(), 256);
+        res
+    }
+
+    fn gcm_apply_ctr(
+        &mut self,
+        key: AesKey<'_>,
+        nonce: &[u8; 12],
+        payload: &mut [u8],
+    ) -> Result<[u8; 16], Error> {
+        // J0 = nonce || 0x00000001; S = AES_ECB(key, J0); payload CTR starts at counter = 2.
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(nonce);
+        j0[15] = 1;
+        let mut s = [0u8; 16];
+        self.encrypt_ecb(key, &j0, &mut s)?;
+
+        let mut ctr = j0;
+        ctr[15] = 2;
+        let full = payload.len() & !15;
+        if full > 0 {
+            let mut off = 0usize;
+            while off < full {
+                let chunk = (full - off).min(256);
+                let mut tmp = [0u8; 256];
+                tmp[..chunk].copy_from_slice(&payload[off..off + chunk]);
+                self.crypt_ctr(key, &ctr, &tmp[..chunk], &mut payload[off..off + chunk])?;
+                let next_c = u32::from_be_bytes([ctr[12], ctr[13], ctr[14], ctr[15]])
+                    .wrapping_add((chunk / 16) as u32);
+                ctr[12..16].copy_from_slice(&next_c.to_be_bytes());
+                off += chunk;
+            }
+        }
+        let rem = payload.len() - full;
+        if rem > 0 {
+            let mut ks = [0u8; 16];
+            self.encrypt_ecb(key, &ctr, &mut ks)?;
+            for i in 0..rem {
+                payload[full + i] ^= ks[i];
+            }
+            scrub_bytes(&mut ks);
+        }
+        Ok(s)
+    }
+
+    /// Hardware-accelerated AES-128/256-GCM authenticated encryption in-place
+    /// (`SE_AES_0` CTR + `SE_GMAC_0` GHASH, NIST SP 800-38D, 12-byte nonce, 16-byte tag).
+    pub fn encrypt_gcm(
+        &mut self,
+        key: AesKey<'_>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 16], Error> {
+        let mut h = [0u8; 16];
+        self.encrypt_ecb(key, &[0u8; 16], &mut h)?;
+        let mut s = self.gcm_apply_ctr(key, nonce, payload)?;
+        let g = self.ghash(&h, aad, payload);
+        scrub_bytes(&mut h);
+        let g = match g {
+            Ok(g) => g,
+            Err(e) => {
+                scrub_bytes(&mut s);
+                return Err(e);
+            }
+        };
+        let mut tag = [0u8; 16];
+        for i in 0..16 {
+            tag[i] = g[i] ^ s[i];
+        }
+        scrub_bytes(&mut s);
+        Ok(tag)
+    }
+
+    /// Hardware-accelerated AES-128/256-GCM authenticated decryption in-place
+    /// (`SE_GMAC_0` GHASH + `SE_AES_0` CTR). Verifies the 16-byte tag in constant time
+    /// before decrypting; on mismatch returns `Ok(false)` and leaves `payload` zeroed.
+    pub fn decrypt_gcm(
+        &mut self,
+        key: AesKey<'_>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<bool, Error> {
+        let mut h = [0u8; 16];
+        self.encrypt_ecb(key, &[0u8; 16], &mut h)?;
+        let g = self.ghash(&h, aad, payload);
+        scrub_bytes(&mut h);
+        let g = g?;
+
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(nonce);
+        j0[15] = 1;
+        let mut s = [0u8; 16];
+        self.encrypt_ecb(key, &j0, &mut s)?;
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= (g[i] ^ s[i]) ^ tag[i];
+        }
+        scrub_bytes(&mut s);
+        if diff != 0 {
+            payload.fill(0);
+            return Ok(false);
+        }
+        let mut s2 = self.gcm_apply_ctr(key, nonce, payload)?;
+        scrub_bytes(&mut s2);
         Ok(true)
     }
 }

@@ -150,6 +150,23 @@ impl SecEng {
     pub const fn se_pka_0_rw(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0340usize) as _) }
     }
+    ///GMAC control and status register.
+    #[inline(always)]
+    pub const fn se_gmac_0_ctrl_0(
+        self,
+    ) -> crate::common::Reg<regs::SeGmacCtrl0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0500usize) as _) }
+    }
+    ///GMAC link control structure address.
+    #[inline(always)]
+    pub const fn se_gmac_0_lca(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0504usize) as _) }
+    }
+    ///GMAC status register.
+    #[inline(always)]
+    pub const fn se_gmac_0_status(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0508usize) as _) }
+    }
 }
 pub mod regs {
     #[repr(transparent)]
@@ -662,6 +679,53 @@ pub mod regs {
         #[inline(always)]
         fn default() -> SeTrngCtrl0 {
             SeTrngCtrl0(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct SeGmacCtrl0(pub u32);
+    impl SeGmacCtrl0 {
+        #[inline(always)]
+        pub const fn busy(&self) -> bool {
+            ((self.0 >> 0usize) & 0x01) != 0
+        }
+        #[inline(always)]
+        pub fn set_trig_1t(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub fn set_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
+        }
+        #[inline(always)]
+        pub const fn int(&self) -> bool {
+            ((self.0 >> 8usize) & 0x01) != 0
+        }
+        #[inline(always)]
+        pub fn set_int_clr_1t(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+        #[inline(always)]
+        pub fn set_int_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 11usize)) | (((val as u32) & 0x01) << 11usize);
+        }
+        #[inline(always)]
+        pub fn set_t_endian(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub fn set_h_endian(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
+        }
+        #[inline(always)]
+        pub fn set_x_endian(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 14usize)) | (((val as u32) & 0x01) << 14usize);
+        }
+    }
+    impl Default for SeGmacCtrl0 {
+        #[inline(always)]
+        fn default() -> SeGmacCtrl0 {
+            SeGmacCtrl0(0)
         }
     }
 }

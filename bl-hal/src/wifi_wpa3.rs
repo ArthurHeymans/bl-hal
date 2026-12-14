@@ -4,12 +4,12 @@
 use p256::elliptic_curve::Field;
 use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::{AffinePoint, EncodedPoint, NonZeroScalar, ProjectivePoint, Scalar, U256};
-use subtle::ConstantTimeEq;
+use p256::{AffinePoint, EncodedPoint, FieldElement, NonZeroScalar, ProjectivePoint, Scalar, U256};
+use subtle::{ConditionallySelectable, ConstantTimeEq};
 
 use crate::crypto::{Error as CryptoError, scrub_bytes};
 use crate::pka::{P256_P_BE, ct_lt_be, ct_select_32};
-use crate::wifi_wpa2::{CryptoBackend, Ptk};
+pub use crate::wifi_wpa2::{CryptoBackend, Ptk, SoftCrypto, WifiCrypto};
 
 /// IEEE 802.11 SAE finite cyclic group 19 (NIST P-256 / secp256r1).
 pub const SAE_GROUP_P256: u16 = 19;
@@ -241,6 +241,51 @@ impl SaeSession {
 
         let mut scalar = [0u8; 32];
         scalar.copy_from_slice(&own_scalar.to_bytes());
+        Some(Self {
+            pwe: ProjectivePoint::from(pwe),
+            rand,
+            own_scalar,
+            own_commit: SaeCommit {
+                scalar,
+                element_x,
+                element_y,
+            },
+            send_confirm: 0,
+        })
+    }
+
+    /// Start a new WPA3-SAE H2E (Hash-to-Element, IEEE 802.11-2020 §12.4.4.2.3) session
+    /// from a precomputed password element `pt` (from [`derive_pt_h2e`]).
+    ///
+    /// Unlike Hunting-and-Pecking, H2E is constant-time by construction (no 40-iteration loop).
+    pub fn from_pt(
+        pt: &AffinePoint,
+        own_mac: &[u8; 6],
+        peer_mac: &[u8; 6],
+        rand_bytes: [u8; 32],
+        mask_bytes: [u8; 32],
+        crypto: &mut impl CryptoBackend,
+    ) -> Option<Self> {
+        let pwe = derive_pwe_h2e(pt, own_mac, peer_mac, crypto).ok()?;
+        let one_nz = NonZeroScalar::new(Scalar::ONE).unwrap();
+        let rand = NonZeroScalar::from_uint(U256::from_be_slice(&rand_bytes))
+            .into_option()
+            .unwrap_or(one_nz);
+        let mask = NonZeroScalar::from_uint(U256::from_be_slice(&mask_bytes))
+            .into_option()
+            .unwrap_or(one_nz);
+        let own_scalar = *rand + *mask;
+        if bool::from(own_scalar.is_zero()) {
+            return None;
+        }
+
+        let neg_mask_bytes: [u8; 32] = (-*mask).to_bytes().into();
+        let pwe_sec1 = pwe.to_encoded_point(false);
+        let pwe_x: [u8; 32] = pwe_sec1.x()?.as_slice().try_into().ok()?;
+        let pwe_y: [u8; 32] = pwe_sec1.y()?.as_slice().try_into().ok()?;
+        let (element_x, element_y) = crypto.p256_point_mul(&neg_mask_bytes, &pwe_x, &pwe_y).ok()?;
+        let scalar: [u8; 32] = own_scalar.to_bytes().into();
+
         Some(Self {
             pwe: ProjectivePoint::from(pwe),
             rand,
@@ -580,6 +625,202 @@ impl IgtkSession {
     }
 }
 
+/// HKDF-Expand-SHA256 (`L <= 64`) using `CryptoBackend::hmac_sha256`.
+fn hkdf_expand_sha256(
+    prk: &[u8; 32],
+    info: &[u8],
+    out: &mut [u8],
+    crypto: &mut impl CryptoBackend,
+) -> Result<(), CryptoError> {
+    let mut written = 0usize;
+    let mut counter = 1u8;
+    let mut prev = crate::crypto::SecretBuf::<32>::zeroed();
+    let mut buf = crate::crypto::SecretBuf::<128>::zeroed();
+    while written < out.len() {
+        let mut len = 0usize;
+        if counter > 1 {
+            buf[..32].copy_from_slice(&prev[..]);
+            len = 32;
+        }
+        if len + info.len() + 1 > buf.len() {
+            return Err(CryptoError::InvalidLength);
+        }
+        buf[len..len + info.len()].copy_from_slice(info);
+        len += info.len();
+        buf[len] = counter;
+        len += 1;
+        let blk = crypto.hmac_sha256(prk, &buf[..len])?;
+        prev.copy_from_slice(&blk);
+        let take = (out.len() - written).min(32);
+        out[written..written + take].copy_from_slice(&blk[..take]);
+        written += take;
+        counter = counter.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// Reduce a 48-byte big-endian unsigned integer modulo P-256 prime `p` into a `FieldElement`.
+fn reduce_48_mod_p(bytes: &[u8; 48]) -> FieldElement {
+    // bytes = hi16 * 2^256 + lo32. 2^256 mod p = 2^224 - 2^192 - 2^96 + 1.
+    const TWO_256_MOD_P: [u8; 32] = [
+        0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01,
+    ];
+    let mut hi_be = [0u8; 32];
+    hi_be[16..32].copy_from_slice(&bytes[0..16]);
+    let mut lo_be = [0u8; 32];
+    lo_be.copy_from_slice(&bytes[16..48]);
+
+    let hi = FieldElement::from_bytes(&hi_be.into()).unwrap();
+    let r_mod_p = FieldElement::from_bytes(&TWO_256_MOD_P.into()).unwrap();
+    let lo_u = U256::from_be_slice(&lo_be);
+    let lo_reduced = if ct_lt_be(&lo_be, &P256_P_BE) {
+        lo_be
+    } else {
+        let mut sub = [0u8; 32];
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let d = u16::from(lo_be[i])
+                .wrapping_sub(u16::from(P256_P_BE[i]))
+                .wrapping_sub(borrow);
+            sub[i] = d as u8;
+            borrow = (d >> 8) & 1;
+        }
+        let _ = lo_u;
+        sub
+    };
+    let lo = FieldElement::from_bytes(&lo_reduced.into()).unwrap();
+    hi * r_mod_p + lo
+}
+
+/// RFC 9380 §6.6.2 / IEEE 802.11-2020 §12.4.4.2.3 constant-time Simplified SWU map to NIST P-256
+/// (`a = -3`, `b = P256_B`, `Z = -10`).
+fn sswu_map_to_p256(u: FieldElement) -> AffinePoint {
+    const P256_B_BE: [u8; 32] = [
+        0x5A, 0xC6, 0x35, 0xD8, 0xAA, 0x3A, 0x93, 0xE7, 0xB3, 0xEB, 0xBD, 0x55, 0x76, 0x98, 0x86,
+        0xBC, 0x65, 0x1D, 0x06, 0xB0, 0xCC, 0x53, 0xB0, 0xF6, 0x3B, 0xCE, 0x3C, 0x3E, 0x27, 0xD2,
+        0x60, 0x4B,
+    ];
+    let one = FieldElement::ONE;
+    let a = -(one + one + one); // -3
+    let b = FieldElement::from_bytes(&P256_B_BE.into()).unwrap();
+    let two = one + one;
+    let ten = (two + two + one) * two;
+    let z = -ten; // Z = -10
+
+    let tv1 = u.square() * z;
+    let tv2 = tv1.square() + tv1;
+    let tv2_zero = tv2.is_zero();
+    let inv_tv2 = tv2.invert().unwrap_or(FieldElement::ZERO);
+    let a_inv = a.invert().unwrap();
+    let x1_nz = (-b * a_inv) * (one + inv_tv2);
+    let x1_z = b * (z * a).invert().unwrap();
+    let x1 = FieldElement::conditional_select(&x1_nz, &x1_z, tv2_zero);
+    let gx1 = x1.square() * x1 + a * x1 + b;
+
+    let x2 = tv1 * x1;
+    let gx2 = x2.square() * x2 + a * x2 + b;
+
+    let y1_opt = gx1.sqrt();
+    let gx1_is_sq = y1_opt.is_some();
+    let y1 = y1_opt.unwrap_or(FieldElement::ZERO);
+    let y2 = gx2.sqrt().unwrap_or(FieldElement::ZERO);
+
+    let x = FieldElement::conditional_select(&x2, &x1, gx1_is_sq);
+    let mut y = FieldElement::conditional_select(&y2, &y1, gx1_is_sq);
+
+    // Fix sign of y to match parity of u (RFC 9380 §6.6.2 step 11).
+    let flip = y.is_odd() ^ u.is_odd();
+    y = FieldElement::conditional_select(&y, &(-y), flip);
+
+    let mut sec1 = [0u8; 65];
+    sec1[0] = 0x04;
+    sec1[1..33].copy_from_slice(&x.to_bytes());
+    sec1[33..65].copy_from_slice(&y.to_bytes());
+    let pt = EncodedPoint::from_bytes(sec1).expect("valid SSWU SEC1");
+    Option::from(AffinePoint::from_encoded_point(&pt)).expect("SSWU point on P-256")
+}
+
+/// Derive the Group 19 (NIST P-256) Password Element intermediate `PT` via Hash-to-Element (H2E)
+/// per IEEE 802.11-2020 §12.4.4.2.3.
+pub fn derive_pt_h2e(
+    passphrase: &[u8],
+    ssid: &[u8],
+    identifier: &[u8],
+    crypto: &mut impl CryptoBackend,
+) -> Result<AffinePoint, CryptoError> {
+    if passphrase.len() + identifier.len() > 256 {
+        return Err(CryptoError::InvalidLength);
+    }
+    let mut ikm = crate::crypto::SecretBuf::<256>::zeroed();
+    ikm[..passphrase.len()].copy_from_slice(passphrase);
+    ikm[passphrase.len()..passphrase.len() + identifier.len()].copy_from_slice(identifier);
+    let pwd_seed = crate::crypto::SecretBuf::new(
+        crypto.hmac_sha256(ssid, &ikm[..passphrase.len() + identifier.len()])?,
+    );
+
+    let mut val1 = crate::crypto::SecretBuf::<48>::zeroed();
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1[..], crypto)?;
+    let p1 = sswu_map_to_p256(reduce_48_mod_p(&val1));
+
+    let mut val2 = crate::crypto::SecretBuf::<48>::zeroed();
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2[..], crypto)?;
+    let p2 = sswu_map_to_p256(reduce_48_mod_p(&val2));
+
+    Ok((ProjectivePoint::from(p1) + ProjectivePoint::from(p2)).to_affine())
+}
+
+/// Derive the Group 19 (NIST P-256) H2E Password Element `PWE = val * PT`
+/// per IEEE 802.11-2020 §12.4.4.2.3, using `CryptoBackend::p256_point_mul`.
+pub fn derive_pwe_h2e(
+    pt: &AffinePoint,
+    mac_a: &[u8; 6],
+    mac_b: &[u8; 6],
+    crypto: &mut impl CryptoBackend,
+) -> Result<AffinePoint, CryptoError> {
+    let mut addrs = [0u8; 12];
+    if mac_a >= mac_b {
+        addrs[0..6].copy_from_slice(mac_a);
+        addrs[6..12].copy_from_slice(mac_b);
+    } else {
+        addrs[0..6].copy_from_slice(mac_b);
+        addrs[6..12].copy_from_slice(mac_a);
+    }
+    let mut val_bytes = crate::crypto::SecretBuf::<32>::zeroed();
+    kdf_sha256(&[0u8; 32], b"SAE H2E PWE", &addrs, &mut val_bytes[..], crypto)?;
+    // val = (val_bytes mod (n - 1)) + 1 (guaranteed in [1, n-1]).
+    let s = <Scalar as Reduce<U256>>::reduce_bytes(&(*val_bytes).into());
+    let val_scalar = if bool::from(s.is_zero()) {
+        Scalar::ONE
+    } else {
+        s
+    };
+    let val_be: [u8; 32] = val_scalar.to_bytes().into();
+
+    let pt_sec1 = pt.to_encoded_point(false);
+    let pt_x: [u8; 32] = pt_sec1
+        .x()
+        .ok_or(CryptoError::InvalidLength)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidLength)?;
+    let pt_y: [u8; 32] = pt_sec1
+        .y()
+        .ok_or(CryptoError::InvalidLength)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidLength)?;
+
+    let (pwe_x, pwe_y) = crypto.p256_point_mul(&val_be, &pt_x, &pt_y)?;
+    let mut sec1 = [0u8; 65];
+    sec1[0] = 0x04;
+    sec1[1..33].copy_from_slice(&pwe_x);
+    sec1[33..65].copy_from_slice(&pwe_y);
+    let enc = EncodedPoint::from_bytes(sec1).map_err(|_| CryptoError::InvalidLength)?;
+    Option::from(AffinePoint::from_encoded_point(&enc)).ok_or(CryptoError::InvalidLength)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,5 +954,30 @@ mod tests {
         frame[mmie + 10..mmie + 18].copy_from_slice(&mic3);
         frame[24] ^= 0x01;
         assert!(!igtk.verify_mmie(&frame, &mut c));
+    }
+
+    #[test]
+    fn sae_h2e_two_party_handshake_agrees_on_pmk_and_confirms() {
+        let sta_mac = [0x7c, 0x3e, 0x82, 0x65, 0xd8, 0x9c];
+        let ap_mac = [0x94, 0x83, 0xc4, 0xba, 0x5b, 0x0e];
+        let mut c = SoftCrypto;
+
+        let pt = derive_pt_h2e(b"hunter2-h2e", b"TestH2E", b"", &mut c).expect("H2E PT");
+        let mut sta =
+            SaeSession::from_pt(&pt, &sta_mac, &ap_mac, [0x13u8; 32], [0x29u8; 32], &mut c)
+                .expect("STA H2E session");
+        let ap = SaeSession::from_pt(&pt, &ap_mac, &sta_mac, [0x37u8; 32], [0x4Bu8; 32], &mut c)
+            .expect("AP H2E session");
+
+        let sta_keys = sta.process_peer_commit(ap.own_commit(), &mut c).expect("STA keys");
+        let ap_keys = ap.process_peer_commit(sta.own_commit(), &mut c).expect("AP keys");
+        assert_eq!(sta_keys.pmk, ap_keys.pmk);
+        assert_eq!(sta_keys.kck, ap_keys.kck);
+        assert_eq!(sta_keys.pmkid, ap_keys.pmkid);
+
+        let sta_conf = sta
+            .build_confirm(&sta_keys.kck, ap.own_commit(), &mut c)
+            .expect("STA confirm");
+        assert!(ap.verify_peer_confirm(&ap_keys.kck, sta.own_commit(), &sta_conf, &mut c));
     }
 }

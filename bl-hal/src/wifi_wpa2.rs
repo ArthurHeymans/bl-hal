@@ -212,7 +212,7 @@ impl CryptoBackend for SoftCrypto {
 
 /// Owned or shared Wi-Fi cryptographic engine: software, owned `SEC_ENG`, or the shared
 /// `SEC_ENG` hub installed via [`crate::crypto::install_shared`] (for Wi-Fi + BLE coex).
-pub(crate) enum WifiCrypto<'d> {
+pub enum WifiCrypto<'d> {
     Soft,
     Hw {
         aes: Aes<'d>,

@@ -6,7 +6,8 @@
 //! allowing `embassy-crypto`, BLE HCI, and Wi-Fi to share hardware crypto safely.
 
 use embassy_crypto::driver::{
-    Aes128Cmac, Aes128Ecb, Error, InOutBuf, P256Ecdh, P256Point, P256Scalar, Rng,
+    Aes128Cmac, Aes128Ecb, Aes128Gcm, Aes256Gcm, Error, InOutBuf, P256Ecdh, P256Point, P256Scalar,
+    Rng,
 };
 
 use crate::crypto::{
@@ -215,3 +216,113 @@ impl P256Ecdh for BlP256Ecdh {
 }
 
 embassy_crypto::p256_ecdh_impl!(BlP256Ecdh);
+
+/// Hardware `SE_AES_0` + `SE_GMAC_0` implementation of [`Aes128Gcm`].
+pub struct BlAes128Gcm;
+
+#[derive(Clone)]
+pub struct Aes128GcmCtx {
+    key: [u8; 16],
+}
+
+impl Drop for Aes128GcmCtx {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.key);
+    }
+}
+
+impl Aes128Gcm for BlAes128Gcm {
+    type Context = Aes128GcmCtx;
+
+    fn init(key: &[u8; 16]) -> Self::Context {
+        Aes128GcmCtx { key: *key }
+    }
+
+    fn encrypt(
+        ctx: &Self::Context,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: InOutBuf<'_, '_, u8>,
+        tag: &mut [u8; 16],
+    ) -> Result<(), Error> {
+        let out = buffer.into_out_with_copied_in();
+        let t = with_aes(|aes| aes.encrypt_gcm(AesKey::Aes128(&ctx.key), nonce, aad, out))
+            .map_err(|_| Error::HardwareError)?;
+        *tag = t;
+        Ok(())
+    }
+
+    fn decrypt(
+        ctx: &Self::Context,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: InOutBuf<'_, '_, u8>,
+        tag: &[u8; 16],
+    ) -> Result<(), Error> {
+        let out = buffer.into_out_with_copied_in();
+        let ok = with_aes(|aes| aes.decrypt_gcm(AesKey::Aes128(&ctx.key), nonce, aad, out, tag))
+            .map_err(|_| Error::HardwareError)?;
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::InvalidSignature)
+        }
+    }
+}
+
+embassy_crypto::aes128_gcm_impl!(BlAes128Gcm);
+
+/// Hardware `SE_AES_0` + `SE_GMAC_0` implementation of [`Aes256Gcm`].
+pub struct BlAes256Gcm;
+
+#[derive(Clone)]
+pub struct Aes256GcmCtx {
+    key: [u8; 32],
+}
+
+impl Drop for Aes256GcmCtx {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.key);
+    }
+}
+
+impl Aes256Gcm for BlAes256Gcm {
+    type Context = Aes256GcmCtx;
+
+    fn init(key: &[u8; 32]) -> Self::Context {
+        Aes256GcmCtx { key: *key }
+    }
+
+    fn encrypt(
+        ctx: &Self::Context,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: InOutBuf<'_, '_, u8>,
+        tag: &mut [u8; 16],
+    ) -> Result<(), Error> {
+        let out = buffer.into_out_with_copied_in();
+        let t = with_aes(|aes| aes.encrypt_gcm(AesKey::Aes256(&ctx.key), nonce, aad, out))
+            .map_err(|_| Error::HardwareError)?;
+        *tag = t;
+        Ok(())
+    }
+
+    fn decrypt(
+        ctx: &Self::Context,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: InOutBuf<'_, '_, u8>,
+        tag: &[u8; 16],
+    ) -> Result<(), Error> {
+        let out = buffer.into_out_with_copied_in();
+        let ok = with_aes(|aes| aes.decrypt_gcm(AesKey::Aes256(&ctx.key), nonce, aad, out, tag))
+            .map_err(|_| Error::HardwareError)?;
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::InvalidSignature)
+        }
+    }
+}
+
+embassy_crypto::aes256_gcm_impl!(BlAes256Gcm);
