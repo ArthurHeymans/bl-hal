@@ -570,10 +570,11 @@ impl Aes<'_> {
         self.run(1, false, key, Some(iv), input, AesOutput::All(output))
     }
 
-    /// Compute the 8-byte RFC 3610 CBC-MAC tag (`M=8, L=2`, IEEE 802.11i CCMP) using `SEC_ENG`
-    /// hardware AES-128 CBC.
+    /// Compute an RFC 3610 CBC-MAC tag (`L=2`) using `SEC_ENG` hardware AES-128 CBC.
+    /// `flags` is `0x59` for `M=8` (IEEE 802.11i CCMP) or `0x49` for `M=4` (BLE AES-CCM).
     fn ccm_cbc_mac_128(
         &mut self,
+        flags: u8,
         key: &[u8; 16],
         nonce: &[u8; 13],
         aad: &[u8],
@@ -584,8 +585,7 @@ impl Aes<'_> {
         }
         // B_0 (16B) + B_1..B_2 (32B for 1..=30B AAD) = 48 bytes (3 AES blocks).
         let mut hdr_blks = [0u8; 48];
-        // Flags: Adata=1 (0x40), M'=(8-2)/2=3 (<<3 = 0x18), L'=2-1=1 -> 0x59
-        hdr_blks[0] = 0x59;
+        hdr_blks[0] = flags;
         hdr_blks[1..14].copy_from_slice(nonce);
         hdr_blks[14..16].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
         hdr_blks[16..18].copy_from_slice(&(aad.len() as u16).to_be_bytes());
@@ -669,7 +669,7 @@ impl Aes<'_> {
         aad: &[u8],
         payload: &mut [u8],
     ) -> Result<[u8; 8], Error> {
-        let mut tag = self.ccm_cbc_mac_128(key, nonce, aad, payload)?;
+        let mut tag = self.ccm_cbc_mac_128(0x59, key, nonce, aad, payload)?;
         let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
         for i in 0..8 {
             tag[i] ^= s0[i];
@@ -688,9 +688,51 @@ impl Aes<'_> {
         tag: &[u8; 8],
     ) -> Result<bool, Error> {
         let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
-        let calc = self.ccm_cbc_mac_128(key, nonce, aad, payload)?;
+        let calc = self.ccm_cbc_mac_128(0x59, key, nonce, aad, payload)?;
         let mut diff = 0u8;
         for i in 0..8 {
+            diff |= (calc[i] ^ s0[i]) ^ tag[i];
+        }
+        if diff != 0 {
+            payload.fill(0);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Hardware-accelerated AES-128-CCM encrypt (`M=4, L=2`, BLE Link Layer) in-place,
+    /// returning the 4-byte encrypted MIC.
+    pub fn ccm_encrypt_128_tag4(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 4], Error> {
+        // Flags: Adata=1 (0x40), M'=(4-2)/2=1 (<<3 = 0x08), L'=2-1=1 -> 0x49
+        let mac = self.ccm_cbc_mac_128(0x49, key, nonce, aad, payload)?;
+        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
+        let mut tag = [0u8; 4];
+        for i in 0..4 {
+            tag[i] = mac[i] ^ s0[i];
+        }
+        Ok(tag)
+    }
+
+    /// Hardware-accelerated AES-128-CCM decrypt & verify (`M=4, L=2`, BLE Link Layer) in-place.
+    /// Returns `Ok(true)` if the 4-byte MIC matches (constant-time comparison).
+    pub fn ccm_decrypt_128_tag4(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; 4],
+    ) -> Result<bool, Error> {
+        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
+        let calc = self.ccm_cbc_mac_128(0x49, key, nonce, aad, payload)?;
+        let mut diff = 0u8;
+        for i in 0..4 {
             diff |= (calc[i] ^ s0[i]) ^ tag[i];
         }
         if diff != 0 {

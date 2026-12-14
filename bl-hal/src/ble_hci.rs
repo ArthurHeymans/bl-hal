@@ -406,9 +406,12 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
         let mut pending_acl_tx: Option<(u8, u16, [u8; MAX_DATA_PDU_LEN])> = None;
 
         loop {
-            // Try flushing any backpressured ACL TX packet before pulling more host frames.
-            if let Some((llid, len, ref buf)) = pending_acl_tx
-                && conn.queue_acl_tx(llid, &buf[..len as usize]).is_ok()
+            // Try flushing any backpressured ACL TX packet once encryption is not paused.
+            if !conn.is_encryption_paused()
+                && let Some((llid, len, ref buf)) = pending_acl_tx
+                && conn
+                    .queue_acl_tx(llid, &buf[..len as usize], &mut sec.aes)
+                    .is_ok()
             {
                 pending_acl_tx = None;
             }
@@ -470,7 +473,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             let mut rx_count = 0usize;
 
             let res = conn
-                .poll_event_async(|llid, payload| {
+                .poll_event_async(&mut sec.trng, &mut sec.aes, |llid, payload| {
                     if rx_count < rx_frames.len() {
                         let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
                         rx_frames[rx_count] = encode_acl_rx(CONN_HANDLE, pb, payload);
@@ -482,6 +485,23 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             // Forward all received ACL PDUs without silent drops.
             for frame in rx_frames.into_iter().take(rx_count) {
                 state.to_host.send(frame).await;
+            }
+
+            if let Some(ltk_req) = conn.take_ltk_request() {
+                state
+                    .to_host
+                    .send(encode_le_ltk_request(
+                        CONN_HANDLE,
+                        &ltk_req.rand,
+                        ltk_req.ediv,
+                    ))
+                    .await;
+            }
+            if let Some(enc_status) = conn.take_encryption_change() {
+                state
+                    .to_host
+                    .send(encode_encryption_change_v1(enc_status, CONN_HANDLE, 0x01))
+                    .await;
             }
 
             // Reclaim ACL TX descriptors actually completed by RW-BLE hardware (`TXDONE == 1`).
@@ -547,19 +567,25 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                         LLID_START
                     };
                     let payload = &body[4..4 + len];
-                    match conn.queue_acl_tx(llid, payload) {
-                        Ok(()) => {}
-                        Err(BleError::TxQueueFull) => {
-                            let mut saved = [0u8; MAX_DATA_PDU_LEN];
-                            saved[..len].copy_from_slice(payload);
-                            *pending_acl_tx = Some((llid, len as u16, saved));
-                        }
-                        Err(_) => {
-                            // Unsendable payload: return credit so host does not leak.
-                            state
-                                .to_host
-                                .send(encode_num_completed_packets(CONN_HANDLE, 1))
-                                .await;
+                    if conn.is_encryption_paused() {
+                        let mut saved = [0u8; MAX_DATA_PDU_LEN];
+                        saved[..len].copy_from_slice(payload);
+                        *pending_acl_tx = Some((llid, len as u16, saved));
+                    } else {
+                        match conn.queue_acl_tx(llid, payload, &mut sec.aes) {
+                            Ok(()) => {}
+                            Err(BleError::TxQueueFull) => {
+                                let mut saved = [0u8; MAX_DATA_PDU_LEN];
+                                saved[..len].copy_from_slice(payload);
+                                *pending_acl_tx = Some((llid, len as u16, saved));
+                            }
+                            Err(_) => {
+                                // Unsendable payload: return credit so host does not leak.
+                                state
+                                    .to_host
+                                    .send(encode_num_completed_packets(CONN_HANDLE, 1))
+                                    .await;
+                            }
                         }
                     }
                 } else if handle == CONN_HANDLE {
@@ -607,7 +633,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                     && let Some(c) = conn
                 {
                     let reason = params[2];
-                    c.disconnect(reason);
+                    c.disconnect_encrypted(reason, &mut sec.aes);
                     state.to_host.send(encode_cmd_status(opcode, 0x00)).await;
                     return true;
                 }
@@ -627,8 +653,9 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                     .await;
                 return was_connected;
             }
-            // SetEventMask / SetEventMaskPage2 / HostBufferSize / LeSetEventMask
-            0x0C01 | 0x0C63 | 0x0C33 | 0x2001 => {
+            // SetEventMask / SetEventMaskPage2 / HostBufferSize / LeSetEventMask /
+            // LeClearResolvingList / LeSetAddrResolutionEnable / LeSetResolvablePrivateAddrTimeout
+            0x0C01 | 0x0C63 | 0x0C33 | 0x2001 | 0x2029 | 0x202D | 0x202E => {
                 state
                     .to_host
                     .send(encode_cmd_complete(opcode, &[0x00]))
@@ -652,13 +679,13 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                     ))
                     .await;
             }
-            // LE_Read_Local_Supported_Features
+            // LE_Read_Local_Supported_Features (bit 0 = LE Encryption)
             0x2003 => {
                 state
                     .to_host
                     .send(encode_cmd_complete(
                         opcode,
-                        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        &[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
                     ))
                     .await;
             }
@@ -802,6 +829,44 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                         .await; // Hardware Failure
                 }
             }
+            // LE_Long_Term_Key_Request_Reply (handle(2) + ltk(16))
+            0x201A if params.len() == 18 => {
+                let req_handle = u16::from_le_bytes([params[0], params[1]]);
+                let h = req_handle.to_le_bytes();
+                let status = if req_handle == CONN_HANDLE
+                    && let Some(c) = conn
+                {
+                    let mut ltk = [0u8; 16];
+                    ltk.copy_from_slice(&params[2..18]);
+                    if c.reply_ltk(&ltk, &mut sec.aes).is_ok() {
+                        0x00
+                    } else {
+                        0x0C // Command Disallowed
+                    }
+                } else {
+                    0x02 // Unknown Connection Identifier
+                };
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[status, h[0], h[1]]))
+                    .await;
+            }
+            // LE_Long_Term_Key_Request_Negative_Reply (handle(2))
+            0x201B if params.len() == 2 => {
+                let req_handle = u16::from_le_bytes([params[0], params[1]]);
+                let h = req_handle.to_le_bytes();
+                let status = if req_handle == CONN_HANDLE
+                    && let Some(c) = conn
+                {
+                    if c.reject_ltk().is_ok() { 0x00 } else { 0x0C }
+                } else {
+                    0x02
+                };
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[status, h[0], h[1]]))
+                    .await;
+            }
             // LE_Read_Supported_States (Core Spec Vol 4, Part E, §7.8.27):
             // Byte 0 (0x95): bit 0 (non-conn adv), bit 2 (connectable adv), bit 4 (passive scan),
             // bit 7 (peripheral connection). Byte 1 (0x05): bits 8, 10 (non-conn/conn adv + passive scan).
@@ -886,6 +951,29 @@ fn encode_disconnection_complete(handle: u16, reason: u8) -> HciFrame {
     f.data[3..5].copy_from_slice(&handle.to_le_bytes());
     f.data[5] = reason;
     f.len = 6;
+    f
+}
+
+fn encode_encryption_change_v1(status: u8, handle: u16, enabled: u8) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    f.data[0] = 0x08; // Encryption Change (v1)
+    f.data[1] = 4;
+    f.data[2] = status;
+    f.data[3..5].copy_from_slice(&handle.to_le_bytes());
+    f.data[5] = enabled;
+    f.len = 6;
+    f
+}
+
+fn encode_le_ltk_request(handle: u16, rand: &[u8; 8], ediv: u16) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    f.data[0] = 0x3E; // LE Meta Event
+    f.data[1] = 13;
+    f.data[2] = 0x05; // Subevent_Code: LE Long Term Key Request
+    f.data[3..5].copy_from_slice(&handle.to_le_bytes());
+    f.data[5..13].copy_from_slice(rand);
+    f.data[13..15].copy_from_slice(&ediv.to_le_bytes());
+    f.len = 15;
     f
 }
 
@@ -1019,5 +1107,13 @@ mod tests {
         };
         let cc = encode_le_conn_complete(CONN_HANDLE, &req);
         assert_eq!(cc.as_slice()[20], 5);
+
+        let ltk_evt = encode_le_ltk_request(CONN_HANDLE, &[1, 2, 3, 4, 5, 6, 7, 8], 0x1234);
+        assert_eq!(
+            ltk_evt.as_slice(),
+            &[0x3E, 13, 0x05, 0x01, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 0x34, 0x12]
+        );
+        let enc_evt = encode_encryption_change_v1(0x00, CONN_HANDLE, 0x01);
+        assert_eq!(enc_evt.as_slice(), &[0x08, 4, 0x00, 0x01, 0x00, 0x01]);
     }
 }

@@ -2,29 +2,70 @@
 #![no_main]
 
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bl_hal::ble::{self, BdAddr};
-use bl_hal::ble_hci::{self, HciState};
+use bl_hal::ble_hci::{self, BleHciRunner, HciState};
 use bl_hal::bind_interrupts;
 use bl_hal::efuse::Efuse;
+use bl_hal::interrupt::typelevel::Handler;
+use bl_hal::pac::Interrupt;
 use bl_hal::peripherals;
 use bl_hal::uart::{self, Config as UartConfig, Uart};
-use embassy_executor::Executor;
-use embassy_futures::join::join3;
+use embassy_executor::raw;
+use embassy_futures::join::join;
 use embedded_io_async::Write as _;
 use heapless::String;
 use panic_halt as _;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
+static SIGNAL_THREAD: AtomicBool = AtomicBool::new(false);
+static THREAD_EXEC: StaticCell<raw::Executor> = StaticCell::new();
+static BLE_IRQ_EXEC: StaticCell<raw::Executor> = StaticCell::new();
+static BLE_IRQ_EXEC_PTR: core::sync::atomic::AtomicPtr<raw::Executor> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+const BLE_IRQ_CTX: *mut () = core::ptr::dangling_mut::<()>();
+
+#[unsafe(export_name = "__pender")]
+fn __pender(context: *mut ()) {
+    if context == BLE_IRQ_CTX {
+        bl_hal::rt::pend_irq(Interrupt::CLIC_SOFT_PEND);
+    } else {
+        SIGNAL_THREAD.store(true, Ordering::SeqCst);
+    }
+}
+
+struct BleIrqExecutorHandler;
+impl Handler<bl_hal::interrupt::typelevel::CLIC_SOFT_PEND> for BleIrqExecutorHandler {
+    unsafe fn on_interrupt() {
+        bl_hal::rt::clear_irq_pending(Interrupt::CLIC_SOFT_PEND);
+        let ptr = BLE_IRQ_EXEC_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // Re-enable MIE so higher-priority hardware IRQs (DM, MTIME) preempt this executor.
+            unsafe {
+                riscv::interrupt::enable();
+                (&*ptr).poll();
+                riscv::interrupt::disable();
+            }
+        }
+    }
+}
+
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
     DM => ble::DmInterruptHandler;
+    CLIC_SOFT_PEND => BleIrqExecutorHandler;
 });
 
-static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 static HCI_STATE: StaticCell<HciState> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 2>> = StaticCell::new();
+
+#[embassy_executor::task]
+async fn ble_runner_task(mut ble_runner: BleHciRunner<'static, 'static>) {
+    ble_runner.run().await
+}
 
 #[gatt_server]
 struct Server {
@@ -42,6 +83,8 @@ struct BatteryService {
 struct DemoService {
     #[characteristic(uuid = "fff1", read, value = *b"TrouBLE on BL618")]
     greeting: [u8; 16],
+    #[characteristic(uuid = "fff2", read, write, permissions(encrypted), value = *b"BL618-AES-CCM-OK")]
+    secret: [u8; 16],
 }
 
 #[embassy_executor::task]
@@ -77,7 +120,17 @@ async fn trouble_task(p: bl_hal::Peripherals) {
     let (mut ble, _reunion) = wb.into_ble(bd_addr).expect("BLE init failed");
     ble.enable_dm_irq(Irqs);
     let hci_state = HCI_STATE.init(HciState::new());
-    let (controller, mut ble_runner) = ble_hci::new(ble, crypto.trng, crypto.aes, hci_state);
+    let (controller, ble_runner) = ble_hci::new(ble, crypto.trng, crypto.aes, hci_state);
+
+    // Run the real-time BLE Link Layer on a preemptive CLIC software IRQ (priority 0x80)
+    // so heavy thread-mode host crypto (e.g. LESC P-256 ECDH) never starves 45 ms BLE events.
+    let ble_exec = BLE_IRQ_EXEC.init(raw::Executor::new(BLE_IRQ_CTX));
+    BLE_IRQ_EXEC_PTR.store(ble_exec as *mut raw::Executor, Ordering::Release);
+    bl_hal::rt::enable_sw_irq(Interrupt::CLIC_SOFT_PEND, 0x80);
+    ble_exec
+        .spawner()
+        .make_send()
+        .spawn(ble_runner_task(ble_runner).unwrap());
 
     let resources = RESOURCES.init(HostResources::new());
     let stack = trouble_host::new(controller, resources).build();
@@ -140,12 +193,30 @@ async fn trouble_task(p: bl_hal::Peripherals) {
             };
 
             let mut reads = 0u32;
+            let mut writes = 0u32;
+            let mut encrypted = false;
             loop {
                 match gatt_conn.next().await {
                     GattConnectionEvent::Disconnected { .. } => break,
+                    GattConnectionEvent::PairingComplete { security_level, .. } => {
+                        encrypted = security_level.encrypted();
+                        line.clear();
+                        let _ = writeln!(line, "[TrouBLE] pairing complete (encrypted={encrypted})\r");
+                        let _ = console.write_all(line.as_bytes()).await;
+                        let _ = console.flush().await;
+                    }
+                    GattConnectionEvent::Encrypted { security_level, .. } => {
+                        encrypted = security_level.encrypted();
+                        line.clear();
+                        let _ = writeln!(line, "[TrouBLE] link encrypted={encrypted}\r");
+                        let _ = console.write_all(line.as_bytes()).await;
+                        let _ = console.flush().await;
+                    }
                     GattConnectionEvent::Gatt { event } => {
-                        if let GattEvent::Read(_) = &event {
-                            reads += 1;
+                        match &event {
+                            GattEvent::Read(_) => reads += 1,
+                            GattEvent::Write(_) => writes += 1,
+                            _ => {}
                         }
                         if let Ok(reply) = event.accept() {
                             reply.send().await;
@@ -156,7 +227,10 @@ async fn trouble_task(p: bl_hal::Peripherals) {
             }
 
             line.clear();
-            let _ = writeln!(line, "[TrouBLE] disconnected (gatt_reads={reads})\r");
+            let _ = writeln!(
+                line,
+                "[TrouBLE] disconnected (enc={encrypted} reads={reads} writes={writes})\r"
+            );
             let _ = console.write_all(line.as_bytes()).await;
             let _ = console.flush().await;
         }
@@ -166,13 +240,22 @@ async fn trouble_task(p: bl_hal::Peripherals) {
         let _ = runner.run().await;
     };
 
-    let _ = join3(ble_runner.run(), host_loop, gatt_loop).await;
+    let _ = join(host_loop, gatt_loop).await;
 }
 
 #[unsafe(no_mangle)]
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
-    EXECUTOR.init(Executor::new()).run(|spawner| {
-        spawner.spawn(trouble_task(p).unwrap());
-    });
+    let exec = THREAD_EXEC.init(raw::Executor::new(core::ptr::null_mut()));
+    exec.spawner().spawn(trouble_task(p).unwrap());
+    loop {
+        unsafe { exec.poll() };
+        critical_section::with(|_| {
+            if SIGNAL_THREAD.load(Ordering::SeqCst) {
+                SIGNAL_THREAD.store(false, Ordering::SeqCst);
+            } else {
+                unsafe { core::arch::asm!("wfi") };
+            }
+        });
+    }
 }

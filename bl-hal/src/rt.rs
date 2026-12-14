@@ -58,7 +58,7 @@ mod e907 {
         ".global bl_e907_trap",
         ".type bl_e907_trap, @function",
         "bl_e907_trap:",
-        "    addi sp, sp, -64",
+        "    addi sp, sp, -80",
         "    sw ra, 0(sp)",
         "    sw t0, 4(sp)",
         "    sw t1, 8(sp)",
@@ -75,11 +75,19 @@ mod e907 {
         "    sw a5, 52(sp)",
         "    sw a6, 56(sp)",
         "    sw a7, 60(sp)",
+        "    csrr t0, mepc",
         "    csrr a0, mcause",
+        "    sw t0, 64(sp)",
+        "    sw a0, 68(sp)",
         "    bgez a0, bl_unexpected_trap",
         "    slli a0, a0, 20",
         "    srli a0, a0, 20",
         "    call bl_e907_dispatch_irq",
+        "    csrci mstatus, 8",
+        "    lw t0, 64(sp)",
+        "    lw t1, 68(sp)",
+        "    csrw mepc, t0",
+        "    csrw mcause, t1",
         "    lw ra, 0(sp)",
         "    lw t0, 4(sp)",
         "    lw t1, 8(sp)",
@@ -96,7 +104,7 @@ mod e907 {
         "    lw a5, 52(sp)",
         "    lw a6, 56(sp)",
         "    lw a7, 60(sp)",
-        "    addi sp, sp, 64",
+        "    addi sp, sp, 80",
         "    mret",
         ".size bl_e907_trap, . - bl_e907_trap",
         ".global bl_unexpected_trap",
@@ -159,6 +167,47 @@ mod e907 {
         }
     }
 
+    /// Enable a CLIC interrupt line as edge-triggered software-pendable at `priority`
+    /// (lower than `u8::MAX` so hardware IRQs like `DM` and `MTIME` can preempt it when `MIE=1`).
+    pub fn enable_sw_irq(irq: crate::pac::Interrupt, priority: u8) {
+        let num = irq as usize;
+        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
+        let clic = unsafe { &*CLIC };
+        let entry = &clic.interrupts[num];
+        unsafe {
+            entry.int_ip.modify(|v| v.clear_pending());
+            entry
+                .int_attr
+                .modify(|attr| attr.set_trig(1).set_hardware_vector(false));
+            entry.int_ctl.write(priority);
+            entry.int_ie.modify(|v| v.enable());
+            asm!("fence iorw, iorw", options(nostack));
+        }
+    }
+
+    /// Pend a software-triggered CLIC interrupt line.
+    pub fn pend_irq(irq: crate::pac::Interrupt) {
+        let num = irq as usize;
+        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
+        let clic = unsafe { &*CLIC };
+        unsafe {
+            let ip_ptr = core::ptr::addr_of!(clic.interrupts[num].int_ip) as *mut u8;
+            ip_ptr.write_volatile(1);
+            asm!("fence iorw, iorw", options(nostack));
+        }
+    }
+
+    /// Clear the pending bit on a software-triggered CLIC interrupt line.
+    pub fn clear_irq_pending(irq: crate::pac::Interrupt) {
+        let num = irq as usize;
+        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
+        let clic = unsafe { &*CLIC };
+        unsafe {
+            clic.interrupts[num].int_ip.modify(|v| v.clear_pending());
+            asm!("fence iorw, iorw", options(nostack));
+        }
+    }
+
     /// Disable a CLIC interrupt line.
     pub fn disable_irq(irq: crate::pac::Interrupt) {
         let num = irq as usize;
@@ -190,7 +239,18 @@ mod e907 {
 }
 
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
+pub use e907::{clear_irq_pending, enable_sw_irq, pend_irq};
+#[cfg(all(feature = "rt", target_arch = "riscv32"))]
 pub(crate) use e907::{disable_irq, enable_irq, init_clic};
+
+#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+pub fn enable_sw_irq(_irq: crate::pac::Interrupt, _priority: u8) {}
+
+#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+pub fn pend_irq(_irq: crate::pac::Interrupt) {}
+
+#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+pub fn clear_irq_pending(_irq: crate::pac::Interrupt) {}
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub(crate) unsafe fn init_clic() {}
