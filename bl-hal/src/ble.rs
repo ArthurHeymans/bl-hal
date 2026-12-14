@@ -5,13 +5,64 @@
 //! and coexistence arbiter with Wi-Fi and IEEE 802.15.4 via [`crate::rf::RadioLease`].
 
 use core::marker::PhantomData;
+#[cfg(feature = "embassy")]
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(feature = "embassy")]
+use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
 use crate::efuse::Package;
+#[cfg(feature = "embassy")]
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::pac;
 use crate::pac::glb::vals::ExchangeMemory;
 use crate::peripherals::BLE;
 use crate::rf::{self, CalSummary, RadioClient, RadioLease, RfError};
+
+#[cfg(feature = "embassy")]
+static DM_WAKER: AtomicWaker = AtomicWaker::new();
+#[cfg(feature = "embassy")]
+static DM_IRQ_BOUND: AtomicBool = AtomicBool::new(false);
+
+/// Interrupt handler for RW-DM (`DM`, CLIC IRQ 61) enabling interrupt-driven BLE event waits.
+#[cfg(feature = "embassy")]
+pub struct DmInterruptHandler {
+    _private: (),
+}
+
+#[cfg(feature = "embassy")]
+impl Handler<crate::interrupt::typelevel::DM> for DmInterruptHandler {
+    unsafe fn on_interrupt() {
+        // Mask CLIC IRQ 61 (keeping `dm_int_cntl1` enabled so `dm_int_stat1` stays readable)
+        // until `wait_dm_fifo_until` re-arms it after the task drains `dm_act_fifo_stat`.
+        crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+        DM_WAKER.wake();
+    }
+}
+
+#[cfg(feature = "ble-hci")]
+async fn wait_dm_fifo_until(deadline: embassy_time::Instant) {
+    if !DM_IRQ_BOUND.load(Ordering::Acquire) {
+        embassy_futures::yield_now().await;
+        return;
+    }
+    let fifo_fut = core::future::poll_fn(|cx| {
+        if (pac::BLE.dm_int_stat1().read() & 0x0000_8000) != 0 {
+            return core::task::Poll::Ready(());
+        }
+        DM_WAKER.register(cx.waker());
+        crate::rt::enable_irq(crate::interrupt::typelevel::DM::IRQ);
+        if (pac::BLE.dm_int_stat1().read() & 0x0000_8000) != 0 {
+            crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    });
+    let _ = embassy_futures::select::select(fifo_fut, embassy_time::Timer::at(deadline)).await;
+    crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+}
 
 /// Base address and size of the 32 KiB BLE Exchange Memory window (`EM_32K`).
 const EM_BASE: usize = 0x2801_0000;
@@ -198,6 +249,7 @@ pub struct ConnectRequest {
     pub timeout: u16,
     pub ch_map: [u8; 5],
     pub hop: u8,
+    pub sca: u8,
     pub ch_sel_2: bool,
     pub rx_hs: u32,
     pub rx_hus: u16,
@@ -384,6 +436,19 @@ impl<'d> Ble<'d> {
         self.tx_power_dbm = dbm.clamp(0, 20);
     }
 
+    /// Enable interrupt-driven RW-DM (`DM`, CLIC IRQ 61) wakeups for async BLE operations.
+    #[cfg(feature = "embassy")]
+    pub fn enable_dm_irq(
+        &mut self,
+        _irq: impl Binding<crate::interrupt::typelevel::DM, DmInterruptHandler>,
+    ) {
+        // Keep `dm_int_cntl1 = FIFOINT` enabled so `dm_int_stat1` reflects pending events;
+        // CLIC IRQ 61 is armed on-demand inside `wait_dm_fifo_until`.
+        pac::BLE.dm_int_cntl1().write_value(0x0000_8000);
+        crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+        DM_IRQ_BOUND.store(true, Ordering::Release);
+    }
+
     /// Sample the RW-DM hardware clock (`(half_slots_312_5us, half_us_0_to_624)`).
     pub fn sample_clock(&self) -> (u32, u16) {
         pac::BLE.dm_slot_clk().modify(|w| w.set_samp(true));
@@ -398,14 +463,12 @@ impl<'d> Ble<'d> {
         (hs, hus)
     }
 
-    /// Transmit one non-connectable `ADV_NONCONN_IND` advertising event across `channels`
-    /// and wait for completion.
-    pub fn advertise_once(
+    fn start_adv_nonconn(
         &mut self,
         addr_type: AddrType,
         adv_data: &[u8],
         channels: AdvChannels,
-    ) -> Result<AdvStats, BleError> {
+    ) -> Result<u8, BleError> {
         if adv_data.len() > MAX_ADV_DATA_LEN {
             return Err(BleError::PayloadTooLong);
         }
@@ -447,8 +510,18 @@ impl<'d> Ble<'d> {
         // Schedule 3 half-slots (~937 us) in the future with 4 ms bandwidth.
         let (hs, _) = self.sample_clock();
         let target_hs = hs.wrapping_add(3) & 0x0FFF_FFFF;
-        let et_idx = self.push_et(cs_idx, target_hs, 0, 4_000);
+        Ok(self.push_et(cs_idx, target_hs, 0, 4_000))
+    }
 
+    /// Transmit one non-connectable `ADV_NONCONN_IND` advertising event across `channels`
+    /// and wait for completion.
+    pub fn advertise_once(
+        &mut self,
+        addr_type: AddrType,
+        adv_data: &[u8],
+        channels: AdvChannels,
+    ) -> Result<AdvStats, BleError> {
+        let et_idx = self.start_adv_nonconn(addr_type, adv_data, channels)?;
         let mut tx_irqs = 0u16;
         let mut rx_irqs = 0u16;
         let start = mtime_us();
@@ -485,17 +558,59 @@ impl<'d> Ble<'d> {
         Err(BleError::EventTimeout)
     }
 
-    /// Transmit one connectable `ADV_IND` event (with optional `SCAN_RSP`) across `channels`.
-    ///
-    /// Returns `Ok(Some(ConnectRequest))` if a central responded with `CONNECT_IND`, or
-    /// `Ok(None)` if no connection request arrived during this advertising event.
-    pub fn advertise_connectable_once(
+    /// Async counterpart to [`Self::advertise_once`] using RW-DM IRQ wakeup when enabled.
+    #[cfg(feature = "ble-hci")]
+    pub(crate) async fn advertise_once_async(
+        &mut self,
+        addr_type: AddrType,
+        adv_data: &[u8],
+        channels: AdvChannels,
+    ) -> Result<AdvStats, BleError> {
+        let et_idx = self.start_adv_nonconn(addr_type, adv_data, channels)?;
+        let mut tx_irqs = 0u16;
+        let mut rx_irqs = 0u16;
+        let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_micros(25_000);
+        while embassy_time::Instant::now() < deadline {
+            if let Some(fifo) = self.poll_fifo_event() {
+                if fifo.tx_int() && fifo.curr_et_idx() == et_idx {
+                    tx_irqs = tx_irqs.saturating_add(1);
+                }
+                if fifo.rx_int() {
+                    rx_irqs = rx_irqs.saturating_add(1);
+                    self.drain_rx_discard();
+                }
+                if fifo.skip_act() && fifo.skip_et_idx() == et_idx {
+                    self.drain_rx_discard();
+                    return Ok(AdvStats {
+                        tx_irqs,
+                        rx_irqs,
+                        skipped: true,
+                    });
+                }
+                if fifo.end_act() && fifo.curr_et_idx() == et_idx {
+                    self.drain_rx_discard();
+                    return Ok(AdvStats {
+                        tx_irqs,
+                        rx_irqs,
+                        skipped: false,
+                    });
+                }
+            } else {
+                self.clear_ble_err_irqs();
+                wait_dm_fifo_until(deadline).await;
+            }
+        }
+        self.cancel_et(et_idx);
+        Err(BleError::EventTimeout)
+    }
+
+    fn start_adv_connectable(
         &mut self,
         addr_type: AddrType,
         adv_data: &[u8],
         scan_rsp_data: &[u8],
         channels: AdvChannels,
-    ) -> Result<Option<ConnectRequest>, BleError> {
+    ) -> Result<u8, BleError> {
         if adv_data.len() > MAX_ADV_DATA_LEN || scan_rsp_data.len() > MAX_ADV_DATA_LEN {
             return Err(BleError::PayloadTooLong);
         }
@@ -552,8 +667,21 @@ impl<'d> Ble<'d> {
 
         let (hs, _) = self.sample_clock();
         let target_hs = hs.wrapping_add(3) & 0x0FFF_FFFF;
-        let et_idx = self.push_et(cs_idx, target_hs, 0, 5_000);
+        Ok(self.push_et(cs_idx, target_hs, 0, 5_000))
+    }
 
+    /// Transmit one connectable `ADV_IND` event (with optional `SCAN_RSP`) across `channels`.
+    ///
+    /// Returns `Ok(Some(ConnectRequest))` if a central responded with `CONNECT_IND`, or
+    /// `Ok(None)` if no connection request arrived during this advertising event.
+    pub fn advertise_connectable_once(
+        &mut self,
+        addr_type: AddrType,
+        adv_data: &[u8],
+        scan_rsp_data: &[u8],
+        channels: AdvChannels,
+    ) -> Result<Option<ConnectRequest>, BleError> {
+        let et_idx = self.start_adv_connectable(addr_type, adv_data, scan_rsp_data, channels)?;
         let mut connect_req: Option<ConnectRequest> = None;
         let start = mtime_us();
         while mtime_us().wrapping_sub(start) < 25_000 {
@@ -571,6 +699,39 @@ impl<'d> Ble<'d> {
             }
             self.clear_ble_err_irqs();
             core::hint::spin_loop();
+        }
+        self.cancel_et(et_idx);
+        Err(BleError::EventTimeout)
+    }
+
+    /// Async counterpart to [`Self::advertise_connectable_once`] using RW-DM IRQ wakeup.
+    #[cfg(feature = "ble-hci")]
+    pub(crate) async fn advertise_connectable_once_async(
+        &mut self,
+        addr_type: AddrType,
+        adv_data: &[u8],
+        scan_rsp_data: &[u8],
+        channels: AdvChannels,
+    ) -> Result<Option<ConnectRequest>, BleError> {
+        let et_idx = self.start_adv_connectable(addr_type, adv_data, scan_rsp_data, channels)?;
+        let mut connect_req: Option<ConnectRequest> = None;
+        let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_micros(25_000);
+        while embassy_time::Instant::now() < deadline {
+            self.drain_adv_rx_for_connect(&mut connect_req);
+            if let Some(fifo) = self.poll_fifo_event() {
+                if fifo.rx_int() {
+                    self.drain_adv_rx_for_connect(&mut connect_req);
+                }
+                if (fifo.skip_act() && fifo.skip_et_idx() == et_idx)
+                    || (fifo.end_act() && fifo.curr_et_idx() == et_idx)
+                {
+                    self.drain_adv_rx_for_connect(&mut connect_req);
+                    return Ok(connect_req);
+                }
+            } else {
+                self.clear_ble_err_irqs();
+                wait_dm_fifo_until(deadline).await;
+            }
         }
         self.cancel_et(et_idx);
         Err(BleError::EventTimeout)
@@ -633,9 +794,12 @@ impl<'d> Ble<'d> {
             pending_conn_upd: None,
             pending_ch_map: None,
             tx_wr_idx: 0,
+            acl_tx_pending: [false; EM_CON_TXDESC_COUNT],
             first_event: true,
             missed_events: 0,
             last_rx_us: mtime_us(),
+            local_terminating: false,
+            remote_terminate_reason: None,
             terminated: false,
         }
     }
@@ -689,13 +853,7 @@ impl<'d> Ble<'d> {
         }
     }
 
-    /// Run a passive BLE scan window (`window_ms`, clamped to `1..=500` ms) on primary
-    /// advertising channels and invoke `on_report` for each valid advertising packet received.
-    pub fn scan_passive(
-        &mut self,
-        window_ms: u16,
-        mut on_report: impl FnMut(&AdvPacket),
-    ) -> Result<ScanStats, BleError> {
+    fn start_scan_passive(&mut self, window_ms: u16) -> (u8, u32) {
         let window_us = (window_ms.clamp(1, 500) as u32) * 1_000;
         let cs_idx: u16 = 1;
         let cs = EM_CS_BASE + (cs_idx as usize) * EM_CS_STRIDE;
@@ -713,7 +871,6 @@ impl<'d> Ble<'d> {
         em::write_u16(cs + 0x14, ADV_CRC_INIT_HI);
         em::write_u16(cs + 0x16, 0x0000); // accept all advertisers
         em::write_u16(cs + 0x18, 0x8027); // FH_EN=1, CH_IDX=39 (primary adv channels)
-        // RXWINSZ: clamp to 0x3FFF us or use half-slot mode (bit 15) for longer windows.
         let rxwinsz = if window_us <= 0x3FFF {
             window_us as u16
         } else {
@@ -724,7 +881,17 @@ impl<'d> Ble<'d> {
 
         let (hs, _) = self.sample_clock();
         let target_hs = hs.wrapping_add(3) & 0x0FFF_FFFF;
-        let et_idx = self.push_et(cs_idx, target_hs, 0, window_us);
+        (self.push_et(cs_idx, target_hs, 0, window_us), window_us)
+    }
+
+    /// Run a passive BLE scan window (`window_ms`, clamped to `1..=500` ms) on primary
+    /// advertising channels and invoke `on_report` for each valid advertising packet received.
+    pub fn scan_passive(
+        &mut self,
+        window_ms: u16,
+        mut on_report: impl FnMut(&AdvPacket),
+    ) -> Result<ScanStats, BleError> {
+        let (et_idx, window_us) = self.start_scan_passive(window_ms);
 
         let mut packets_ok = 0u32;
         let mut packets_err = 0u32;
@@ -752,6 +919,55 @@ impl<'d> Ble<'d> {
             }
             self.clear_ble_err_irqs();
             core::hint::spin_loop();
+        }
+        if !completed {
+            self.cancel_et(et_idx);
+            return Err(BleError::EventTimeout);
+        }
+
+        Ok(ScanStats {
+            packets_ok,
+            packets_err,
+            skipped,
+        })
+    }
+
+    /// Async counterpart to [`Self::scan_passive`] using RW-DM IRQ wakeup when enabled.
+    #[cfg(feature = "ble-hci")]
+    pub(crate) async fn scan_passive_async(
+        &mut self,
+        window_ms: u16,
+        mut on_report: impl FnMut(&AdvPacket),
+    ) -> Result<ScanStats, BleError> {
+        let (et_idx, window_us) = self.start_scan_passive(window_ms);
+
+        let mut packets_ok = 0u32;
+        let mut packets_err = 0u32;
+        let mut skipped = false;
+        let mut completed = false;
+        let deadline = embassy_time::Instant::now()
+            + embassy_time::Duration::from_micros(u64::from(window_us) + 50_000);
+
+        while embassy_time::Instant::now() < deadline {
+            self.drain_rx_ring(&mut packets_ok, &mut packets_err, &mut on_report);
+            if let Some(fifo) = self.poll_fifo_event() {
+                if fifo.rx_int() {
+                    self.drain_rx_ring(&mut packets_ok, &mut packets_err, &mut on_report);
+                }
+                if fifo.skip_act() && fifo.skip_et_idx() == et_idx {
+                    skipped = true;
+                    completed = true;
+                    break;
+                }
+                if fifo.end_act() && fifo.curr_et_idx() == et_idx {
+                    self.drain_rx_ring(&mut packets_ok, &mut packets_err, &mut on_report);
+                    completed = true;
+                    break;
+                }
+            } else {
+                self.clear_ble_err_irqs();
+                wait_dm_fifo_until(deadline).await;
+            }
         }
         if !completed {
             self.cancel_et(et_idx);
@@ -866,6 +1082,10 @@ impl<'d> Ble<'d> {
 
 impl Drop for Ble<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "embassy")]
+        if DM_IRQ_BOUND.swap(false, Ordering::AcqRel) {
+            crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+        }
         pac::BLE.ble_cntl().modify(|w| w.set_rwble_en(false));
         pac::BLE.dm_int_cntl1().write_value(0);
         pac::BLE.ble_int_cntl0().write_value(0);
@@ -907,24 +1127,27 @@ pub struct BleConnection<'a, 'd> {
     pending_conn_upd: Option<PendingConnUpdate>,
     pending_ch_map: Option<PendingChMapUpdate>,
     tx_wr_idx: usize,
+    acl_tx_pending: [bool; EM_CON_TXDESC_COUNT],
     first_event: bool,
     missed_events: u32,
     last_rx_us: u64,
+    local_terminating: bool,
+    remote_terminate_reason: Option<u8>,
     terminated: bool,
 }
 
 impl BleConnection<'_, '_> {
-    /// Queue a raw BLE Data Channel PDU (`LLID_START`, `LLID_CONT_OR_EMPTY`, or `LLID_CTRL`).
-    pub fn queue_tx(&mut self, llid: u8, payload: &[u8]) -> Result<(), BleError> {
+    fn queue_tx_inner(&mut self, llid: u8, payload: &[u8], is_acl: bool) -> Result<(), BleError> {
         if payload.len() > MAX_DATA_PDU_LEN {
             return Err(BleError::PayloadTooLong);
         }
-        let desc = EM_CON_TXDESC_BASE + self.tx_wr_idx * 0x10;
+        let slot = self.tx_wr_idx;
+        let desc = EM_CON_TXDESC_BASE + slot * 0x10;
         let txcntl = em::read_u16(desc);
         if txcntl & 0x8000 == 0 {
             return Err(BleError::TxQueueFull);
         }
-        let buf_off = EM_CON_TXBUF_BASE + (self.tx_wr_idx as u16) * EM_CON_TXBUF_STRIDE;
+        let buf_off = EM_CON_TXBUF_BASE + (slot as u16) * EM_CON_TXBUF_STRIDE;
         em::write_bytes(buf_off as usize, payload);
         let txphce = ((payload.len() as u16) << 8) | u16::from(llid & 0x03);
         em::write_u16(desc + 0x02, txphce);
@@ -932,8 +1155,41 @@ impl BleConnection<'_, '_> {
         fence_w_o();
         // Clear TXDONE (bit 15) to hand descriptor to RW-BLE hardware.
         em::write_u16(desc, txcntl & 0x7FFF);
-        self.tx_wr_idx = (self.tx_wr_idx + 1) % EM_CON_TXDESC_COUNT;
+        self.acl_tx_pending[slot] = is_acl;
+        self.tx_wr_idx = (slot + 1) % EM_CON_TXDESC_COUNT;
         Ok(())
+    }
+
+    /// Queue a raw BLE Data Channel PDU (`LLID_START`, `LLID_CONT_OR_EMPTY`, or `LLID_CTRL`).
+    pub fn queue_tx(&mut self, llid: u8, payload: &[u8]) -> Result<(), BleError> {
+        self.queue_tx_inner(llid, payload, false)
+    }
+
+    /// Queue a host ACL Data Channel PDU and track its hardware TX descriptor for credit reclaim.
+    #[cfg(feature = "ble-hci")]
+    pub(crate) fn queue_acl_tx(&mut self, llid: u8, payload: &[u8]) -> Result<(), BleError> {
+        self.queue_tx_inner(llid, payload, true)
+    }
+
+    /// Reclaim completed ACL TX descriptors (`TXDONE == 1`) and return the number completed.
+    #[cfg(feature = "ble-hci")]
+    pub(crate) fn reclaim_completed_acl_tx(&mut self) -> u16 {
+        let mut completed = 0u16;
+        for (slot, pending) in self.acl_tx_pending.iter_mut().enumerate() {
+            if *pending {
+                let desc = EM_CON_TXDESC_BASE + slot * 0x10;
+                if em::read_u16(desc) & 0x8000 != 0 {
+                    *pending = false;
+                    completed += 1;
+                }
+            }
+        }
+        completed
+    }
+
+    /// Reason code from a peer `LL_TERMINATE_IND`, if received.
+    pub fn remote_terminate_reason(&self) -> Option<u8> {
+        self.remote_terminate_reason
     }
 
     /// Approximate microseconds remaining until the next connection event anchor.
@@ -950,10 +1206,11 @@ impl BleConnection<'_, '_> {
         }
     }
 
-    /// Queue `LL_TERMINATE_IND` with `reason` and mark the connection terminated after TX.
+    /// Queue `LL_TERMINATE_IND` with `reason` so the next connection event transmits it before
+    /// closing the connection.
     pub fn disconnect(&mut self, reason: u8) {
         let _ = self.queue_tx(LLID_CTRL, &[0x02, reason]);
-        self.terminated = true;
+        self.local_terminating = true;
     }
 
     /// Frame and queue an L2CAP SDU (`cid = 0x0004` for ATT) as a single `LLID_START` PDU.
@@ -1085,7 +1342,152 @@ impl BleConnection<'_, '_> {
             self.missed_events = self.missed_events.saturating_add(1);
         }
 
+        // If a local disconnect was requested, this event was our final transmit opportunity
+        // for `LL_TERMINATE_IND`; close the connection cleanly now.
+        if self.local_terminating {
+            self.terminated = true;
+        }
+
         // Advance anchor, event counter, and CSA #1 unmapped channel to next connection event.
+        (self.anchor_hs, self.anchor_hus) =
+            add_ble_time(self.anchor_hs, self.anchor_hus, self.interval_hs, 0);
+        self.evt_cnt = self.evt_cnt.wrapping_add(1);
+        self.unmapped_ch = (self.unmapped_ch + self.hop) % 37;
+
+        Ok(ConnEventStats {
+            rx_packets,
+            rx_errors,
+            synced,
+            terminated: self.terminated,
+        })
+    }
+
+    /// Async counterpart to [`Self::poll_event`] using RW-DM IRQ wakeup when enabled.
+    #[cfg(feature = "ble-hci")]
+    pub(crate) async fn poll_event_async(
+        &mut self,
+        mut on_acl_rx: impl FnMut(u8, &[u8]),
+    ) -> Result<ConnEventStats, BleError> {
+        if self.terminated {
+            return Err(BleError::Disconnected);
+        }
+        if mtime_us().wrapping_sub(self.last_rx_us) > self.timeout_us {
+            self.terminated = true;
+            return Err(BleError::Disconnected);
+        }
+
+        let cs = EM_CS_BASE + (self.cs_idx as usize) * EM_CS_STRIDE;
+        if let Some(upd) = self.pending_ch_map
+            && upd.instant == self.evt_cnt
+        {
+            em::write_u16(cs + 0x32, u16::from_le_bytes([upd.ch_map[0], upd.ch_map[1]]));
+            em::write_u16(cs + 0x34, u16::from_le_bytes([upd.ch_map[2], upd.ch_map[3]]));
+            em::write_u16(cs + 0x36, (upd.ch_map[4] & 0x1F) as u16);
+            self.pending_ch_map = None;
+        }
+        let mut extra_win_us = 0u32;
+        if let Some(upd) = self.pending_conn_upd
+            && upd.instant == self.evt_cnt
+        {
+            (self.anchor_hs, self.anchor_hus) =
+                add_ble_time(self.anchor_hs, self.anchor_hus, upd.win_offset_hs, 0);
+            self.interval_hs = upd.interval_hs;
+            self.timeout_us = upd.timeout_us;
+            extra_win_us = upd.win_size_us;
+            self.pending_conn_upd = None;
+        }
+
+        let win_us = if self.first_event {
+            self.win_size_us + 2_000
+        } else {
+            (800 + self.missed_events * 600 + extra_win_us).min(12_000)
+        };
+        let lead_hs = if self.first_event {
+            2u32
+        } else {
+            ((win_us / 2) / 312).clamp(1, 20)
+        };
+        let sched_hs = self.anchor_hs.wrapping_sub(lead_hs) & 0x0FFF_FFFF;
+
+        // Sleep until close to `sched_hs` so we never busy-spin across ms-scale waits.
+        loop {
+            let (now_hs, _) = self.ble.sample_clock();
+            let diff = sched_hs.wrapping_sub(now_hs) & 0x0FFF_FFFF;
+            if diff <= 4 || diff > 0x0800_0000 {
+                break;
+            }
+            if diff > 6 {
+                embassy_time::Timer::after(embassy_time::Duration::from_micros(
+                    u64::from((diff - 4).min(64)) * 312,
+                ))
+                .await;
+            } else {
+                embassy_futures::yield_now().await;
+            }
+        }
+
+        em::write_u16(cs + 0x60, self.evt_cnt);
+        if !self.ch_sel_2 {
+            let hopcntl = 0x8000 | (u16::from(self.hop) << 8) | u16::from(self.unmapped_ch);
+            em::write_u16(cs + 0x18, hopcntl);
+        }
+        let rxwinsz = if win_us <= 0x3FFF {
+            win_us as u16
+        } else {
+            0x8000 | ((win_us / 625).min(0x3FFF) as u16)
+        };
+        em::write_u16(cs + 0x1E, rxwinsz);
+
+        let (now_hs, _) = self.ble.sample_clock();
+        let target_hs = if (sched_hs.wrapping_sub(now_hs) & 0x0FFF_FFFF) > 0x0800_0000 {
+            now_hs.wrapping_add(2) & 0x0FFF_FFFF
+        } else {
+            sched_hs
+        };
+        let bw_us = win_us + 6_000;
+        let et_idx = self.ble.push_et(self.cs_idx, target_hs, self.anchor_hus, bw_us);
+
+        let mut rx_packets = 0u16;
+        let mut rx_errors = 0u16;
+        let mut synced = false;
+        let mut completed = false;
+        let deadline = embassy_time::Instant::now()
+            + embassy_time::Duration::from_micros(u64::from(bw_us) + 25_000);
+
+        while embassy_time::Instant::now() < deadline {
+            self.drain_con_rx(&mut rx_packets, &mut rx_errors, &mut synced, &mut on_acl_rx);
+            if let Some(fifo) = self.ble.poll_fifo_event() {
+                if fifo.rx_int() {
+                    self.drain_con_rx(&mut rx_packets, &mut rx_errors, &mut synced, &mut on_acl_rx);
+                }
+                if (fifo.skip_act() && fifo.skip_et_idx() == et_idx)
+                    || (fifo.end_act() && fifo.curr_et_idx() == et_idx)
+                {
+                    self.drain_con_rx(&mut rx_packets, &mut rx_errors, &mut synced, &mut on_acl_rx);
+                    completed = true;
+                    break;
+                }
+            } else {
+                self.ble.clear_ble_err_irqs();
+                wait_dm_fifo_until(deadline).await;
+            }
+        }
+        if !completed {
+            self.ble.cancel_et(et_idx);
+        }
+
+        if synced {
+            self.first_event = false;
+            self.missed_events = 0;
+            self.last_rx_us = mtime_us();
+        } else {
+            self.missed_events = self.missed_events.saturating_add(1);
+        }
+
+        if self.local_terminating {
+            self.terminated = true;
+        }
+
         (self.anchor_hs, self.anchor_hus) =
             add_ble_time(self.anchor_hs, self.anchor_hus, self.interval_hs, 0);
         self.evt_cnt = self.evt_cnt.wrapping_add(1);
@@ -1181,6 +1583,7 @@ impl BleConnection<'_, '_> {
             }
             // LL_TERMINATE_IND
             0x02 => {
+                self.remote_terminate_reason = pdu.get(1).copied();
                 self.terminated = true;
             }
             // LL_FEATURE_REQ -> LL_FEATURE_RSP (minimal BLE 5.x feature set)
@@ -1257,6 +1660,7 @@ pub(crate) fn parse_connect_ind(
     let mut ch_map = [0u8; 5];
     ch_map.copy_from_slice(&raw[28..33]);
     let hop = raw[33] & 0x1F;
+    let sca = (raw[33] >> 5) & 0x07;
     // Validate mandatory BLE Core Spec Vol 6 Part B §2.3.3.1 ranges.
     if !(6..=3200).contains(&interval)
         || !(5..=16).contains(&hop)
@@ -1277,6 +1681,7 @@ pub(crate) fn parse_connect_ind(
         timeout,
         ch_map,
         hop,
+        sca,
         ch_sel_2,
         rx_hs,
         rx_hus,

@@ -3,22 +3,30 @@
 
 use core::convert::Infallible;
 
+use bt_hci::ReadHciError;
 use bt_hci::controller::ExternalController;
 use bt_hci::transport::{PacketKind, PacketToController, PacketToHost, Transport};
-use bt_hci::ReadHciError;
 use embassy_futures::select::{Either, select};
+use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_io::{ErrorKind, ErrorType, Read, Write};
 
 use crate::ble::{
-    AddrType, AdvChannels, BdAddr, Ble, BleConnection, ConnectRequest, LLID_CONT_OR_EMPTY,
-    LLID_START, MAX_ADV_DATA_LEN, MAX_DATA_PDU_LEN,
+    AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble, BleConnection, BleError,
+    ConnectRequest, LLID_CONT_OR_EMPTY, LLID_START, MAX_ADV_DATA_LEN, MAX_DATA_PDU_LEN,
 };
+use crate::crypto::Aes;
+use crate::trng::Trng;
 
-/// Maximum HCI packet body size (4-byte ACL header + 251-byte BLE 5.x payload).
-const MAX_HCI_BODY: usize = 4 + MAX_DATA_PDU_LEN;
+/// Maximum HCI packet body size (3-byte command header + 255-byte params = 258 B, which also
+/// covers 4-byte ACL header + 251-byte BLE 5.x payload = 255 B and 2-byte event + 255 B = 257 B).
+const MAX_HCI_BODY: usize = 258;
+/// Advertised HCI LE ACL packet length, matching the Link Layer's 27-byte `LL_LENGTH_RSP`.
+const LE_ACL_PACKET_LEN: u16 = 27;
+/// Number of controller ACL TX buffers advertised in `LE_Read_Buffer_Size`.
+const LE_ACL_BUFFER_COUNT: u8 = 4;
 const CONN_HANDLE: u16 = 0x0001;
 
 /// Convenience alias for the `bt-hci` controller passed to `trouble_host::new`.
@@ -184,10 +192,9 @@ impl Write for SliceWriter<'_> {
     }
 }
 
-/// Async Link Layer runner driving [`Ble`] on behalf of [`BleController`].
-pub struct BleHciRunner<'a, 'd> {
-    ble: Ble<'d>,
-    state: &'a HciState,
+/// Controller configuration state separated from [`Ble`] so it can be mutated while a
+/// [`BleConnection`] borrows `ble`.
+struct ControllerConfig {
     public_addr: BdAddr,
     random_addr: Option<BdAddr>,
     own_addr_type: AddrType,
@@ -199,12 +206,14 @@ pub struct BleHciRunner<'a, 'd> {
     scan_rsp: [u8; MAX_ADV_DATA_LEN],
     scan_rsp_len: usize,
     advertising: bool,
-    prng_state: u64,
+    scanning: bool,
+    scan_window_ms: u16,
+    scan_interval_ms: u32,
+    fallback_prng: u64,
 }
 
-impl<'a, 'd> BleHciRunner<'a, 'd> {
-    fn new(ble: Ble<'d>, state: &'a HciState) -> Self {
-        let public_addr = ble.bd_addr();
+impl ControllerConfig {
+    fn new(public_addr: BdAddr) -> Self {
         let seed = u64::from_le_bytes([
             public_addr.0[0],
             public_addr.0[1],
@@ -216,8 +225,6 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             0x68,
         ]) | 1;
         Self {
-            ble,
-            state,
             public_addr,
             random_addr: None,
             own_addr_type: AddrType::Public,
@@ -229,225 +236,292 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             scan_rsp: [0u8; MAX_ADV_DATA_LEN],
             scan_rsp_len: 0,
             advertising: false,
-            prng_state: seed,
+            scanning: false,
+            scan_window_ms: 25,
+            scan_interval_ms: 60,
+            fallback_prng: seed,
         }
     }
 
-    /// Run the HCI command dispatcher, advertising scheduler, and connection loop forever.
+    fn active_addr(&self) -> BdAddr {
+        match self.own_addr_type {
+            AddrType::Public => self.public_addr,
+            AddrType::Random => self.random_addr.unwrap_or(self.public_addr),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.advertising = false;
+        self.scanning = false;
+        self.adv_data_len = 0;
+        self.scan_rsp_len = 0;
+        self.own_addr_type = AddrType::Public;
+    }
+
+    fn next_rand64(&mut self) -> u64 {
+        let mut trng = Trng::new_unchecked();
+        if let Ok(r) = trng.next_u64() {
+            return r;
+        }
+        let mut x = self.fallback_prng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.fallback_prng = x;
+        x
+    }
+}
+
+/// Async Link Layer runner driving [`Ble`] on behalf of [`BleController`].
+pub struct BleHciRunner<'a, 'd> {
+    ble: Ble<'d>,
+    state: &'a HciState,
+    cfg: ControllerConfig,
+}
+
+impl<'a, 'd> BleHciRunner<'a, 'd> {
+    fn new(ble: Ble<'d>, state: &'a HciState) -> Self {
+        let public_addr = ble.bd_addr();
+        Self {
+            ble,
+            state,
+            cfg: ControllerConfig::new(public_addr),
+        }
+    }
+
+    /// Run the HCI command dispatcher, advertising/scanning scheduler, and connection loop forever.
     pub async fn run(&mut self) -> ! {
+        let mut next_adv = Instant::now();
+        let mut next_scan = Instant::now();
+
         loop {
-            if !self.advertising {
+            if !self.cfg.advertising && !self.cfg.scanning {
                 let frame = self.state.from_host.receive().await;
-                self.handle_host_frame_idle(&frame);
+                Self::handle_cmd_common(self.state, &mut self.cfg, &frame, None).await;
+                let now = Instant::now();
+                next_adv = now;
+                next_scan = now;
                 continue;
             }
 
-            // Apply selected own address (Public vs Random) before transmitting.
-            let active_addr = match self.own_addr_type {
-                AddrType::Public => self.public_addr,
-                AddrType::Random => self.random_addr.unwrap_or(self.public_addr),
-            };
-            self.ble.set_bd_addr(active_addr);
+            let now = Instant::now();
 
-            let connect_req = if self.adv_connectable {
-                self.ble
-                    .advertise_connectable_once(
-                        self.own_addr_type,
-                        &self.adv_data[..self.adv_data_len],
-                        &self.scan_rsp[..self.scan_rsp_len],
-                        self.adv_channels,
-                    )
-                    .ok()
-                    .flatten()
-            } else {
-                let _ = self.ble.advertise_once(
-                    self.own_addr_type,
-                    &self.adv_data[..self.adv_data_len],
-                    self.adv_channels,
-                );
-                None
-            };
+            // 1. Service advertising if due.
+            if self.cfg.advertising && now >= next_adv {
+                self.ble.set_bd_addr(self.cfg.active_addr());
+                let connect_req = if self.cfg.adv_connectable {
+                    self.ble
+                        .advertise_connectable_once_async(
+                            self.cfg.own_addr_type,
+                            &self.cfg.adv_data[..self.cfg.adv_data_len],
+                            &self.cfg.scan_rsp[..self.cfg.scan_rsp_len],
+                            self.cfg.adv_channels,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    let _ = self
+                        .ble
+                        .advertise_once_async(
+                            self.cfg.own_addr_type,
+                            &self.cfg.adv_data[..self.cfg.adv_data_len],
+                            self.cfg.adv_channels,
+                        )
+                        .await;
+                    None
+                };
 
-            if let Some(req) = connect_req {
-                self.advertising = false;
-                self.run_connection(req).await;
-                continue;
+                next_adv = Instant::now()
+                    + Duration::from_millis(u64::from(self.cfg.adv_interval_ms.clamp(20, 500)));
+
+                if let Some(req) = connect_req {
+                    self.cfg.advertising = false;
+                    self.run_connection(req).await;
+                    let after = Instant::now();
+                    next_adv = after;
+                    next_scan = after;
+                    continue;
+                }
             }
 
-            // Cooperatively yield between advertising events so `trouble-host` runs smoothly.
-            let wait = Duration::from_millis(u64::from(self.adv_interval_ms.clamp(20, 500)));
+            // 2. Service passive scanning if due.
+            if self.cfg.scanning && Instant::now() >= next_scan {
+                self.ble.set_bd_addr(self.cfg.active_addr());
+                let mut reports = [const { HciFrame::empty(PacketKind::Event) }; 8];
+                let mut report_count = 0usize;
+                let win_ms = self.cfg.scan_window_ms.clamp(5, 50);
+                let _ = self
+                    .ble
+                    .scan_passive_async(win_ms, |pkt| {
+                        if report_count < reports.len() {
+                            reports[report_count] = encode_le_adv_report(pkt);
+                            report_count += 1;
+                        }
+                    })
+                    .await;
+                for frame in reports.into_iter().take(report_count) {
+                    self.state.to_host.send(frame).await;
+                }
+                next_scan = Instant::now()
+                    + Duration::from_millis(u64::from(self.cfg.scan_interval_ms.clamp(20, 500)));
+            }
+
+            // 3. Sleep cooperatively until the next scheduled radio activity or host command.
+            let next_wake = match (self.cfg.advertising, self.cfg.scanning) {
+                (true, true) => next_adv.min(next_scan),
+                (true, false) => next_adv,
+                (false, true) => next_scan,
+                (false, false) => continue,
+            };
+
             if let Either::First(frame) =
-                select(self.state.from_host.receive(), Timer::after(wait)).await
+                select(self.state.from_host.receive(), Timer::at(next_wake)).await
             {
-                self.handle_host_frame_idle(&frame);
+                let was_adv = self.cfg.advertising;
+                let was_scan = self.cfg.scanning;
+                Self::handle_cmd_common(self.state, &mut self.cfg, &frame, None).await;
+                let now = Instant::now();
+                if !was_adv && self.cfg.advertising {
+                    next_adv = now;
+                }
+                if !was_scan && self.cfg.scanning {
+                    next_scan = now;
+                }
             }
         }
     }
 
     async fn run_connection(&mut self, req: ConnectRequest) {
-        self.emit_le_conn_complete(&req);
+        self.state
+            .to_host
+            .send(encode_le_conn_complete(CONN_HANDLE, &req))
+            .await;
+
         let state = self.state;
+        let cfg = &mut self.cfg;
         let mut conn = self.ble.accept_connection(&req);
-        let mut disconnect_reason: u8 = 0x13; // Remote User Terminated Connection
+        let mut local_disconnect = false;
+        let mut pending_acl_tx: Option<(u8, u16, [u8; MAX_DATA_PDU_LEN])> = None;
 
         loop {
-            // Sleep cooperatively until ~2.5 ms before the next connection event, while
-            // servicing any host HCI commands or ACL TX packets immediately.
+            // Try flushing any backpressured ACL TX packet before pulling more host frames.
+            if let Some((llid, len, ref buf)) = pending_acl_tx
+                && conn.queue_acl_tx(llid, &buf[..len as usize]).is_ok()
+            {
+                pending_acl_tx = None;
+            }
+
+            // Service host commands/ACL TX cooperatively until close to the next anchor.
             loop {
-                while let Ok(frame) = state.from_host.try_receive() {
-                    if Self::handle_host_frame_connected(state, &mut conn, &frame) {
-                        disconnect_reason = 0x16; // Connection Terminated By Local Host
+                while pending_acl_tx.is_none() {
+                    let Ok(frame) = state.from_host.try_receive() else {
+                        break;
+                    };
+                    if Self::handle_frame_connected(
+                        state,
+                        cfg,
+                        &mut conn,
+                        &frame,
+                        &mut pending_acl_tx,
+                    )
+                    .await
+                    {
+                        local_disconnect = true;
                     }
                 }
+
                 let rem_us = conn.time_until_next_event_us();
                 if rem_us <= 2_500 {
+                    // Yield once per connection event so `trouble-host` and app tasks never starve
+                    // even at 7.5 ms connection intervals.
+                    yield_now().await;
                     break;
                 }
+
                 let sleep_us = u64::from(rem_us - 2_000).min(20_000);
+                if pending_acl_tx.is_some() {
+                    Timer::after(Duration::from_micros(sleep_us)).await;
+                    break;
+                }
+
                 if let Either::First(frame) = select(
                     state.from_host.receive(),
                     Timer::after(Duration::from_micros(sleep_us)),
                 )
                 .await
-                    && Self::handle_host_frame_connected(state, &mut conn, &frame)
+                    && Self::handle_frame_connected(
+                        state,
+                        cfg,
+                        &mut conn,
+                        &frame,
+                        &mut pending_acl_tx,
+                    )
+                    .await
                 {
-                    disconnect_reason = 0x16;
+                    local_disconnect = true;
                 }
             }
 
-            let res = conn.poll_event(|llid, payload| {
-                let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
-                let frame = encode_acl_rx(CONN_HANDLE, pb, payload);
-                let _ = state.to_host.try_send(frame);
-            });
+            let mut rx_frames = [const { HciFrame::empty(PacketKind::AclData) }; 8];
+            let mut rx_count = 0usize;
+
+            let res = conn
+                .poll_event_async(|llid, payload| {
+                    if rx_count < rx_frames.len() {
+                        let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
+                        rx_frames[rx_count] = encode_acl_rx(CONN_HANDLE, pb, payload);
+                        rx_count += 1;
+                    }
+                })
+                .await;
+
+            // Forward all received ACL PDUs without silent drops.
+            for frame in rx_frames.into_iter().take(rx_count) {
+                state.to_host.send(frame).await;
+            }
+
+            // Reclaim ACL TX descriptors actually completed by RW-BLE hardware (`TXDONE == 1`).
+            let completed = conn.reclaim_completed_acl_tx();
+            if completed > 0 {
+                state
+                    .to_host
+                    .send(encode_num_completed_packets(CONN_HANDLE, completed))
+                    .await;
+            }
 
             match res {
-                Ok(st) if st.terminated => break,
+                Ok(st) if st.terminated => {
+                    let reason = if local_disconnect {
+                        0x16 // Connection Terminated By Local Host
+                    } else {
+                        conn.remote_terminate_reason().unwrap_or(0x13)
+                    };
+                    state
+                        .to_host
+                        .send(encode_disconnection_complete(CONN_HANDLE, reason))
+                        .await;
+                    break;
+                }
                 Ok(_) => {}
                 Err(_) => {
-                    disconnect_reason = 0x08; // Connection Timeout
+                    let reason = if local_disconnect { 0x16 } else { 0x08 };
+                    state
+                        .to_host
+                        .send(encode_disconnection_complete(CONN_HANDLE, reason))
+                        .await;
                     break;
                 }
             }
         }
-
-        Self::emit_disconnection_complete(state, CONN_HANDLE, disconnect_reason);
     }
 
-    fn handle_host_frame_idle(&mut self, frame: &HciFrame) {
-        if frame.kind != PacketKind::Cmd {
-            return;
-        }
-        let body = frame.as_slice();
-        if body.len() < 3 {
-            return;
-        }
-        let opcode = u16::from_le_bytes([body[0], body[1]]);
-        let plen = body[2] as usize;
-        if body.len() < 3 + plen {
-            return;
-        }
-        let params = &body[3..3 + plen];
-
-        match opcode {
-            // HCI_Reset
-            0x0C03 => {
-                self.advertising = false;
-                self.adv_data_len = 0;
-                self.scan_rsp_len = 0;
-                self.own_addr_type = AddrType::Public;
-                self.send_cmd_complete(opcode, &[0x00]);
-            }
-            // SetEventMask / SetEventMaskPage2 / HostBufferSize / LeSetEventMask
-            0x0C01 | 0x0C63 | 0x0C33 | 0x2001 => {
-                self.send_cmd_complete(opcode, &[0x00]);
-            }
-            // Read_BD_ADDR
-            0x1009 => {
-                let mut ret = [0u8; 7];
-                ret[0] = 0x00;
-                ret[1..7].copy_from_slice(&self.public_addr.0);
-                self.send_cmd_complete(opcode, &ret);
-            }
-            // LE_Read_Buffer_Size
-            0x2002 => {
-                let len = (MAX_DATA_PDU_LEN as u16).to_le_bytes();
-                self.send_cmd_complete(opcode, &[0x00, len[0], len[1], 4]);
-            }
-            // LE_Read_Local_Supported_Features
-            0x2003 => {
-                self.send_cmd_complete(opcode, &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-            }
-            // LE_Set_Random_Address
-            0x2005 if params.len() == 6 => {
-                let mut a = [0u8; 6];
-                a.copy_from_slice(params);
-                self.random_addr = Some(BdAddr(a));
-                self.send_cmd_complete(opcode, &[0x00]);
-            }
-            // LE_Set_Advertising_Parameters
-            0x2006 if params.len() == 15 => {
-                let intv_min = u16::from_le_bytes([params[0], params[1]]);
-                let adv_type = params[4];
-                let own_type = params[5];
-                let ch_map = params[13];
-                self.adv_interval_ms = ((u32::from(intv_min) * 5) / 8).clamp(20, 500);
-                self.adv_connectable = adv_type == 0x00;
-                self.own_addr_type = if own_type == 0x01 {
-                    AddrType::Random
-                } else {
-                    AddrType::Public
-                };
-                self.adv_channels = AdvChannels::new(ch_map).unwrap_or(AdvChannels::ALL);
-                self.send_cmd_complete(opcode, &[0x00]);
-            }
-            // LE_Set_Advertising_Data
-            0x2008 if !params.is_empty() => {
-                let len = (params[0] as usize).min(MAX_ADV_DATA_LEN).min(params.len() - 1);
-                self.adv_data[..len].copy_from_slice(&params[1..1 + len]);
-                self.adv_data_len = len;
-                self.send_cmd_complete(opcode, &[0x00]);
-            }
-            // LE_Set_Scan_Response_Data
-            0x2009 if !params.is_empty() => {
-                let len = (params[0] as usize).min(MAX_ADV_DATA_LEN).min(params.len() - 1);
-                self.scan_rsp[..len].copy_from_slice(&params[1..1 + len]);
-                self.scan_rsp_len = len;
-                self.send_cmd_complete(opcode, &[0x00]);
-            }
-            // LE_Set_Advertising_Enable
-            0x200A if !params.is_empty() => {
-                self.advertising = params[0] != 0;
-                self.send_cmd_complete(opcode, &[0x00]);
-            }
-            // LE_Read_Filter_Accept_List_Size
-            0x200F => {
-                self.send_cmd_complete(opcode, &[0x00, 8]);
-            }
-            // LE_Rand
-            0x2018 => {
-                let r = self.next_rand64().to_le_bytes();
-                let mut ret = [0u8; 9];
-                ret[0] = 0x00;
-                ret[1..9].copy_from_slice(&r);
-                self.send_cmd_complete(opcode, &ret);
-            }
-            // LE_Read_Supported_States
-            0x201C => {
-                self.send_cmd_complete(opcode, &[0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-            }
-            _ => {
-                // Unknown HCI Command (0x01)
-                self.send_cmd_complete(opcode, &[0x01]);
-            }
-        }
-    }
-
-    /// Handle an HCI packet while connected. Returns `true` if a local Disconnect was requested.
-    fn handle_host_frame_connected(
+    async fn handle_frame_connected(
         state: &HciState,
+        cfg: &mut ControllerConfig,
         conn: &mut BleConnection<'_, '_>,
         frame: &HciFrame,
+        pending_acl_tx: &mut Option<(u8, u16, [u8; MAX_DATA_PDU_LEN])>,
     ) -> bool {
         let body = frame.as_slice();
         match frame.kind {
@@ -455,93 +529,292 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 let hdr = u16::from_le_bytes([body[0], body[1]]);
                 let handle = hdr & 0x0FFF;
                 let pb = (hdr >> 12) & 0x03;
+                let bc = (hdr >> 14) & 0x03;
                 let len = u16::from_le_bytes([body[2], body[3]]) as usize;
-                if handle == CONN_HANDLE && body.len() >= 4 + len {
+                if handle == CONN_HANDLE
+                    && bc == 0
+                    && len > 0
+                    && len <= MAX_DATA_PDU_LEN
+                    && body.len() >= 4 + len
+                {
                     let llid = if pb == 0x01 {
                         LLID_CONT_OR_EMPTY
                     } else {
                         LLID_START
                     };
-                    let _ = conn.queue_tx(llid, &body[4..4 + len]);
-                    Self::emit_num_completed_packets(state, CONN_HANDLE, 1);
+                    let payload = &body[4..4 + len];
+                    match conn.queue_acl_tx(llid, payload) {
+                        Ok(()) => {}
+                        Err(BleError::TxQueueFull) => {
+                            let mut saved = [0u8; MAX_DATA_PDU_LEN];
+                            saved[..len].copy_from_slice(payload);
+                            *pending_acl_tx = Some((llid, len as u16, saved));
+                        }
+                        Err(_) => {
+                            // Unsendable payload: return credit so host does not leak.
+                            state
+                                .to_host
+                                .send(encode_num_completed_packets(CONN_HANDLE, 1))
+                                .await;
+                        }
+                    }
                 }
                 false
             }
-            PacketKind::Cmd if body.len() >= 3 => {
-                let opcode = u16::from_le_bytes([body[0], body[1]]);
-                let plen = body[2] as usize;
-                let params = if body.len() >= 3 + plen {
-                    &body[3..3 + plen]
-                } else {
-                    &[]
-                };
-                match opcode {
-                    // HCI_Disconnect
-                    0x0406 if params.len() >= 3 => {
-                        let reason = params[2];
-                        conn.disconnect(reason);
-                        let _ = state.to_host.try_send(encode_cmd_status(opcode, 0x00));
-                        true
-                    }
-                    // Allow harmless status/mask commands while connected.
-                    0x0C01 | 0x0C63 | 0x0C33 | 0x2001 | 0x200A => {
-                        let _ = state.to_host.try_send(encode_cmd_complete(opcode, &[0x00]));
-                        false
-                    }
-                    _ => {
-                        let _ = state.to_host.try_send(encode_cmd_complete(opcode, &[0x01]));
-                        false
-                    }
-                }
-            }
+            PacketKind::Cmd => Self::handle_cmd_common(state, cfg, frame, Some(conn)).await,
             _ => false,
         }
     }
 
-    fn send_cmd_complete(&self, opcode: u16, ret_params: &[u8]) {
-        let _ = self
-            .state
-            .to_host
-            .try_send(encode_cmd_complete(opcode, ret_params));
-    }
+    /// Unified HCI Command handler usable in both idle and connected states.
+    /// Returns `true` if `HCI_Disconnect` was requested for the active connection.
+    async fn handle_cmd_common(
+        state: &HciState,
+        cfg: &mut ControllerConfig,
+        frame: &HciFrame,
+        conn: Option<&mut BleConnection<'_, '_>>,
+    ) -> bool {
+        if frame.kind != PacketKind::Cmd {
+            return false;
+        }
+        let body = frame.as_slice();
+        if body.len() < 3 {
+            return false;
+        }
+        let opcode = u16::from_le_bytes([body[0], body[1]]);
+        let plen = body[2] as usize;
+        if body.len() < 3 + plen {
+            return false;
+        }
+        let params = &body[3..3 + plen];
 
-    fn emit_le_conn_complete(&self, req: &ConnectRequest) {
-        let _ = self
-            .state
-            .to_host
-            .try_send(encode_le_conn_complete(CONN_HANDLE, req));
+        match opcode {
+            // HCI_Disconnect (AsyncCmd -> Command Status)
+            0x0406 if params.len() >= 3 => {
+                if let Some(c) = conn {
+                    let reason = params[2];
+                    c.disconnect(reason);
+                    state.to_host.send(encode_cmd_status(opcode, 0x00)).await;
+                    return true;
+                }
+                // Unknown Connection Identifier (0x02)
+                state.to_host.send(encode_cmd_status(opcode, 0x02)).await;
+            }
+            // HCI_Reset
+            0x0C03 => {
+                cfg.reset();
+                let was_connected = conn.is_some();
+                if let Some(c) = conn {
+                    c.disconnect(0x13);
+                }
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+                return was_connected;
+            }
+            // SetEventMask / SetEventMaskPage2 / HostBufferSize / LeSetEventMask
+            0x0C01 | 0x0C63 | 0x0C33 | 0x2001 => {
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // Read_BD_ADDR
+            0x1009 => {
+                let mut ret = [0u8; 7];
+                ret[0] = 0x00;
+                ret[1..7].copy_from_slice(&cfg.public_addr.0);
+                state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
+            }
+            // LE_Read_Buffer_Size (27 B ACL MTU matching LL_LENGTH_RSP, 4 TX buffers)
+            0x2002 => {
+                let len = LE_ACL_PACKET_LEN.to_le_bytes();
+                state
+                    .to_host
+                    .send(encode_cmd_complete(
+                        opcode,
+                        &[0x00, len[0], len[1], LE_ACL_BUFFER_COUNT],
+                    ))
+                    .await;
+            }
+            // LE_Read_Local_Supported_Features
+            0x2003 => {
+                state
+                    .to_host
+                    .send(encode_cmd_complete(
+                        opcode,
+                        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                    ))
+                    .await;
+            }
+            // LE_Set_Random_Address
+            0x2005 if params.len() == 6 => {
+                let mut a = [0u8; 6];
+                a.copy_from_slice(params);
+                cfg.random_addr = Some(BdAddr(a));
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Set_Advertising_Parameters
+            0x2006 if params.len() == 15 => {
+                let intv_min = u16::from_le_bytes([params[0], params[1]]);
+                let adv_type = params[4];
+                let own_type = params[5];
+                let ch_map = params[13];
+                cfg.adv_interval_ms = ((u32::from(intv_min) * 5) / 8).clamp(20, 500);
+                cfg.adv_connectable = adv_type == 0x00;
+                cfg.own_addr_type = if own_type == 0x01 {
+                    AddrType::Random
+                } else {
+                    AddrType::Public
+                };
+                cfg.adv_channels = AdvChannels::new(ch_map).unwrap_or(AdvChannels::ALL);
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Set_Advertising_Data
+            0x2008 if !params.is_empty() => {
+                let len = (params[0] as usize)
+                    .min(MAX_ADV_DATA_LEN)
+                    .min(params.len() - 1);
+                cfg.adv_data[..len].copy_from_slice(&params[1..1 + len]);
+                cfg.adv_data_len = len;
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Set_Scan_Response_Data
+            0x2009 if !params.is_empty() => {
+                let len = (params[0] as usize)
+                    .min(MAX_ADV_DATA_LEN)
+                    .min(params.len() - 1);
+                cfg.scan_rsp[..len].copy_from_slice(&params[1..1 + len]);
+                cfg.scan_rsp_len = len;
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Set_Advertising_Enable
+            0x200A if !params.is_empty() => {
+                cfg.advertising = params[0] != 0;
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Set_Scan_Parameters
+            0x200B if params.len() == 7 => {
+                let interval = u16::from_le_bytes([params[1], params[2]]);
+                let window = u16::from_le_bytes([params[3], params[4]]);
+                let own_type = params[5];
+                cfg.scan_interval_ms = ((u32::from(interval) * 5) / 8).clamp(20, 500);
+                cfg.scan_window_ms = ((u32::from(window) * 5) / 8).clamp(5, 50) as u16;
+                cfg.own_addr_type = if own_type == 0x01 {
+                    AddrType::Random
+                } else {
+                    AddrType::Public
+                };
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Set_Scan_Enable
+            0x200C if params.len() >= 2 => {
+                cfg.scanning = params[0] != 0;
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Read_Filter_Accept_List_Size
+            0x200F => {
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00, 8]))
+                    .await;
+            }
+            // LE_Clear / Add / Remove Filter Accept List (accepted no-op for now)
+            0x2010..=0x2012 => {
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Encrypt (16B key + 16B plaintext in LSB-first HCI order -> SEC_ENG AES-128 ECB)
+            0x2017 if params.len() == 32 => {
+                let mut key = [0u8; 16];
+                let mut plain = [0u8; 16];
+                key.copy_from_slice(&params[0..16]);
+                plain.copy_from_slice(&params[16..32]);
+                key.reverse();
+                plain.reverse();
+                if let Ok(mut cipher) = Aes::encrypt_ecb128_unchecked(&key, &plain) {
+                    cipher.reverse();
+                    let mut ret = [0u8; 17];
+                    ret[0] = 0x00;
+                    ret[1..17].copy_from_slice(&cipher);
+                    state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
+                } else {
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x03]))
+                        .await; // Hardware Failure
+                }
+            }
+            // LE_Rand (hardware SEC_ENG TRNG)
+            0x2018 => {
+                let r = cfg.next_rand64().to_le_bytes();
+                let mut ret = [0u8; 9];
+                ret[0] = 0x00;
+                ret[1..9].copy_from_slice(&r);
+                state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
+            }
+            // LE_Read_Supported_States (non-conn adv, scannable adv, connectable adv, passive scan, peripheral)
+            0x201C => {
+                state
+                    .to_host
+                    .send(encode_cmd_complete(
+                        opcode,
+                        &[0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                    ))
+                    .await;
+            }
+            _ => {
+                if is_async_hci_cmd(opcode) {
+                    state.to_host.send(encode_cmd_status(opcode, 0x01)).await;
+                } else {
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x01]))
+                        .await;
+                }
+            }
+        }
+        false
     }
+}
 
-    fn emit_num_completed_packets(state: &HciState, handle: u16, count: u16) {
-        let mut f = HciFrame::empty(PacketKind::Event);
-        f.data[0] = 0x13; // Number of Completed Packets
-        f.data[1] = 5;
-        f.data[2] = 1; // Num_Handles
-        f.data[3..5].copy_from_slice(&handle.to_le_bytes());
-        f.data[5..7].copy_from_slice(&count.to_le_bytes());
-        f.len = 7;
-        let _ = state.to_host.try_send(f);
-    }
-
-    fn emit_disconnection_complete(state: &HciState, handle: u16, reason: u8) {
-        let mut f = HciFrame::empty(PacketKind::Event);
-        f.data[0] = 0x05; // Disconnection Complete
-        f.data[1] = 4;
-        f.data[2] = 0x00; // Status = Success
-        f.data[3..5].copy_from_slice(&handle.to_le_bytes());
-        f.data[5] = reason;
-        f.len = 6;
-        let _ = state.to_host.try_send(f);
-    }
-
-    fn next_rand64(&mut self) -> u64 {
-        let mut x = self.prng_state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.prng_state = x;
-        x
-    }
+/// Returns `true` for standard HCI commands whose completion is acknowledged via
+/// `Command_Status` (`0x0F`) rather than `Command_Complete` (`0x0E`).
+const fn is_async_hci_cmd(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        0x0406 // HCI_Disconnect
+            | 0x200D // LE_Create_Connection
+            | 0x2013 // LE_Connection_Update
+            | 0x2016 // LE_Read_Remote_Features
+            | 0x2019 // LE_Enable_Encryption
+            | 0x2032 // LE_Set_PHY
+            | 0x2043 // LE_Extended_Create_Connection
+    )
 }
 
 fn encode_cmd_complete(opcode: u16, ret_params: &[u8]) -> HciFrame {
@@ -567,6 +840,28 @@ fn encode_cmd_status(opcode: u16, status: u8) -> HciFrame {
     f
 }
 
+fn encode_num_completed_packets(handle: u16, count: u16) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    f.data[0] = 0x13; // Number of Completed Packets
+    f.data[1] = 5;
+    f.data[2] = 1; // Num_Handles
+    f.data[3..5].copy_from_slice(&handle.to_le_bytes());
+    f.data[5..7].copy_from_slice(&count.to_le_bytes());
+    f.len = 7;
+    f
+}
+
+fn encode_disconnection_complete(handle: u16, reason: u8) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    f.data[0] = 0x05; // Disconnection Complete
+    f.data[1] = 4;
+    f.data[2] = 0x00; // Status = Success
+    f.data[3..5].copy_from_slice(&handle.to_le_bytes());
+    f.data[5] = reason;
+    f.len = 6;
+    f
+}
+
 fn encode_le_conn_complete(handle: u16, req: &ConnectRequest) -> HciFrame {
     let mut f = HciFrame::empty(PacketKind::Event);
     f.data[0] = 0x3E; // LE Meta Event
@@ -580,8 +875,35 @@ fn encode_le_conn_complete(handle: u16, req: &ConnectRequest) -> HciFrame {
     f.data[14..16].copy_from_slice(&req.interval.to_le_bytes());
     f.data[16..18].copy_from_slice(&req.latency.to_le_bytes());
     f.data[18..20].copy_from_slice(&req.timeout.to_le_bytes());
-    f.data[20] = 0x00; // Central Clock Accuracy (500 ppm)
+    f.data[20] = req.sca;
     f.len = 21;
+    f
+}
+
+fn encode_le_adv_report(pkt: &AdvPacket) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    let data = pkt.payload();
+    let dlen = data.len().min(MAX_ADV_DATA_LEN);
+    let evt_type = match pkt.pdu_type {
+        AdvPduType::AdvInd => 0x00,
+        AdvPduType::AdvDirectInd => 0x01,
+        AdvPduType::AdvScanInd => 0x02,
+        AdvPduType::AdvNonConnInd => 0x03,
+        AdvPduType::ScanRsp => 0x04,
+        _ => 0x03,
+    };
+    let plen = 12 + dlen;
+    f.data[0] = 0x3E; // LE Meta Event
+    f.data[1] = plen as u8;
+    f.data[2] = 0x02; // Subevent_Code: LE Advertising Report
+    f.data[3] = 1; // Num_Reports
+    f.data[4] = evt_type;
+    f.data[5] = pkt.addr_type as u8;
+    f.data[6..12].copy_from_slice(&pkt.addr.0);
+    f.data[12] = dlen as u8;
+    f.data[13..13 + dlen].copy_from_slice(&data[..dlen]);
+    f.data[13 + dlen] = pkt.rssi_dbm as u8;
+    f.len = (2 + plen) as u16;
     f
 }
 
@@ -601,12 +923,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_cmd_complete_and_acl_headers() {
+    fn encode_cmd_complete_status_and_acl_headers() {
         let cc = encode_cmd_complete(0x0C03, &[0x00]);
         assert_eq!(cc.as_slice(), &[0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]);
+
+        let cs = encode_cmd_status(0x2016, 0x01);
+        assert_eq!(cs.as_slice(), &[0x0F, 0x04, 0x01, 0x01, 0x16, 0x20]);
+        assert!(is_async_hci_cmd(0x2016));
+        assert!(!is_async_hci_cmd(0x2002));
 
         let acl = encode_acl_rx(0x0001, 0x02, &[0x03, 0x00, 0x04, 0x00, 0x02, 0x17, 0x00]);
         assert_eq!(&acl.as_slice()[0..4], &[0x01, 0x20, 0x07, 0x00]);
         assert_eq!(acl.as_slice().len(), 11);
+    }
+
+    #[test]
+    fn encode_adv_report_and_conn_complete_sca() {
+        let mut data = [0u8; MAX_ADV_DATA_LEN];
+        data[..3].copy_from_slice(&[0x02, 0x01, 0x06]);
+        let pkt = AdvPacket {
+            pdu_type: AdvPduType::AdvInd,
+            addr_type: AddrType::Random,
+            addr: BdAddr([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+            data,
+            data_len: 3,
+            rssi_dbm: -55,
+        };
+        let rep = encode_le_adv_report(&pkt);
+        assert_eq!(
+            rep.as_slice(),
+            &[
+                0x3E,
+                15,
+                0x02,
+                1,
+                0x00,
+                0x01,
+                0x11,
+                0x22,
+                0x33,
+                0x44,
+                0x55,
+                0x66,
+                3,
+                0x02,
+                0x01,
+                0x06,
+                (-55i8) as u8,
+            ]
+        );
+
+        let req = ConnectRequest {
+            init_addr: BdAddr([1, 2, 3, 4, 5, 6]),
+            init_addr_type: AddrType::Public,
+            access_addr: 0x5065_5DAB,
+            crc_init: 0x123456,
+            win_size: 2,
+            win_offset: 0,
+            interval: 24,
+            latency: 0,
+            timeout: 200,
+            ch_map: [0xFF; 5],
+            hop: 7,
+            sca: 5,
+            ch_sel_2: true,
+            rx_hs: 0,
+            rx_hus: 0,
+        };
+        let cc = encode_le_conn_complete(CONN_HANDLE, &req);
+        assert_eq!(cc.as_slice()[20], 5);
     }
 }

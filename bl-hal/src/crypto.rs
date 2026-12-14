@@ -348,6 +348,22 @@ pub struct Aes<'d> {
 }
 
 impl Aes<'_> {
+    #[cfg(feature = "ble-hci")]
+    pub(crate) fn encrypt_ecb128_unchecked(
+        key: &[u8; 16],
+        input: &[u8; 16],
+    ) -> Result<[u8; 16], Error> {
+        critical_section::with(|_| {
+            pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
+        });
+        let mut aes = Aes {
+            _marker: PhantomData,
+        };
+        let mut out = [0u8; 16];
+        aes.encrypt_ecb(AesKey::Aes128(key), input, &mut out)?;
+        Ok(out)
+    }
+
     fn wait_idle() -> Result<(), Error> {
         for _ in 0..4 {
             core::hint::spin_loop();

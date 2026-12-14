@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 
-use bl_hal::ble::{BdAddr, Ble};
+use bl_hal::ble::{self, BdAddr, Ble};
 use bl_hal::ble_hci::{self, HciState};
 use bl_hal::bind_interrupts;
 use bl_hal::efuse::Efuse;
@@ -19,6 +19,7 @@ use trouble_host::prelude::*;
 
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
+    DM => ble::DmInterruptHandler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -68,7 +69,8 @@ async fn trouble_task(p: bl_hal::Peripherals) {
     let bd_addr = BdAddr::from_be_mac(mac);
     let pkg = efuse.device_info().package;
 
-    let ble = Ble::new(p.BLE, pkg, bd_addr).expect("BLE init failed");
+    let mut ble = Ble::new(p.BLE, pkg, bd_addr).expect("BLE init failed");
+    ble.enable_dm_irq(Irqs);
     let hci_state = HCI_STATE.init(HciState::new());
     let (controller, mut ble_runner) = ble_hci::new(ble, hci_state);
 
