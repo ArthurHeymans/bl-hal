@@ -66,7 +66,7 @@ pub(super) static FULL: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, Copy)]
 struct Packet {
     pn: RxPn,
-    arrived: u32,
+    arrived: u64,
     seq: u16,
     len: u16,
 }
@@ -251,7 +251,7 @@ impl Window {
         self.oldest.get_or_insert(arrived);
         self.slots[index] = Some(Packet {
             pn,
-            arrived: arrived as u32,
+            arrived,
             seq,
             len: frame.len() as u16,
         });
@@ -268,14 +268,13 @@ impl Window {
             _ => return None,
         };
         let now = embassy_time_driver::now();
-        let now32 = now as u32;
         loop {
             let mut first = None;
             let mut gap = HALF;
             for (index, slot) in self.slots[..self.data.len()].iter().enumerate() {
                 if let Some(p) = slot {
                     let d = p.seq.wrapping_sub(a.head) & MASK;
-                    if draining || u64::from(now32.wrapping_sub(p.arrived)) >= GAP_TICKS {
+                    if draining || now.wrapping_sub(p.arrived) >= GAP_TICKS {
                         a.advance = a.advance.max(d);
                     }
                     if d < gap {
@@ -295,13 +294,8 @@ impl Window {
             }
             let index = first?;
             let p = self.slots[index].take()?;
-            if self.oldest.is_some_and(|o| o as u32 == p.arrived) {
-                self.oldest = self
-                    .slots
-                    .iter()
-                    .flatten()
-                    .map(|p| now.wrapping_sub(u64::from(now32.wrapping_sub(p.arrived))))
-                    .min();
+            if self.oldest == Some(p.arrived) {
+                self.oldest = self.slots.iter().flatten().map(|p| p.arrived).min();
             }
             a.head = (a.head + 1) & MASK;
             a.advance = a.advance.saturating_sub(1);

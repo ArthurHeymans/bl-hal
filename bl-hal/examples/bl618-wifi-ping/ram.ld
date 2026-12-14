@@ -38,6 +38,9 @@ SECTIONS {
         . = ALIGN(32);
     } > WRAM
     ebss = SIZEOF(.wifi_bss) ? ADDR(.wifi_bss) + SIZEOF(.wifi_bss) : ocram_bss_end;
+    /* Startup zeros sbss..ebss before main() switches EM_SEL to EM_0K. */
+    ASSERT(ebss <= ORIGIN(WRAM) + 96K,
+           ".wifi_bss exceeds the minimum boot-time WRAM partition")
 
     .wifi_ram (NOLOAD) : ALIGN(32) {
         *(.wifi_ram .wifi_ram.*)
