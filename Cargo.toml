@@ -7,6 +7,7 @@ members = [
     "bl-hal",
 ]
 exclude = [
+    "bl-hal/examples/bl618-ble-demo",
     "bl-hal/examples/bl618-embassy",
     "bl-hal/examples/bl618-selftest",
     "bl-hal/examples/bl618-usb-cdc",

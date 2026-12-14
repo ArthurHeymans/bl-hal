@@ -102,6 +102,9 @@ block/Ble:
     - name: ble_wl_nbdev
       description: Whitelist device count / scan backoff.
       byte_offset: 0x948
+    - name: ble_coex_if_cntl0
+      description: BLE/WLAN PTA coexistence interface control 0.
+      byte_offset: 0x950
     - name: ble_ral_cntl
       description: Resolving address list control.
       byte_offset: 0x970

@@ -9,6 +9,7 @@ pub(crate) use embassy_hal_internal::{peripherals_definition, peripherals_struct
 mod macros;
 
 pub mod adc;
+pub mod ble;
 pub mod clocks;
 pub mod crypto;
 pub mod dma;

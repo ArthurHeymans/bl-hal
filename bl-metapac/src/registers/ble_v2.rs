@@ -192,6 +192,11 @@ impl Ble {
     pub const fn ble_wl_nbdev(self) -> crate::common::Reg<u32, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0948usize) as _) }
     }
+    ///BLE/WLAN PTA coexistence interface control 0.
+    #[inline(always)]
+    pub const fn ble_coex_if_cntl0(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0950usize) as _) }
+    }
     ///Resolving address list control.
     #[inline(always)]
     pub const fn ble_ral_cntl(self) -> crate::common::Reg<u32, crate::common::RW> {
