@@ -7,10 +7,11 @@ license.workspace = true
 [dependencies]
 aes = { version = "0.8", default-features = false, optional = true }
 bl-metapac = { path = "../bl-metapac" }
-bt-hci = { version = "0.10", default-features = false, optional = true }
+bt-hci = { version = "0.11", default-features = false, optional = true }
 ccm = { version = "0.5", default-features = false, optional = true }
 cmac = { version = "0.7", default-features = false, optional = true }
 critical-section = "1.2"
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
 embassy-futures = "0.1"
 embassy-hal-internal = "0.5"
 embassy-net-driver = { version = "0.2", optional = true }
@@ -47,6 +48,7 @@ embassy = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
 time-driver-mtime = ["embassy"]
 memory-x = ["bl-metapac/memory-x"]
 ble-hci = ["dep:bt-hci", "dep:embassy-time", "embassy"]
+embassy-crypto = ["dep:embassy-crypto"]
 openthread = ["dep:openthread-driver"]
 wifi-he = ["wifi-ht"]
 wifi-ht = ["wifi-net", "embassy"]

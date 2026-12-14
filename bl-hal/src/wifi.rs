@@ -844,6 +844,8 @@ pub struct Wifi<'d> {
     pmf: bool,
     #[cfg(feature = "wifi-net")]
     hw_aes: Option<crate::crypto::Aes<'d>>,
+    #[cfg(feature = "wifi-wpa3")]
+    hw_pka: Option<crate::pka::Pka<'d>>,
 }
 
 // Null Data frame control: ToDS and the station's Power Management bit.
@@ -956,6 +958,8 @@ impl<'d> Wifi<'d> {
             pmf: false,
             #[cfg(feature = "wifi-net")]
             hw_aes: None,
+            #[cfg(feature = "wifi-wpa3")]
+            hw_pka: None,
         };
         wifi.set_mac_address(default_mac);
         wifi.set_channel(1)?;
@@ -967,6 +971,14 @@ impl<'d> Wifi<'d> {
     #[cfg(feature = "wifi-net")]
     pub fn with_hw_aes(mut self, aes: crate::crypto::Aes<'d>) -> Self {
         self.hw_aes = Some(aes);
+        self
+    }
+
+    /// Attach the BL616 `SE_PKA_0` hardware public-key accelerator to offload WPA3-SAE
+    /// Group 19 (NIST P-256) Hunting-and-Pecking and Dragonfly scalar multiplications.
+    #[cfg(feature = "wifi-wpa3")]
+    pub fn with_hw_pka(mut self, pka: crate::pka::Pka<'d>) -> Self {
+        self.hw_pka = Some(pka);
         self
     }
 
@@ -1861,7 +1873,29 @@ impl<'d> Wifi<'d> {
         snonce: [u8; 32],
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        let result = self.join_wpa3(ap, passphrase, rand_seed, mask_seed, snonce, timeout_ms);
+        self.connect_wpa3_with_sha(
+            ap, passphrase, rand_seed, mask_seed, snonce, None, timeout_ms,
+        )
+    }
+
+    /// Connect to a WPA3-SAE (AKM 8, Group 19 P-256) + PMF AP, optionally using `SEC_ENG`
+    /// hardware SHA-256 for SAE KDF/HMAC alongside any attached [`Self::with_hw_pka`] and
+    /// [`Self::with_hw_aes`] engines.
+    #[cfg(feature = "wifi-wpa3")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_wpa3_with_sha(
+        &mut self,
+        ap: &ApInfo,
+        passphrase: &[u8],
+        rand_seed: [u8; 32],
+        mask_seed: [u8; 32],
+        snonce: [u8; 32],
+        hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+        timeout_ms: u32,
+    ) -> Result<u16, Error> {
+        let result = self.join_wpa3(
+            ap, passphrase, rand_seed, mask_seed, snonce, hw_sha, timeout_ms,
+        );
         if result.is_err() {
             self.reset_link();
         }
@@ -1869,6 +1903,7 @@ impl<'d> Wifi<'d> {
     }
 
     #[cfg(feature = "wifi-wpa3")]
+    #[allow(clippy::too_many_arguments)]
     fn join_wpa3(
         &mut self,
         ap: &ApInfo,
@@ -1876,6 +1911,7 @@ impl<'d> Wifi<'d> {
         rand_seed: [u8; 32],
         mask_seed: [u8; 32],
         snonce: [u8; 32],
+        mut hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
         timeout_ms: u32,
     ) -> Result<u16, Error> {
         use crate::wifi_wpa2::{
@@ -1883,7 +1919,7 @@ impl<'d> Wifi<'d> {
         };
         use crate::wifi_wpa3::{
             IgtkSession, SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_ptk_sha256,
-            derive_pwe_hnp, eapol_key_mic_cmac_hw, verify_eapol_key_mic_cmac_hw,
+            derive_pwe_hnp_hw, eapol_key_mic_cmac_hw, verify_eapol_key_mic_cmac_hw,
         };
 
         self.reset_link();
@@ -1892,8 +1928,16 @@ impl<'d> Wifi<'d> {
         }
 
         // Precompute PWE + SAE Commit before switching radio into active STA mode.
-        let pwe = derive_pwe_hnp(passphrase, &self.mac, &ap.bssid).ok_or(Error::ConnectFailed)?;
-        let mut sae = SaeSession::new(pwe, rand_seed, mask_seed).ok_or(Error::ConnectFailed)?;
+        let pwe = derive_pwe_hnp_hw(
+            passphrase,
+            &self.mac,
+            &ap.bssid,
+            hw_sha.as_deref_mut(),
+            self.hw_pka.as_mut(),
+        )
+        .ok_or(Error::ConnectFailed)?;
+        let mut sae = SaeSession::new_hw(pwe, rand_seed, mask_seed, self.hw_pka.as_mut())
+            .ok_or(Error::ConnectFailed)?;
 
         self.set_channel(ap.channel)?;
         self.set_bssid(ap.bssid);
@@ -1942,7 +1986,7 @@ impl<'d> Wifi<'d> {
         }
         let peer_commit = peer_commit.ok_or(Error::ConnectFailed)?;
         let sae_keys = sae
-            .process_peer_commit(&peer_commit)
+            .process_peer_commit_hw(&peer_commit, hw_sha, self.hw_pka.as_mut())
             .ok_or(Error::ConnectFailed)?;
 
         // 2. SAE Authentication Confirm (algo=3, seq=2, status=0)

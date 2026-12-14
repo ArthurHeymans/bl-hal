@@ -16,6 +16,8 @@ pub mod clocks;
 pub mod crypto;
 pub mod dma;
 pub mod efuse;
+#[cfg(feature = "embassy-crypto")]
+pub mod embassy_crypto;
 pub mod exti;
 pub mod flash;
 pub mod gpio;

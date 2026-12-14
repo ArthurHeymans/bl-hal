@@ -181,8 +181,8 @@ impl<'d> Pka<'d> {
     fn write_be(&mut self, reg: u8, bytes: &[u8; 32]) {
         Self::write_pld_cfg(8, reg, OP_CTLIR_PLD, false);
         let rw = pac::SEC_ENG.se_pka_0_rw();
-        for chunk in bytes.chunks_exact(4) {
-            rw.write_value(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in bytes.as_chunks::<4>().0 {
+            rw.write_value(u32::from_le_bytes(*chunk));
         }
     }
 
@@ -192,8 +192,8 @@ impl<'d> Pka<'d> {
         self.wait_and_clear()?;
         let mut out = [0u8; 32];
         let rw = pac::SEC_ENG.se_pka_0_rw();
-        for chunk in out.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&rw.read().to_le_bytes());
+        for chunk in out.as_chunks_mut::<4>().0 {
+            *chunk = rw.read().to_le_bytes();
         }
         Ok(out)
     }

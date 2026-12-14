@@ -15,7 +15,7 @@ embedded-io-async = "0.7"
 heapless = "0.9"
 panic-halt = "1.0"
 static_cell = "2.1"
-trouble-host = { version = "0.8", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"] }
+trouble-host = { git = "https://github.com/embassy-rs/trouble.git", rev = "7bc1aea52117a454bf70919fd6281227357fc1f5", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"] }
 
 [profile.release]
 codegen-units = 1

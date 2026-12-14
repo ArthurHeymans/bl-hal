@@ -411,6 +411,16 @@ pub struct Aes<'d> {
 }
 
 impl Aes<'_> {
+    #[cfg(feature = "embassy-crypto")]
+    pub(crate) fn from_split() -> Self {
+        critical_section::with(|_| {
+            pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
+        });
+        Self {
+            _marker: PhantomData,
+        }
+    }
+
     fn wait_idle() -> Result<(), Error> {
         delay_4_cycles();
         let regs = pac::SEC_ENG;

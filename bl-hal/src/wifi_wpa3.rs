@@ -31,18 +31,42 @@ const P256_PRIME_BE: [u8; 32] = [
     0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
 
-/// IEEE 802.11-2020 §12.7.1.7.2 `KDF-Hash-Length` with HMAC-SHA-256.
-pub fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+/// IEEE 802.11-2020 §12.7.1.7.2 `KDF-Hash-Length` with HMAC-SHA-256, using `SEC_ENG`
+/// hardware SHA-256 when `hw_sha` is `Some`.
+pub fn kdf_sha256_hw(
+    key: &[u8],
+    label: &[u8],
+    context: &[u8],
+    out: &mut [u8],
+    mut hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+) {
     let length_bits = (out.len() as u16).saturating_mul(8).to_le_bytes();
+    let msg_len = 2 + label.len() + context.len() + 2;
     let mut written = 0usize;
     let mut counter = 1u16;
     while written < out.len() {
-        let mut mac = <HmacSha256 as HmacMac>::new_from_slice(key).expect("HMAC key");
-        mac.update(&counter.to_le_bytes());
-        mac.update(label);
-        mac.update(context);
-        mac.update(&length_bits);
-        let block = mac.finalize().into_bytes();
+        let block = if let Some(sha) = hw_sha.as_deref_mut()
+            && msg_len <= 256
+        {
+            let mut msg = [0u8; 256];
+            msg[0..2].copy_from_slice(&counter.to_le_bytes());
+            msg[2..2 + label.len()].copy_from_slice(label);
+            let ctx_off = 2 + label.len();
+            msg[ctx_off..ctx_off + context.len()].copy_from_slice(context);
+            msg[ctx_off + context.len()..msg_len].copy_from_slice(&length_bits);
+            sha.hmac_sha256(key, &msg[..msg_len]).unwrap_or_else(|_| {
+                let mut mac = <HmacSha256 as HmacMac>::new_from_slice(key).expect("HMAC key");
+                mac.update(&msg[..msg_len]);
+                mac.finalize().into_bytes().into()
+            })
+        } else {
+            let mut mac = <HmacSha256 as HmacMac>::new_from_slice(key).expect("HMAC key");
+            mac.update(&counter.to_le_bytes());
+            mac.update(label);
+            mac.update(context);
+            mac.update(&length_bits);
+            mac.finalize().into_bytes().into()
+        };
         let take = (out.len() - written).min(32);
         out[written..written + take].copy_from_slice(&block[..take]);
         written += take;
@@ -50,9 +74,36 @@ pub fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
     }
 }
 
+/// IEEE 802.11-2020 §12.7.1.7.2 `KDF-Hash-Length` with HMAC-SHA-256.
+pub fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    kdf_sha256_hw(key, label, context, out, None);
+}
+
+/// Compute `p - y` for a big-endian 256-bit field element `0 < y < p`.
+fn p256_neg_field_be(y: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut borrow = 0u16;
+    let mut i = 32;
+    while i > 0 {
+        i -= 1;
+        let diff = u16::from(P256_PRIME_BE[i])
+            .wrapping_sub(u16::from(y[i]))
+            .wrapping_sub(borrow);
+        out[i] = diff as u8;
+        borrow = (diff >> 8) & 1;
+    }
+    out
+}
+
 /// Derive the Group 19 (NIST P-256) Password Element (PWE) via Hunting-and-Pecking
-/// (IEEE 802.11-2020 §12.4.4.2.2).
-pub fn derive_pwe_hnp(passphrase: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Option<AffinePoint> {
+/// (IEEE 802.11-2020 §12.4.4.2.2), using `SEC_ENG` SHA-256 and `SE_PKA_0` when provided.
+pub fn derive_pwe_hnp_hw(
+    passphrase: &[u8],
+    mac_a: &[u8; 6],
+    mac_b: &[u8; 6],
+    mut hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+    mut hw_pka: Option<&mut crate::pka::Pka<'_>>,
+) -> Option<AffinePoint> {
     let (mac_max, mac_min) = if mac_a >= mac_b {
         (mac_a, mac_b)
     } else {
@@ -64,33 +115,72 @@ pub fn derive_pwe_hnp(passphrase: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Op
 
     let mut found: Option<AffinePoint> = None;
     for counter in 1u8..=40 {
-        let mut h = <HmacSha256 as HmacMac>::new_from_slice(&mac_key).expect("HMAC key");
-        h.update(passphrase);
-        h.update(&[counter]);
-        let pwd_seed = h.finalize().into_bytes();
+        let pwd_seed: [u8; 32] = if let Some(sha) = hw_sha.as_deref_mut()
+            && passphrase.len() < 128
+        {
+            let mut msg = [0u8; 128];
+            msg[..passphrase.len()].copy_from_slice(passphrase);
+            msg[passphrase.len()] = counter;
+            sha.hmac_sha256(&mac_key, &msg[..passphrase.len() + 1])
+                .unwrap_or_else(|_| {
+                    let mut h = <HmacSha256 as HmacMac>::new_from_slice(&mac_key).expect("HMAC key");
+                    h.update(&msg[..passphrase.len() + 1]);
+                    h.finalize().into_bytes().into()
+                })
+        } else {
+            let mut h = <HmacSha256 as HmacMac>::new_from_slice(&mac_key).expect("HMAC key");
+            h.update(passphrase);
+            h.update(&[counter]);
+            h.finalize().into_bytes().into()
+        };
 
         let mut pwd_value = [0u8; 32];
-        kdf_sha256(
+        kdf_sha256_hw(
             &pwd_seed,
             b"SAE Hunting and Pecking",
             &P256_PRIME_BE,
             &mut pwd_value,
+            hw_sha.as_deref_mut(),
         );
         if pwd_value >= P256_PRIME_BE {
             continue;
         }
-        // Compressed SEC1 prefix: 0x02 for even y, 0x03 for odd y, matching LSB of pwd_seed.
-        let mut sec1 = [0u8; 33];
-        sec1[0] = 0x02 | (pwd_seed[31] & 1);
-        sec1[1..33].copy_from_slice(&pwd_value);
-        if let Ok(ep) = EncodedPoint::from_bytes(sec1) {
-            let ct_pt = AffinePoint::from_encoded_point(&ep);
-            if bool::from(ct_pt.is_some()) && found.is_none() {
-                found = Some(ct_pt.unwrap());
+        if let Some(pka) = hw_pka.as_deref_mut() {
+            if let Ok(Some(mut y)) = pka.p256_rhs_sqrt(&pwd_value) {
+                if (y[31] & 1) != (pwd_seed[31] & 1) && y != [0u8; 32] {
+                    y = p256_neg_field_be(&y);
+                }
+                let mut sec1 = [0u8; 65];
+                sec1[0] = 0x04;
+                sec1[1..33].copy_from_slice(&pwd_value);
+                sec1[33..65].copy_from_slice(&y);
+                if let Ok(ep) = EncodedPoint::from_bytes(sec1) {
+                    let ct_pt = AffinePoint::from_encoded_point(&ep);
+                    if bool::from(ct_pt.is_some()) && found.is_none() {
+                        found = Some(ct_pt.unwrap());
+                    }
+                }
+            }
+        } else {
+            // Compressed SEC1 prefix: 0x02 for even y, 0x03 for odd y, matching LSB of pwd_seed.
+            let mut sec1 = [0u8; 33];
+            sec1[0] = 0x02 | (pwd_seed[31] & 1);
+            sec1[1..33].copy_from_slice(&pwd_value);
+            if let Ok(ep) = EncodedPoint::from_bytes(sec1) {
+                let ct_pt = AffinePoint::from_encoded_point(&ep);
+                if bool::from(ct_pt.is_some()) && found.is_none() {
+                    found = Some(ct_pt.unwrap());
+                }
             }
         }
     }
     found
+}
+
+/// Derive the Group 19 (NIST P-256) Password Element (PWE) via Hunting-and-Pecking
+/// (IEEE 802.11-2020 §12.4.4.2.2).
+pub fn derive_pwe_hnp(passphrase: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Option<AffinePoint> {
+    derive_pwe_hnp_hw(passphrase, mac_a, mac_b, None, None)
 }
 
 /// Wire representation of a Group 19 SAE Commit message (98 bytes).
@@ -153,8 +243,14 @@ pub struct SaeSession {
 }
 
 impl SaeSession {
-    /// Start a new SAE session from a PWE and two 32-byte random seeds (from TRNG).
-    pub fn new(pwe: AffinePoint, rand_seed: [u8; 32], mask_seed: [u8; 32]) -> Option<Self> {
+    /// Start a new SAE session from a PWE and two 32-byte random seeds (from TRNG),
+    /// using `SE_PKA_0` hardware P-256 scalar multiplication when `hw_pka` is `Some`.
+    pub fn new_hw(
+        pwe: AffinePoint,
+        rand_seed: [u8; 32],
+        mask_seed: [u8; 32],
+        hw_pka: Option<&mut crate::pka::Pka<'_>>,
+    ) -> Option<Self> {
         let rand_s = <Scalar as Reduce<U256>>::reduce_bytes(&rand_seed.into());
         let mask_s = <Scalar as Reduce<U256>>::reduce_bytes(&mask_seed.into());
         let rand = Option::<NonZeroScalar>::from(NonZeroScalar::new(rand_s))?;
@@ -165,14 +261,23 @@ impl SaeSession {
         }
         let pwe_proj = ProjectivePoint::from(pwe);
         // Element = -(mask * PWE) = (-mask) * PWE
-        let elem_affine = (pwe_proj * (-*mask)).to_affine();
-        let encoded = elem_affine.to_encoded_point(false);
-        let x = encoded.x()?;
-        let y = encoded.y()?;
-        let mut element_x = [0u8; 32];
-        let mut element_y = [0u8; 32];
-        element_x.copy_from_slice(x);
-        element_y.copy_from_slice(y);
+        let (element_x, element_y) = if let Some(pka) = hw_pka {
+            let pwe_enc = pwe.to_encoded_point(false);
+            let mut pwe_x = [0u8; 32];
+            let mut pwe_y = [0u8; 32];
+            pwe_x.copy_from_slice(pwe_enc.x()?);
+            pwe_y.copy_from_slice(pwe_enc.y()?);
+            let neg_mask_bytes: [u8; 32] = (-*mask).to_bytes().into();
+            pka.p256_point_mul(&neg_mask_bytes, &pwe_x, &pwe_y).ok()?
+        } else {
+            let elem_affine = (pwe_proj * (-*mask)).to_affine();
+            let encoded = elem_affine.to_encoded_point(false);
+            let mut x = [0u8; 32];
+            let mut y = [0u8; 32];
+            x.copy_from_slice(encoded.x()?);
+            y.copy_from_slice(encoded.y()?);
+            (x, y)
+        };
         let mut scalar = [0u8; 32];
         scalar.copy_from_slice(&own_scalar.to_bytes());
         Some(Self {
@@ -188,15 +293,26 @@ impl SaeSession {
         })
     }
 
+    /// Start a new SAE session from a PWE and two 32-byte random seeds (from TRNG).
+    pub fn new(pwe: AffinePoint, rand_seed: [u8; 32], mask_seed: [u8; 32]) -> Option<Self> {
+        Self::new_hw(pwe, rand_seed, mask_seed, None)
+    }
+
     /// Own SAE Commit message to transmit in Auth frame seq 1.
     pub fn own_commit(&self) -> &SaeCommit {
         &self.own_commit
     }
 
-    /// Process the peer's SAE Commit message and derive `(KCK, PMK, PMKID)`.
+    /// Process the peer's SAE Commit message and derive `(KCK, PMK, PMKID)`, using
+    /// `SEC_ENG` SHA-256 and `SE_PKA_0` P-256 scalar multiplication when provided.
     /// Rejects reflection attacks, out-of-range scalars, invalid curve points,
     /// and identity shared secrets.
-    pub fn process_peer_commit(&self, peer: &SaeCommit) -> Option<SaeKeys> {
+    pub fn process_peer_commit_hw(
+        &self,
+        peer: &SaeCommit,
+        mut hw_sha: Option<&mut crate::crypto::Sha256<'_>>,
+        hw_pka: Option<&mut crate::pka::Pka<'_>>,
+    ) -> Option<SaeKeys> {
         // Reject reflection of our own commit.
         if peer == &self.own_commit {
             return None;
@@ -216,20 +332,57 @@ impl SaeSession {
         let peer_elem = ProjectivePoint::from(peer_elem_aff);
 
         // K = rand * (peer_scalar * PWE + peer_element)
-        let k_proj = (self.pwe * peer_scalar + peer_elem) * (*self.rand);
-        let k_aff = k_proj.to_affine();
-        let k_enc = k_aff.to_encoded_point(false);
-        let k_x = k_enc.x()?;
+        let k_x: [u8; 32] = if let Some(pka) = hw_pka {
+            let pwe_enc = self.pwe.to_affine().to_encoded_point(false);
+            let mut pwe_x = [0u8; 32];
+            let mut pwe_y = [0u8; 32];
+            pwe_x.copy_from_slice(pwe_enc.x()?);
+            pwe_y.copy_from_slice(pwe_enc.y()?);
+
+            let (t1_x, t1_y) = pka.p256_point_mul(&peer.scalar, &pwe_x, &pwe_y).ok()?;
+            let mut t1_sec1 = [0u8; 65];
+            t1_sec1[0] = 0x04;
+            t1_sec1[1..33].copy_from_slice(&t1_x);
+            t1_sec1[33..65].copy_from_slice(&t1_y);
+            let t1_ep = EncodedPoint::from_bytes(t1_sec1).ok()?;
+            let t1_aff = Option::<AffinePoint>::from(AffinePoint::from_encoded_point(&t1_ep))?;
+
+            let sum_aff = (ProjectivePoint::from(t1_aff) + peer_elem).to_affine();
+            let sum_enc = sum_aff.to_encoded_point(false);
+            let mut sum_x = [0u8; 32];
+            let mut sum_y = [0u8; 32];
+            sum_x.copy_from_slice(sum_enc.x()?);
+            sum_y.copy_from_slice(sum_enc.y()?);
+
+            let rand_bytes: [u8; 32] = (*self.rand).to_bytes().into();
+            let (kx, _ky) = pka.p256_point_mul(&rand_bytes, &sum_x, &sum_y).ok()?;
+            kx
+        } else {
+            let k_proj = (self.pwe * peer_scalar + peer_elem) * (*self.rand);
+            let k_aff = k_proj.to_affine();
+            let k_enc = k_aff.to_encoded_point(false);
+            let mut kx = [0u8; 32];
+            kx.copy_from_slice(k_enc.x()?);
+            kx
+        };
 
         // keyseed = HMAC-SHA256(0^32, K.x)
-        let mut h = <HmacSha256 as HmacMac>::new_from_slice(&[0u8; 32]).expect("HMAC key");
-        h.update(k_x);
-        let keyseed = h.finalize().into_bytes();
+        let keyseed: [u8; 32] = if let Some(sha) = hw_sha.as_deref_mut() {
+            sha.hmac_sha256(&[0u8; 32], &k_x).unwrap_or_else(|_| {
+                let mut h = <HmacSha256 as HmacMac>::new_from_slice(&[0u8; 32]).expect("HMAC key");
+                h.update(&k_x);
+                h.finalize().into_bytes().into()
+            })
+        } else {
+            let mut h = <HmacSha256 as HmacMac>::new_from_slice(&[0u8; 32]).expect("HMAC key");
+            h.update(&k_x);
+            h.finalize().into_bytes().into()
+        };
 
         // context = (own_scalar + peer_scalar) mod q
         let scalar_sum = (self.own_scalar + peer_scalar).to_bytes();
         let mut kck_pmk = [0u8; 64];
-        kdf_sha256(&keyseed, b"SAE KCK and PMK", &scalar_sum, &mut kck_pmk);
+        kdf_sha256_hw(&keyseed, b"SAE KCK and PMK", &scalar_sum, &mut kck_pmk, hw_sha);
 
         let mut kck = [0u8; 32];
         let mut pmk = [0u8; 32];
@@ -238,6 +391,13 @@ impl SaeSession {
         pmk.copy_from_slice(&kck_pmk[32..64]);
         pmkid.copy_from_slice(&scalar_sum[0..16]);
         Some(SaeKeys { kck, pmk, pmkid })
+    }
+
+    /// Process the peer's SAE Commit message and derive `(KCK, PMK, PMKID)`.
+    /// Rejects reflection attacks, out-of-range scalars, invalid curve points,
+    /// and identity shared secrets.
+    pub fn process_peer_commit(&self, peer: &SaeCommit) -> Option<SaeKeys> {
+        self.process_peer_commit_hw(peer, None, None)
     }
 
     /// Build our 34-byte SAE Confirm payload (`send_confirm (LE16) || confirm (32B)`).
