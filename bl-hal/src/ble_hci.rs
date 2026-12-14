@@ -17,7 +17,7 @@ use crate::ble::{
     AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble, BleConnection, BleError,
     ConnectRequest, LLID_CONT_OR_EMPTY, LLID_START, MAX_ADV_DATA_LEN, MAX_DATA_PDU_LEN,
 };
-use crate::crypto::Aes;
+use crate::crypto::{Aes, AesKey};
 use crate::trng::Trng;
 
 /// Maximum HCI packet body size (3-byte command header + 255-byte params = 258 B, which also
@@ -105,13 +105,18 @@ impl HciState {
 }
 
 /// Create a paired `bt-hci` [`BleController`] and async [`BleHciRunner`].
+///
+/// Consumes owned [`Trng`] and [`Aes`] handles (from [`crate::crypto::split`]) so
+/// `LE_Rand` and `LE_Encrypt` never alias user `SEC_ENG` operations.
 pub fn new<'a, 'd>(
     ble: Ble<'d>,
+    trng: Trng<'d>,
+    aes: Aes<'d>,
     state: &'a mut HciState,
 ) -> (BleController<'a>, BleHciRunner<'a, 'd>) {
     let transport = BleHciTransport { state };
     let controller = ExternalController::new(transport);
-    let runner = BleHciRunner::new(ble, state);
+    let runner = BleHciRunner::new(ble, trng, aes, state);
     (controller, runner)
 }
 
@@ -210,21 +215,10 @@ struct ControllerConfig {
     scanning: bool,
     scan_window_ms: u16,
     scan_interval_ms: u32,
-    fallback_prng: u64,
 }
 
 impl ControllerConfig {
     fn new(public_addr: BdAddr) -> Self {
-        let seed = u64::from_le_bytes([
-            public_addr.0[0],
-            public_addr.0[1],
-            public_addr.0[2],
-            public_addr.0[3],
-            public_addr.0[4],
-            public_addr.0[5],
-            0xB1,
-            0x68,
-        ]) | 1;
         Self {
             public_addr,
             random_addr: None,
@@ -240,7 +234,6 @@ impl ControllerConfig {
             scanning: false,
             scan_window_ms: 25,
             scan_interval_ms: 60,
-            fallback_prng: seed,
         }
     }
 
@@ -258,33 +251,27 @@ impl ControllerConfig {
         self.scan_rsp_len = 0;
         self.own_addr_type = AddrType::Public;
     }
+}
 
-    fn next_rand64(&mut self) -> u64 {
-        let mut trng = Trng::new_unchecked();
-        if let Ok(r) = trng.next_u64() {
-            return r;
-        }
-        let mut x = self.fallback_prng;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.fallback_prng = x;
-        x
-    }
+struct SecEngines<'d> {
+    trng: Trng<'d>,
+    aes: Aes<'d>,
 }
 
 /// Async Link Layer runner driving [`Ble`] on behalf of [`BleController`].
 pub struct BleHciRunner<'a, 'd> {
     ble: Ble<'d>,
+    sec: SecEngines<'d>,
     state: &'a HciState,
     cfg: ControllerConfig,
 }
 
 impl<'a, 'd> BleHciRunner<'a, 'd> {
-    fn new(ble: Ble<'d>, state: &'a HciState) -> Self {
+    fn new(ble: Ble<'d>, trng: Trng<'d>, aes: Aes<'d>, state: &'a HciState) -> Self {
         let public_addr = ble.bd_addr();
         Self {
             ble,
+            sec: SecEngines { trng, aes },
             state,
             cfg: ControllerConfig::new(public_addr),
         }
@@ -298,7 +285,8 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
         loop {
             if !self.cfg.advertising && !self.cfg.scanning {
                 let frame = self.state.from_host.receive().await;
-                Self::handle_cmd_common(self.state, &mut self.cfg, &frame, None).await;
+                Self::handle_cmd_common(self.state, &mut self.cfg, &mut self.sec, &frame, None)
+                    .await;
                 let now = Instant::now();
                 next_adv = now;
                 next_scan = now;
@@ -381,7 +369,8 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             {
                 let was_adv = self.cfg.advertising;
                 let was_scan = self.cfg.scanning;
-                Self::handle_cmd_common(self.state, &mut self.cfg, &frame, None).await;
+                Self::handle_cmd_common(self.state, &mut self.cfg, &mut self.sec, &frame, None)
+                    .await;
                 let now = Instant::now();
                 if !was_adv && self.cfg.advertising {
                     next_adv = now;
@@ -396,6 +385,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
     async fn run_connection(&mut self, req: ConnectRequest) {
         let state = self.state;
         let cfg = &mut self.cfg;
+        let sec = &mut self.sec;
         let mut conn = self.ble.accept_connection(&req);
         if state
             .to_host
@@ -427,6 +417,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                     if Self::handle_frame_connected(
                         state,
                         cfg,
+                        sec,
                         &mut conn,
                         &frame,
                         &mut pending_acl_tx,
@@ -459,6 +450,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                     && Self::handle_frame_connected(
                         state,
                         cfg,
+                        sec,
                         &mut conn,
                         &frame,
                         &mut pending_acl_tx,
@@ -525,6 +517,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
     async fn handle_frame_connected(
         state: &HciState,
         cfg: &mut ControllerConfig,
+        sec: &mut SecEngines<'_>,
         conn: &mut BleConnection<'_, '_>,
         frame: &HciFrame,
         pending_acl_tx: &mut Option<(u8, u16, [u8; MAX_DATA_PDU_LEN])>,
@@ -573,7 +566,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 }
                 false
             }
-            PacketKind::Cmd => Self::handle_cmd_common(state, cfg, frame, Some(conn)).await,
+            PacketKind::Cmd => Self::handle_cmd_common(state, cfg, sec, frame, Some(conn)).await,
             _ => false,
         }
     }
@@ -583,6 +576,7 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
     async fn handle_cmd_common(
         state: &HciState,
         cfg: &mut ControllerConfig,
+        sec: &mut SecEngines<'_>,
         frame: &HciFrame,
         conn: Option<&mut BleConnection<'_, '_>>,
     ) -> bool {
@@ -767,11 +761,16 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             0x2017 if params.len() == 32 => {
                 let mut key = [0u8; 16];
                 let mut plain = [0u8; 16];
+                let mut cipher = [0u8; 16];
                 key.copy_from_slice(&params[0..16]);
                 plain.copy_from_slice(&params[16..32]);
                 key.reverse();
                 plain.reverse();
-                if let Ok(mut cipher) = Aes::encrypt_ecb128_unchecked(&key, &plain) {
+                if sec
+                    .aes
+                    .encrypt_ecb(AesKey::Aes128(&key), &plain, &mut cipher)
+                    .is_ok()
+                {
                     cipher.reverse();
                     let mut ret = [0u8; 17];
                     ret[0] = 0x00;
@@ -786,11 +785,17 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
             }
             // LE_Rand (hardware SEC_ENG TRNG)
             0x2018 => {
-                let r = cfg.next_rand64().to_le_bytes();
-                let mut ret = [0u8; 9];
-                ret[0] = 0x00;
-                ret[1..9].copy_from_slice(&r);
-                state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
+                if let Ok(r) = sec.trng.next_u64() {
+                    let mut ret = [0u8; 9];
+                    ret[0] = 0x00;
+                    ret[1..9].copy_from_slice(&r.to_le_bytes());
+                    state.to_host.send(encode_cmd_complete(opcode, &ret)).await;
+                } else {
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x03]))
+                        .await; // Hardware Failure
+                }
             }
             // LE_Read_Supported_States (Core Spec Vol 4, Part E, §7.8.27):
             // Byte 0 (0x97): bits 0..2 (non-conn/scannable/connectable adv), bit 4 (passive scan),

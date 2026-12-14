@@ -79,11 +79,12 @@ async fn coex_task(p: bl_hal::Peripherals) {
     wifi.set_monitor_mode();
     let _ = wifi.set_channel(1);
 
+    let crypto = bl_hal::crypto::split(p.SEC_ENG);
     let mut ble = Ble::new(p.BLE, pkg, bd_addr).expect("BLE init failed");
     ble.enable_dm_irq(Irqs);
 
     let hci_state = HCI_STATE.init(HciState::new());
-    let (controller, mut ble_runner) = ble_hci::new(ble, hci_state);
+    let (controller, mut ble_runner) = ble_hci::new(ble, crypto.trng, crypto.aes, hci_state);
 
     let resources = RESOURCES.init(HostResources::new());
     let stack = trouble_host::new(controller, resources).build();

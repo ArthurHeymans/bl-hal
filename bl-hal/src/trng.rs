@@ -23,10 +23,10 @@ pub struct Trng<'d> {
 impl<'d> Trng<'d> {
     /// Enable the security engine clock gate and initialize TRNG0.
     pub fn new(_peri: Peri<'d, SEC_ENG>) -> Self {
-        Self::new_unchecked()
+        Self::from_split()
     }
 
-    pub(crate) fn new_unchecked() -> Self {
+    pub(crate) fn from_split() -> Self {
         critical_section::with(|_| {
             pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
         });
@@ -36,11 +36,24 @@ impl<'d> Trng<'d> {
         }
     }
 
-    fn wait_idle() -> Result<(), Error> {
-        // 4-cycle gap after trigger before BUSY asserts (per bflb_sec_trng.c).
+    #[inline(always)]
+    fn delay_4_cycles() {
+        #[cfg(target_arch = "riscv32")]
+        unsafe {
+            core::arch::asm!(
+                "nop; nop; nop; nop",
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        #[cfg(not(target_arch = "riscv32"))]
         for _ in 0..4 {
             core::hint::spin_loop();
         }
+    }
+
+    fn wait_idle() -> Result<(), Error> {
+        // 4-cycle gap after trigger before BUSY asserts (per bflb_sec_trng.c).
+        Self::delay_4_cycles();
         let regs = pac::SEC_ENG;
         for _ in 0..TIMEOUT_SPINS {
             let ctrl = regs.se_trng_0_ctrl_0().read();
@@ -55,6 +68,16 @@ impl<'d> Trng<'d> {
         Err(Error::Timeout)
     }
 
+    fn cleanup_hw() {
+        let regs = pac::SEC_ENG;
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_trig_1t(false));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_dout_clr_1t(true));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_dout_clr_1t(false));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_en(false));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_int_clr_1t(true));
+        regs.se_trng_0_ctrl_0().modify(|w| w.set_int_clr_1t(false));
+    }
+
     /// Generate one 256-bit (32-byte) hardware entropy block.
     pub fn read_block(&mut self, out: &mut [u8; 32]) -> Result<(), Error> {
         let regs = pac::SEC_ENG;
@@ -62,39 +85,41 @@ impl<'d> Trng<'d> {
             w.set_en(true);
             w.set_int_clr_1t(true);
         });
-        Self::wait_idle()?;
+        let res = (|| {
+            Self::wait_idle()?;
 
-        regs.se_trng_0_ctrl_0().modify(|w| {
-            w.set_int_clr_1t(true);
-            w.set_trig_1t(true);
-        });
-        Self::wait_idle()?;
+            regs.se_trng_0_ctrl_0().modify(|w| {
+                w.set_int_clr_1t(true);
+                w.set_trig_1t(true);
+            });
+            Self::wait_idle()?;
 
-        for i in 0..8 {
-            let word = regs.se_trng_0_dout(i).read();
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-        }
-        // Match bouffalo_sdk bflb_sec_trng.c tail: explicitly clear trig_1t, pulse dout_clr_1t,
-        // disable TRNG, and pulse int_clr_1t so latched bits never leak into the next read.
-        regs.se_trng_0_ctrl_0().modify(|w| w.set_trig_1t(false));
-        regs.se_trng_0_ctrl_0().modify(|w| w.set_dout_clr_1t(true));
-        regs.se_trng_0_ctrl_0().modify(|w| w.set_dout_clr_1t(false));
-        regs.se_trng_0_ctrl_0().modify(|w| w.set_en(false));
-        regs.se_trng_0_ctrl_0().modify(|w| w.set_int_clr_1t(true));
-        regs.se_trng_0_ctrl_0().modify(|w| w.set_int_clr_1t(false));
-        Ok(())
+            for i in 0..8 {
+                let word = regs.se_trng_0_dout(i).read();
+                out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            Ok(())
+        })();
+        // Always run the cleanup tail on both success and error paths so latched bits
+        // never leak into the next read.
+        Self::cleanup_hw();
+        res
     }
 
     /// Fill `dest` with hardware-generated random bytes.
-    pub fn fill_bytes(&mut self, mut dest: &mut [u8]) -> Result<(), Error> {
+    pub fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Error> {
         let mut block = [0u8; 32];
-        while !dest.is_empty() {
-            self.read_block(&mut block)?;
-            let n = dest.len().min(block.len());
-            dest[..n].copy_from_slice(&block[..n]);
-            dest = &mut dest[n..];
+        let res = (|| {
+            for chunk in dest.chunks_mut(32) {
+                self.read_block(&mut block)?;
+                chunk.copy_from_slice(&block[..chunk.len()]);
+            }
+            Ok(())
+        })();
+        for b in &mut block {
+            unsafe { core::ptr::write_volatile(b, 0) };
         }
-        Ok(())
+        res
     }
 
     /// Generate a random `u32`.
