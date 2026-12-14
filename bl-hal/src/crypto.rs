@@ -1,8 +1,11 @@
 //! Hardware cryptography (`SEC_ENG` SHA-256 and AES-128/256) for BL616/BL618.
 
-use core::cell::UnsafeCell;
+use core::cell::{RefCell, UnsafeCell};
 use core::marker::PhantomData;
-use core::sync::atomic::{Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
 use crate::Peri;
 use crate::pac;
@@ -80,6 +83,43 @@ pub(crate) fn scrub_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Fixed-size secret byte buffer that volatile-scrubs itself on every exit path (including `?`).
+#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+pub(crate) struct SecretBuf<const N: usize>([u8; N]);
+
+#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+impl<const N: usize> SecretBuf<N> {
+    pub(crate) const fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+
+    pub(crate) const fn new(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+}
+
+#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+impl<const N: usize> core::ops::Deref for SecretBuf<N> {
+    type Target = [u8; N];
+    fn deref(&self) -> &[u8; N] {
+        &self.0
+    }
+}
+
+#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+impl<const N: usize> core::ops::DerefMut for SecretBuf<N> {
+    fn deref_mut(&mut self) -> &mut [u8; N] {
+        &mut self.0
+    }
+}
+
+#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+impl<const N: usize> Drop for SecretBuf<N> {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.0);
+    }
+}
+
 /// RFC 4493 §2.3 GF(2^128) doubling for AES-128-CMAC subkey derivation.
 pub(crate) fn cmac_dbl(inp: &[u8; 16]) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -101,6 +141,8 @@ pub enum Error {
     Timeout,
     /// Input/output buffer length is not a multiple of 16 bytes or mismatched.
     InvalidLength,
+    /// Shared interruptible engine (`SHA` or `PKA`) is currently leased by another caller.
+    Busy,
 }
 
 /// Split handles for `SEC_ENG` (independent TRNG, SHA-256, AES, and PKA sub-blocks).
@@ -111,7 +153,7 @@ pub struct CryptoParts<'d> {
     pub pka: crate::pka::Pka<'d>,
 }
 
-/// Split `SEC_ENG` into its independent TRNG, SHA-256, and AES sub-blocks.
+/// Split `SEC_ENG` into its independent TRNG, SHA-256, AES, and PKA sub-blocks.
 pub fn split<'d>(_peri: Peri<'d, SEC_ENG>) -> CryptoParts<'d> {
     critical_section::with(|_| {
         pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
@@ -872,4 +914,165 @@ impl Aes<'_> {
         }
         Ok(true)
     }
+}
+
+// ===========================================================================
+// Shared `SEC_ENG` singleton hub (usable simultaneously by Wi-Fi, BLE, and embassy-crypto)
+// ===========================================================================
+
+static SHARED_AES: Mutex<CriticalSectionRawMutex, RefCell<Option<Aes<'static>>>> =
+    Mutex::new(RefCell::new(None));
+static SHARED_TRNG: Mutex<CriticalSectionRawMutex, RefCell<Option<Trng<'static>>>> =
+    Mutex::new(RefCell::new(None));
+
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct SharedInterruptibleSlot<T> {
+    installed: AtomicBool,
+    busy: AtomicBool,
+    inner: UnsafeCell<Option<T>>,
+}
+
+// Safety: `inner` is written once in `install()` before `installed` is published with
+// Release, and subsequently only accessed exclusively while `busy` is held via Acquire/Release CAS.
+unsafe impl<T: Send> Sync for SharedInterruptibleSlot<T> {}
+
+impl<T> SharedInterruptibleSlot<T> {
+    const fn new() -> Self {
+        Self {
+            installed: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            inner: UnsafeCell::new(None),
+        }
+    }
+
+    fn install(&self, value: T) {
+        assert!(
+            !self.installed.load(Ordering::Acquire),
+            "crypto::install_shared called twice"
+        );
+        // Safety: `installed` is false, so no reader can access `self.inner`.
+        unsafe {
+            *self.inner.get() = Some(value);
+        }
+        self.installed.store(true, Ordering::Release);
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> Result<R, Error>) -> Result<R, Error> {
+        assert!(
+            self.installed.load(Ordering::Acquire),
+            "crypto::install_shared must be called before use"
+        );
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(Error::Busy);
+        }
+        let _guard = BusyGuard(&self.busy);
+        // Safety: `installed` is true and `busy` CAS gives us exclusive access until `_guard` drops.
+        let engine = unsafe { (*self.inner.get()).as_mut().unwrap() };
+        f(engine)
+    }
+}
+
+static SHARED_SHA: SharedInterruptibleSlot<Sha256<'static>> = SharedInterruptibleSlot::new();
+static SHARED_PKA: SharedInterruptibleSlot<crate::pka::Pka<'static>> =
+    SharedInterruptibleSlot::new();
+
+/// Install the sole owned `SEC_ENG` [`CryptoParts`] into the HAL shared crypto hub.
+///
+/// Once installed, Wi-Fi (`Wifi::with_shared_crypto`), BLE HCI (`ble_hci::new_shared`),
+/// and `embassy-crypto` can all safely share hardware AES, SHA, TRNG, and PKA without
+/// peripheral aliasing — including under Wi-Fi + BLE coexistence with preemptive BLE IRQs.
+///
+/// Each sub-block has an independent slot:
+/// - `AES` and `TRNG` are fast (~µs) and serialized by independent critical-section mutexes
+///   so BLE IRQ 12 and thread-mode callers never alias DMA buffers and nested `AES`→`TRNG`
+///   calls cannot panic.
+/// - `SHA` and `PKA` are long-running (PBKDF2 / P-256) and serialized by interrupt-preemptible
+///   CAS leases so BLE IRQ 12 is never starved during Wi-Fi joins or ECDH.
+///
+/// # Panics
+/// Panics if called more than once.
+pub fn install_shared(parts: CryptoParts<'static>) {
+    SHARED_AES.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        assert!(guard.is_none(), "crypto::install_shared called twice");
+        *guard = Some(parts.aes);
+    });
+    SHARED_TRNG.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        assert!(guard.is_none(), "crypto::install_shared called twice");
+        *guard = Some(parts.trng);
+    });
+    SHARED_SHA.install(parts.sha);
+    SHARED_PKA.install(parts.pka);
+}
+
+/// Borrow the installed hardware [`Aes`] engine inside a critical section.
+///
+/// Non-reentrant for `AES` itself (calling `with_aes` recursively panics), but independent
+/// of `TRNG`, `SHA`, and `PKA`.
+///
+/// # Panics
+/// Panics if [`install_shared`] has not been called or if called re-entrantly.
+pub fn with_aes<R>(f: impl FnOnce(&mut Aes<'static>) -> R) -> R {
+    SHARED_AES.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        let owned = guard
+            .as_mut()
+            .expect("crypto::install_shared must be called before use");
+        f(owned)
+    })
+}
+
+/// Borrow the installed hardware [`Trng`] engine inside a critical section.
+///
+/// Non-reentrant for `TRNG` itself (calling `with_trng` recursively panics), but independent
+/// of `AES`, `SHA`, and `PKA`.
+///
+/// # Panics
+/// Panics if [`install_shared`] has not been called or if called re-entrantly.
+pub fn with_trng<R>(f: impl FnOnce(&mut Trng<'static>) -> R) -> R {
+    SHARED_TRNG.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        let owned = guard
+            .as_mut()
+            .expect("crypto::install_shared must be called before use");
+        f(owned)
+    })
+}
+
+/// Borrow the installed hardware [`Sha256`] engine with interrupts enabled
+/// (serialized via an atomic CAS lease so BLE IRQs can preempt long PBKDF2/HMAC runs).
+///
+/// Returns `Err(Error::Busy)` if another SHA operation is already in flight.
+/// Callers must perform complete hash/HMAC/PBKDF2 operations within one lease rather
+/// than relying on streaming state surviving across separate calls.
+///
+/// # Panics
+/// Panics if [`install_shared`] has not been called.
+pub fn with_sha<R>(f: impl FnOnce(&mut Sha256<'static>) -> Result<R, Error>) -> Result<R, Error> {
+    SHARED_SHA.with(f)
+}
+
+/// Borrow the installed hardware [`Pka`](crate::pka::Pka) engine with interrupts enabled
+/// (serialized via an atomic CAS lease so BLE IRQs can preempt long P-256 operations).
+///
+/// Returns `Err(Error::Busy)` if another PKA operation is already in flight.
+///
+/// # Panics
+/// Panics if [`install_shared`] has not been called.
+pub fn with_pka<R>(
+    f: impl FnOnce(&mut crate::pka::Pka<'static>) -> Result<R, Error>,
+) -> Result<R, Error> {
+    SHARED_PKA.with(f)
 }

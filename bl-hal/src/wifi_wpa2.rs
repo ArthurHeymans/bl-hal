@@ -210,7 +210,8 @@ impl CryptoBackend for SoftCrypto {
     }
 }
 
-/// Owned Wi-Fi cryptographic engine: either software or BL616/BL618 `SEC_ENG` hardware.
+/// Owned or shared Wi-Fi cryptographic engine: software, owned `SEC_ENG`, or the shared
+/// `SEC_ENG` hub installed via [`crate::crypto::install_shared`] (for Wi-Fi + BLE coex).
 pub(crate) enum WifiCrypto<'d> {
     Soft,
     Hw {
@@ -219,6 +220,7 @@ pub(crate) enum WifiCrypto<'d> {
         #[cfg(feature = "wifi-wpa3")]
         pka: Pka<'d>,
     },
+    Shared,
 }
 
 impl CryptoBackend for WifiCrypto<'_> {
@@ -234,6 +236,12 @@ impl CryptoBackend for WifiCrypto<'_> {
                 *out = sha.pbkdf2_hmac_sha1(passphrase, ssid, 4096)?;
                 Ok(())
             }
+            Self::Shared => {
+                *out = crate::crypto::with_sha(|sha| {
+                    sha.pbkdf2_hmac_sha1(passphrase, ssid, 4096)
+                })?;
+                Ok(())
+            }
         }
     }
 
@@ -241,6 +249,7 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.hmac_sha1(key, data),
             Self::Hw { sha, .. } => sha.hmac_sha1(key, data),
+            Self::Shared => crate::crypto::with_sha(|sha| sha.hmac_sha1(key, data)),
         }
     }
 
@@ -253,6 +262,9 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.aes128_decrypt_block(key, inp, out),
             Self::Hw { aes, .. } => aes.decrypt_ecb(AesKey::Aes128(key), inp, out),
+            Self::Shared => {
+                crate::crypto::with_aes(|aes| aes.decrypt_ecb(AesKey::Aes128(key), inp, out))
+            }
         }
     }
 
@@ -266,6 +278,9 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.ccm_encrypt_128(key, nonce, aad, payload),
             Self::Hw { aes, .. } => aes.ccm_encrypt_128(key, nonce, aad, payload),
+            Self::Shared => {
+                crate::crypto::with_aes(|aes| aes.ccm_encrypt_128(key, nonce, aad, payload))
+            }
         }
     }
 
@@ -280,6 +295,9 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.ccm_decrypt_128(key, nonce, aad, payload, tag),
             Self::Hw { aes, .. } => aes.ccm_decrypt_128(key, nonce, aad, payload, tag),
+            Self::Shared => {
+                crate::crypto::with_aes(|aes| aes.ccm_decrypt_128(key, nonce, aad, payload, tag))
+            }
         }
     }
 
@@ -288,6 +306,7 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.hmac_sha256(key, data),
             Self::Hw { sha, .. } => sha.hmac_sha256(key, data),
+            Self::Shared => crate::crypto::with_sha(|sha| sha.hmac_sha256(key, data)),
         }
     }
 
@@ -296,6 +315,7 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.aes128_cmac(key, data),
             Self::Hw { aes, .. } => aes.cmac_128(key, data),
+            Self::Shared => crate::crypto::with_aes(|aes| aes.cmac_128(key, data)),
         }
     }
 
@@ -304,6 +324,7 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.p256_rhs_sqrt_ct(x_be),
             Self::Hw { pka, .. } => pka.p256_rhs_sqrt_ct(x_be),
+            Self::Shared => crate::crypto::with_pka(|pka| pka.p256_rhs_sqrt_ct(x_be)),
         }
     }
 
@@ -317,6 +338,9 @@ impl CryptoBackend for WifiCrypto<'_> {
         match self {
             Self::Soft => SoftCrypto.p256_point_mul(scalar_be, px_be, py_be),
             Self::Hw { pka, .. } => pka.p256_point_mul(scalar_be, px_be, py_be),
+            Self::Shared => {
+                crate::crypto::with_pka(|pka| pka.p256_point_mul(scalar_be, px_be, py_be))
+            }
         }
     }
 }
@@ -324,8 +348,7 @@ impl CryptoBackend for WifiCrypto<'_> {
 /// Standard CCMP (AES-128) cipher suite selector (`00-0F-AC-04`).
 pub const CIPHER_CCMP: [u8; 4] = [0x00, 0x0F, 0xAC, 0x04];
 
-/// Pairwise Transient Key (PTK) derived via IEEE 802.11i PRF-384 (48 bytes).
-#[derive(Clone, Copy)]
+/// Pairwise Transient Key (PTK) derived via IEEE 802.11i PRF-384 (48 bytes), scrubbed on drop.
 pub struct Ptk {
     /// EAPOL-Key Confirmation Key (KCK, 16 bytes) for HMAC-SHA1-128 MIC.
     pub kck: [u8; 16],
@@ -333,6 +356,14 @@ pub struct Ptk {
     pub kek: [u8; 16],
     /// Temporal Key (TK, 16 bytes) for AES-128-CCM unicast data encryption.
     pub tk: [u8; 16],
+}
+
+impl Drop for Ptk {
+    fn drop(&mut self) {
+        crate::crypto::scrub_bytes(&mut self.kck);
+        crate::crypto::scrub_bytes(&mut self.kek);
+        crate::crypto::scrub_bytes(&mut self.tk);
+    }
 }
 
 /// Derive the 32-byte Pairwise Master Key (PMK) from a WPA2-PSK passphrase and SSID
@@ -354,7 +385,8 @@ pub fn derive_ptk(
     spa: &[u8; 6],
     anonce: &[u8; 32],
     snonce: &[u8; 32],
-) -> Ptk {
+    crypto: &mut impl CryptoBackend,
+) -> Result<Ptk, CryptoError> {
     let (mac_min, mac_max) = if aa <= spa { (aa, spa) } else { (spa, aa) };
     let (nonce_min, nonce_max) = if anonce <= snonce {
         (anonce, snonce)
@@ -362,18 +394,19 @@ pub fn derive_ptk(
         (snonce, anonce)
     };
 
-    let mut ptk_bytes = [0u8; 60];
+    let mut msg = [0u8; 23 + 12 + 64 + 1];
+    msg[..23].copy_from_slice(b"Pairwise key expansion\0");
+    msg[23..29].copy_from_slice(mac_min);
+    msg[29..35].copy_from_slice(mac_max);
+    msg[35..67].copy_from_slice(nonce_min);
+    msg[67..99].copy_from_slice(nonce_max);
+
+    let mut ptk_bytes = crate::crypto::SecretBuf::<60>::zeroed();
     for i in 0u8..3 {
-        let mut mac = <HmacSha1 as Mac>::new_from_slice(pmk).expect("HMAC key size");
-        mac.update(b"Pairwise key expansion\0");
-        mac.update(mac_min);
-        mac.update(mac_max);
-        mac.update(nonce_min);
-        mac.update(nonce_max);
-        mac.update(&[i]);
-        let out = mac.finalize().into_bytes();
+        msg[99] = i;
+        let out = crate::crypto::SecretBuf::new(crypto.hmac_sha1(pmk, &msg)?);
         let off = usize::from(i) * 20;
-        ptk_bytes[off..off + 20].copy_from_slice(&out);
+        ptk_bytes[off..off + 20].copy_from_slice(&out[..]);
     }
 
     let mut kck = [0u8; 16];
@@ -382,7 +415,7 @@ pub fn derive_ptk(
     kck.copy_from_slice(&ptk_bytes[0..16]);
     kek.copy_from_slice(&ptk_bytes[16..32]);
     tk.copy_from_slice(&ptk_bytes[32..48]);
-    Ptk { kck, kek, tk }
+    Ok(Ptk { kck, kek, tk })
 }
 
 /// Compute the 16-byte EAPOL-Key MIC (HMAC-SHA1-128, Key Descriptor Version 2) over an EAPOL
@@ -562,21 +595,37 @@ pub fn build_rsn_ie(group_cipher: [u8; 4]) -> [u8; 22] {
 
 /// Pairwise CCMP is either performed by the host or by the installed
 /// NXMAC peer slot. Never keep a second copy of the offloaded key here.
-#[derive(Clone, Copy)]
 pub(crate) enum Pairwise {
     Host([u8; 16]),
     #[cfg(feature = "wifi-ht")]
     Nxmac,
 }
 
-/// Active WPA2 AES-128-CCM (CCMP) encryption/decryption session state.
-#[derive(Clone, Copy)]
+impl Drop for Pairwise {
+    fn drop(&mut self) {
+        match self {
+            Self::Host(key) => crate::crypto::scrub_bytes(key),
+            #[cfg(feature = "wifi-ht")]
+            Self::Nxmac => {}
+        }
+    }
+}
+
+/// Active WPA2 AES-128-CCM (CCMP) encryption/decryption session state, scrubbed on drop.
 pub struct CcmpSession {
     pub(crate) pairwise: Pairwise,
     tx_pn: u64,
     rx_ptk_pn: [u64; 17],
     gtk: Option<(u8, [u8; 16])>,
     rx_gtk_pn: [u64; 17],
+}
+
+impl Drop for CcmpSession {
+    fn drop(&mut self) {
+        if let Some((_, ref mut key)) = self.gtk {
+            crate::crypto::scrub_bytes(key);
+        }
+    }
 }
 
 /// Authenticated but not yet released from the RX reorder window.
@@ -748,17 +797,21 @@ impl CcmpSession {
             16
         };
         let is_group = (hdr[4] & 1) != 0;
-        let key = if is_group {
-            let (gtk_id, gtk) = self.gtk?;
-            if key_id != gtk_id || pn <= self.rx_gtk_pn[queue] {
+        let key: Option<&[u8; 16]> = if is_group {
+            let (gtk_id, gtk) = self.gtk.as_ref()?;
+            if key_id != *gtk_id || pn <= self.rx_gtk_pn[queue] {
                 return None;
             }
-            Pairwise::Host(gtk)
+            Some(gtk)
         } else {
             if key_id != 0 || pn <= self.rx_ptk_pn[queue] {
                 return None;
             }
-            self.pairwise
+            match &self.pairwise {
+                Pairwise::Host(k) => Some(k),
+                #[cfg(feature = "wifi-ht")]
+                Pairwise::Nxmac => None,
+            }
         };
 
         let packet = RxPn {
@@ -767,12 +820,14 @@ impl CcmpSession {
             pn,
         };
 
-        #[cfg(not(feature = "wifi-ht"))]
-        let Pairwise::Host(key) = key;
-        #[cfg(feature = "wifi-ht")]
         let key = match key {
-            Pairwise::Host(key) => key,
-            Pairwise::Nxmac => return status.pairwise_ccmp().then_some((payload, packet)),
+            Some(k) => k,
+            None => {
+                #[cfg(feature = "wifi-ht")]
+                return status.pairwise_ccmp().then_some((payload, packet));
+                #[cfg(not(feature = "wifi-ht"))]
+                return None;
+            }
         };
         let priority = if is_mgmt {
             0x10
@@ -784,7 +839,7 @@ impl CcmpSession {
         let nonce = Self::build_nonce(priority, &hdr[10..16], pn);
         let (aad, aad_len) = Self::build_aad(hdr, is_mgmt, is_qos);
         if !crypto
-            .ccm_decrypt_128(&key, &nonce, &aad[..aad_len], payload, tag)
+            .ccm_decrypt_128(key, &nonce, &aad[..aad_len], payload, tag)
             .ok()?
         {
             return None;

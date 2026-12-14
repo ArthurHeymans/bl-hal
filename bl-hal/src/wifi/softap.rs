@@ -103,9 +103,9 @@ pub struct SoftAp {
     last_beacon_us: u64,
     seq: u16,
     #[cfg(feature = "wifi-net")]
-    pmk: Option<[u8; 32]>,
+    pmk: Option<crate::crypto::SecretBuf<32>>,
     #[cfg(feature = "wifi-net")]
-    gtk: [u8; 16],
+    gtk: crate::crypto::SecretBuf<16>,
     #[cfg(feature = "wifi-net")]
     nonce_counter: u64,
     stations: [Station; MAX_STATIONS],
@@ -121,9 +121,11 @@ impl SoftAp {
         let mut ssid = [0u8; 32];
         ssid[..cfg.ssid.len()].copy_from_slice(cfg.ssid);
         #[cfg(feature = "wifi-net")]
-        let pmk = cfg
-            .passphrase
-            .map(|pass| derive_pmk(pass, cfg.ssid, &mut SoftCrypto).expect("soft pbkdf2"));
+        let pmk = cfg.passphrase.map(|pass| {
+            crate::crypto::SecretBuf::new(
+                derive_pmk(pass, cfg.ssid, &mut SoftCrypto).expect("soft pbkdf2"),
+            )
+        });
         #[cfg(not(feature = "wifi-net"))]
         let _ = gtk;
 
@@ -138,7 +140,7 @@ impl SoftAp {
             #[cfg(feature = "wifi-net")]
             pmk,
             #[cfg(feature = "wifi-net")]
-            gtk,
+            gtk: crate::crypto::SecretBuf::new(gtk),
             #[cfg(feature = "wifi-net")]
             nonce_counter: 1,
             stations: [
@@ -274,17 +276,26 @@ impl SoftAp {
                     return Some(self.build_eapol_m1(&mac, next_replay, &anonce, tx_mpdu));
                 }
                 StationState::WaitM4 {
-                    anonce,
-                    ptk,
-                    replay,
                     last_tx_us,
                     retries,
+                    ..
                 } if now_us.wrapping_sub(last_tx_us) >= HANDSHAKE_RETRY_US => {
                     if retries >= MAX_HANDSHAKE_RETRIES {
                         self.stations[idx].state = StationState::Idle;
                         continue;
                     }
+                    let StationState::WaitM4 {
+                        anonce,
+                        ptk,
+                        replay,
+                        retries,
+                        ..
+                    } = core::mem::replace(&mut self.stations[idx].state, StationState::Idle)
+                    else {
+                        unreachable!();
+                    };
                     let next_replay = replay + 1;
+                    let len = self.build_eapol_m3(&mac, &ptk, &anonce, next_replay, tx_mpdu);
                     self.stations[idx].state = StationState::WaitM4 {
                         anonce,
                         ptk,
@@ -292,7 +303,7 @@ impl SoftAp {
                         last_tx_us: now_us,
                         retries: retries + 1,
                     };
-                    return Some(self.build_eapol_m3(&mac, &ptk, &anonce, next_replay, tx_mpdu));
+                    return Some(len);
                 }
                 _ => {}
             }
@@ -527,14 +538,14 @@ impl SoftAp {
         use sha1::Sha1;
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
         let mut anonce = [0u8; 32];
-        let mut m1 = <Hmac<Sha1> as Mac>::new_from_slice(&self.gtk).expect("HMAC key");
+        let mut m1 = <Hmac<Sha1> as Mac>::new_from_slice(&self.gtk[..]).expect("HMAC key");
         m1.update(&self.bssid);
         m1.update(sta_mac);
         m1.update(&tsf_us.to_le_bytes());
         m1.update(&self.nonce_counter.to_le_bytes());
         let d1 = m1.finalize().into_bytes();
         anonce[0..20].copy_from_slice(&d1);
-        let mut m2 = <Hmac<Sha1> as Mac>::new_from_slice(&self.gtk).expect("HMAC key");
+        let mut m2 = <Hmac<Sha1> as Mac>::new_from_slice(&self.gtk[..]).expect("HMAC key");
         m2.update(&d1);
         m2.update(&[1]);
         let d2 = m2.finalize().into_bytes();
@@ -587,19 +598,19 @@ impl SoftAp {
     ) -> usize {
         let rsn = build_rsn_ie(CIPHER_CCMP);
         // Plain key data: RSN IE (22B) + GTK KDE (24B) + 2B padding (0xDD, 0x00) = 48B (multiple of 8)
-        let mut kd_plain = [0u8; 48];
+        let mut kd_plain = crate::crypto::SecretBuf::<48>::zeroed();
         kd_plain[0..22].copy_from_slice(&rsn);
         kd_plain[22] = 0xDD;
         kd_plain[23] = 22;
         kd_plain[24..28].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x01]);
         kd_plain[28] = 1; // Key ID 1
         kd_plain[29] = 0;
-        kd_plain[30..46].copy_from_slice(&self.gtk);
+        kd_plain[30..46].copy_from_slice(&self.gtk[..]);
         kd_plain[46] = 0xDD;
         kd_plain[47] = 0x00;
 
         let mut kd_wrapped = [0u8; 56];
-        let wlen = aes_key_wrap(&ptk.kek, &kd_plain, &mut kd_wrapped).unwrap();
+        let wlen = aes_key_wrap(&ptk.kek, &kd_plain[..], &mut kd_wrapped).unwrap();
 
         let mut ep = [0u8; 4 + 95 + 56];
         ep[0] = 2;
@@ -632,7 +643,7 @@ impl SoftAp {
         }
         let key_info = u16::from_be_bytes([eapol[5], eapol[6]]);
         let rx_replay = u64::from_be_bytes(eapol[9..17].try_into().unwrap());
-        let pmk = match self.pmk {
+        let pmk = match self.pmk.as_deref() {
             Some(p) => p,
             None => return SoftApEvent::None,
         };
@@ -650,7 +661,8 @@ impl SoftAp {
                 }
                 let mut snonce = [0u8; 32];
                 snonce.copy_from_slice(&eapol[17..49]);
-                let ptk = derive_ptk(&pmk, &self.bssid, sta_mac, &anonce, &snonce);
+                let ptk = derive_ptk(pmk, &self.bssid, sta_mac, &anonce, &snonce, &mut SoftCrypto)
+                    .expect("soft ptk");
                 if !verify_eapol_key_mic(&ptk.kck, eapol, &mut SoftCrypto) {
                     return SoftApEvent::None;
                 }
@@ -667,7 +679,7 @@ impl SoftAp {
                 SoftApEvent::TxMgmt(m3_len)
             }
             StationState::WaitM4 {
-                ptk,
+                ref ptk,
                 replay,
                 retries,
                 ..
@@ -678,10 +690,11 @@ impl SoftAp {
                 {
                     return SoftApEvent::None;
                 }
+                let tk = crate::crypto::SecretBuf::new(ptk.tk);
                 self.stations[idx].state = StationState::Authorized {
                     ccmp: Some(CcmpSession::new(
-                        Pairwise::Host(ptk.tk),
-                        Some((1, self.gtk)),
+                        Pairwise::Host(*tk),
+                        Some((1, *self.gtk)),
                     )),
                 };
                 SoftApEvent::None
@@ -889,7 +902,8 @@ mod tests {
         // 4. STA derives PTK and sends M2 -> AP verifies and returns M3 with wrapped GTK.
         let pmk = derive_pmk(pass, ssid, &mut SoftCrypto).expect("soft pbkdf2");
         let snonce = [0x99u8; 32];
-        let sta_ptk = derive_ptk(&pmk, &bssid, &sta, &anonce, &snonce);
+        let sta_ptk =
+            derive_ptk(&pmk, &bssid, &sta, &anonce, &snonce, &mut SoftCrypto).expect("soft ptk");
 
         let mut m2_mpdu = [0u8; 32 + 99];
         m2_mpdu[0] = 0x08;

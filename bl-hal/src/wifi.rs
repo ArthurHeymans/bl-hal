@@ -980,6 +980,14 @@ impl<'d> Wifi<'d> {
         self
     }
 
+    /// Use the shared `SEC_ENG` hardware crypto hub installed via [`crate::crypto::install_shared`]
+    /// (allows Wi-Fi and BLE to share hardware crypto safely under coexistence).
+    #[cfg(feature = "wifi-net")]
+    pub fn with_shared_crypto(mut self) -> Self {
+        self.crypto = crate::wifi_wpa2::WifiCrypto::Shared;
+        self
+    }
+
     /// Set the primary 802.11 TX rate used for Data frames (e.g., [`RATE_24M_OFDM`],
     /// [`RATE_54M_OFDM`], [`RATE_6M_OFDM`]). Unacked unicast Data frames automatically retry
     /// once at [`RATE_6M_OFDM`]. Negotiated HT/HE uses adaptive MCS instead.
@@ -1676,8 +1684,10 @@ impl<'d> Wifi<'d> {
         // Precompute PMK (PBKDF2-HMAC-SHA1, 4096 rounds) before associating so AP EAPOL timeout
         // does not fire while computing PBKDF2.
         let ssid_len = usize::from(ap.ssid_len).min(32);
-        let pmk = derive_pmk(passphrase, &ap.ssid[..ssid_len], &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
+        let pmk = crate::crypto::SecretBuf::new(
+            derive_pmk(passphrase, &ap.ssid[..ssid_len], &mut self.crypto)
+                .map_err(|_| Error::ConnectFailed)?,
+        );
         if ap.spp_amsdu_required {
             return Err(Error::ConnectFailed);
         }
@@ -1722,7 +1732,8 @@ impl<'d> Wifi<'d> {
             return Err(Error::ConnectFailed);
         }
 
-        let ptk = derive_ptk(&pmk, &ap.bssid, &self.mac, &anonce, &snonce);
+        let ptk = derive_ptk(&pmk, &ap.bssid, &self.mac, &anonce, &snonce, &mut self.crypto)
+            .map_err(|_| Error::ConnectFailed)?;
 
         // Build & send EAPOL-Key Message 2 (Key Info = 0x010A: Version=2, Pairwise, MIC)
         let eapol_body_len = 95 + rsn_ie.len();
@@ -1774,11 +1785,11 @@ impl<'d> Wifi<'d> {
                         msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
                         if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
-                            let mut unwrapped = [0u8; 256];
+                            let mut unwrapped = crate::crypto::SecretBuf::<256>::zeroed();
                             if let Some(ulen) = aes_key_unwrap(
                                 &ptk.kek,
                                 &eapol[99..99 + kd_len],
-                                &mut unwrapped,
+                                &mut unwrapped[..],
                                 &mut self.crypto,
                             ) {
                                 gtk = parse_gtk_kde(&unwrapped[..ulen]);
@@ -2088,11 +2099,11 @@ impl<'d> Wifi<'d> {
                         msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
                         if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
-                            let mut unwrapped = [0u8; 256];
+                            let mut unwrapped = crate::crypto::SecretBuf::<256>::zeroed();
                             if let Some(ulen) = aes_key_unwrap(
                                 &ptk.kek,
                                 &eapol[99..99 + kd_len],
-                                &mut unwrapped,
+                                &mut unwrapped[..],
                                 &mut self.crypto,
                             ) {
                                 gtk = parse_gtk_kde(&unwrapped[..ulen]);

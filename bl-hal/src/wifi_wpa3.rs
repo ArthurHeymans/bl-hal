@@ -33,7 +33,7 @@ pub fn kdf_sha256(
         return Err(CryptoError::InvalidLength);
     }
     let length_bits = (out.len() as u16).saturating_mul(8).to_le_bytes();
-    let mut msg = [0u8; 256];
+    let mut msg = crate::crypto::SecretBuf::<256>::zeroed();
     msg[2..2 + label.len()].copy_from_slice(label);
     let ctx_off = 2 + label.len();
     msg[ctx_off..ctx_off + context.len()].copy_from_slice(context);
@@ -43,13 +43,12 @@ pub fn kdf_sha256(
     let mut counter = 1u16;
     while written < out.len() {
         msg[0..2].copy_from_slice(&counter.to_le_bytes());
-        let block = crypto.hmac_sha256(key, &msg[..msg_len])?;
+        let block = crate::crypto::SecretBuf::new(crypto.hmac_sha256(key, &msg[..msg_len])?);
         let take = (out.len() - written).min(32);
         out[written..written + take].copy_from_slice(&block[..take]);
         written += take;
         counter += 1;
     }
-    scrub_bytes(&mut msg[..msg_len]);
     Ok(())
 }
 
@@ -406,8 +405,14 @@ pub fn derive_ptk_sha256(
     context[12..44].copy_from_slice(nonce_min);
     context[44..76].copy_from_slice(nonce_max);
 
-    let mut ptk_bytes = [0u8; 48];
-    kdf_sha256(pmk, b"Pairwise key expansion", &context, &mut ptk_bytes, crypto)?;
+    let mut ptk_bytes = crate::crypto::SecretBuf::<48>::zeroed();
+    kdf_sha256(
+        pmk,
+        b"Pairwise key expansion",
+        &context,
+        &mut ptk_bytes[..],
+        crypto,
+    )?;
 
     let mut kck = [0u8; 16];
     let mut kek = [0u8; 16];
@@ -415,7 +420,6 @@ pub fn derive_ptk_sha256(
     kck.copy_from_slice(&ptk_bytes[0..16]);
     kek.copy_from_slice(&ptk_bytes[16..32]);
     tk.copy_from_slice(&ptk_bytes[32..48]);
-    scrub_bytes(&mut ptk_bytes);
     Ok(Ptk { kck, kek, tk })
 }
 
@@ -471,12 +475,18 @@ pub fn build_wpa3_rsn_ie(group_cipher: [u8; 4]) -> [u8; 28] {
     ie
 }
 
-/// Integrity Group Temporal Key (IGTK) state for PMF / BIP-CMAC-128 (IEEE 802.11w).
-#[derive(Clone, Copy)]
+/// Integrity Group Temporal Key (IGTK) state for PMF / BIP-CMAC-128 (IEEE 802.11w),
+/// scrubbed on drop.
 pub struct IgtkSession {
     pub key: [u8; 16],
     pub key_id: u16,
     pub ipn: u64,
+}
+
+impl Drop for IgtkSession {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.key);
+    }
 }
 
 impl IgtkSession {

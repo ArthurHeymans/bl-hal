@@ -1,104 +1,30 @@
-//! `embassy-crypto` hardware driver implementations backed by an owned BL616/BL618 `SEC_ENG`.
+//! `embassy-crypto` hardware driver implementations backed by the shared BL616/BL618 `SEC_ENG`.
 //!
-//! Call [`install`] once with [`CryptoParts`] from [`crate::crypto::split`] before invoking any
-//! `embassy-crypto` API (such as `trouble-host` security). This gives `embassy-crypto` sole
-//! ownership of the `SEC_ENG` sub-blocks so no peripheral or DMA scratch buffer is ever aliased.
-//!
-//! `SE_PKA_0` (`0x2000_4300`) is physically independent of `SE_AES_0` (`0x2000_4100`) and
-//! `SE_TRNG_0` (`0x2000_4200`), so `P256Ecdh` acquires an interrupt-enabling atomic lock while
-//! short 16-byte AES-ECB blocks and TRNG reads serialize through a `CriticalSectionRawMutex`.
-//! Callers such as BLE HCI can borrow the same owned `Aes`/`Trng` engines via [`with_aes`] and
-//! [`with_trng`].
-
-use core::cell::{RefCell, UnsafeCell};
-use core::sync::atomic::{AtomicBool, Ordering};
+//! Call [`install`] (or [`crate::crypto::install_shared`]) once with [`CryptoParts`] from
+//! [`crate::crypto::split`] before invoking any `embassy-crypto` API (such as `trouble-host`
+//! security). All `SEC_ENG` sub-blocks are owned by the shared hub in [`crate::crypto`],
+//! allowing `embassy-crypto`, BLE HCI, and Wi-Fi to share hardware crypto safely.
 
 use embassy_crypto::driver::{
     Aes128Cmac, Aes128Ecb, Error, InOutBuf, P256Ecdh, P256Point, P256Scalar, Rng,
 };
-use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
-use crate::crypto::{Aes, AesKey, CryptoParts, Error as CryptoError, cmac_dbl, scrub_bytes};
-use crate::pka::{Pka, ct_is_valid_p256_scalar};
-use crate::trng::Trng;
+use crate::crypto::{
+    AesKey, CryptoParts, Error as CryptoError, cmac_dbl, install_shared, scrub_bytes, with_aes,
+    with_pka, with_trng,
+};
+use crate::pka::ct_is_valid_p256_scalar;
 
 const HW_RETRY_LIMIT: usize = 3;
 
-struct OwnedAesTrng {
-    aes: Aes<'static>,
-    trng: Trng<'static>,
-}
-
-static AES_TRNG: Mutex<CriticalSectionRawMutex, RefCell<Option<OwnedAesTrng>>> =
-    Mutex::new(RefCell::new(None));
-
-struct PkaSlot {
-    installed: AtomicBool,
-    busy: AtomicBool,
-    inner: UnsafeCell<Option<Pka<'static>>>,
-}
-
-// Safety: `inner` is written once in `install()` before `installed` is published with Release,
-// and subsequently only accessed exclusively while `busy` is held via Acquire/Release CAS.
-unsafe impl Sync for PkaSlot {}
-
-static PKA_SLOT: PkaSlot = PkaSlot {
-    installed: AtomicBool::new(false),
-    busy: AtomicBool::new(false),
-    inner: UnsafeCell::new(None),
-};
-
 /// Install the sole owned `SEC_ENG` [`CryptoParts`] for `embassy-crypto` and shared HAL users.
+///
+/// Alias for [`crate::crypto::install_shared`].
 ///
 /// # Panics
 /// Panics if called more than once.
 pub fn install(parts: CryptoParts<'static>) {
-    AES_TRNG.lock(|cell| {
-        let mut guard = cell.borrow_mut();
-        assert!(guard.is_none(), "embassy_crypto::install called twice");
-        *guard = Some(OwnedAesTrng {
-            aes: parts.aes,
-            trng: parts.trng,
-        });
-    });
-    assert!(
-        !PKA_SLOT.installed.load(Ordering::Acquire),
-        "embassy_crypto::install called twice"
-    );
-    // Safety: `installed` is false, so no reader can access `PKA_SLOT.inner`.
-    unsafe {
-        *PKA_SLOT.inner.get() = Some(parts.pka);
-    }
-    PKA_SLOT.installed.store(true, Ordering::Release);
-}
-
-/// Borrow the installed hardware [`Aes`] engine inside a critical section.
-///
-/// # Panics
-/// Panics if [`install`] has not been called.
-pub fn with_aes<R>(f: impl FnOnce(&mut Aes<'static>) -> R) -> R {
-    AES_TRNG.lock(|cell| {
-        let mut guard = cell.borrow_mut();
-        let owned = guard
-            .as_mut()
-            .expect("embassy_crypto::install must be called before use");
-        f(&mut owned.aes)
-    })
-}
-
-/// Borrow the installed hardware [`Trng`] engine inside a critical section.
-///
-/// # Panics
-/// Panics if [`install`] has not been called.
-pub fn with_trng<R>(f: impl FnOnce(&mut Trng<'static>) -> R) -> R {
-    AES_TRNG.lock(|cell| {
-        let mut guard = cell.borrow_mut();
-        let owned = guard
-            .as_mut()
-            .expect("embassy_crypto::install must be called before use");
-        f(&mut owned.trng)
-    })
+    install_shared(parts);
 }
 
 fn aes128_ecb_block(key: &[u8; 16], input: &[u8; 16], output: &mut [u8; 16], decrypt: bool) {
@@ -264,27 +190,10 @@ embassy_crypto::aes128_cmac_impl!(BlAes128Cmac);
 /// Hardware `SE_PKA_0` implementation of [`P256Ecdh`].
 pub struct BlP256Ecdh;
 
-fn with_pka<R>(f: impl FnOnce(&mut Pka<'static>) -> Result<R, CryptoError>) -> Result<R, Error> {
-    if !PKA_SLOT.installed.load(Ordering::Acquire) {
-        panic!("embassy_crypto::install must be called before use");
-    }
-    if PKA_SLOT
-        .busy
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return Err(Error::HardwareError);
-    }
-    let res = {
-        // Safety: `installed` is true and `busy` CAS gives us exclusive access.
-        let pka = unsafe { (*PKA_SLOT.inner.get()).as_mut().unwrap() };
-        f(pka)
-    };
-    PKA_SLOT.busy.store(false, Ordering::Release);
-    match res {
-        Ok(v) => Ok(v),
-        Err(CryptoError::InvalidLength) => Err(Error::InvalidKey),
-        Err(CryptoError::Timeout) => Err(Error::HardwareError),
+fn map_pka_err(err: CryptoError) -> Error {
+    match err {
+        CryptoError::InvalidLength => Error::InvalidKey,
+        CryptoError::Timeout | CryptoError::Busy => Error::HardwareError,
     }
 }
 
@@ -293,7 +202,7 @@ impl P256Ecdh for BlP256Ecdh {
         if !ct_is_valid_p256_scalar(&k.0) {
             return Err(Error::InvalidKey);
         }
-        let (x, y) = with_pka(|pka| pka.p256_public_key(&k.0))?;
+        let (x, y) = with_pka(|pka| pka.p256_public_key(&k.0)).map_err(map_pka_err)?;
         Ok(P256Point { x, y })
     }
 
@@ -301,7 +210,7 @@ impl P256Ecdh for BlP256Ecdh {
         if !ct_is_valid_p256_scalar(&k.0) {
             return Err(Error::InvalidKey);
         }
-        with_pka(|pka| pka.p256_shared_secret(&k.0, &peer.x, &peer.y))
+        with_pka(|pka| pka.p256_shared_secret(&k.0, &peer.x, &peer.y)).map_err(map_pka_err)
     }
 }
 

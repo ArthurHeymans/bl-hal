@@ -13,12 +13,10 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io::{ErrorKind, ErrorType, Read, Write};
 
-#[cfg(feature = "embassy-crypto")]
-use crate::ble::SharedBleCrypto;
 use crate::ble::{
     AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble, BleConnection, BleCrypto, BleError,
     ConnectRequest, LLID_CONT_OR_EMPTY, LLID_START, MAX_ADV_DATA_LEN, MAX_DATA_PDU_LEN,
-    OwnedBleCrypto,
+    OwnedBleCrypto, Secured, SharedBleCrypto,
 };
 use crate::crypto::{Aes, scrub_bytes};
 use crate::trng::Trng;
@@ -124,8 +122,8 @@ pub fn new<'a, 'd>(
 }
 
 /// Create a paired `bt-hci` [`BleController`] and async [`BleHciRunner`] sharing the
-/// singleton `SEC_ENG` installed via [`crate::embassy_crypto::install`].
-#[cfg(feature = "embassy-crypto")]
+/// singleton `SEC_ENG` installed via [`crate::crypto::install_shared`] (or
+/// [`crate::embassy_crypto::install`]).
 pub fn new_shared<'a, 'd>(
     ble: Ble<'d>,
     state: &'a mut HciState,
@@ -450,7 +448,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
         let state = self.state;
         let cfg = &mut self.cfg;
         let sec = &mut self.sec;
-        let mut conn = self.ble.accept_connection(&req);
+        let mut conn = self.ble.accept_secured_connection(&req);
         if state
             .to_host
             .try_send(encode_le_conn_complete(CONN_HANDLE, &req))
@@ -604,7 +602,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
         state: &HciState,
         cfg: &mut ControllerConfig,
         sec: &mut C,
-        conn: &mut BleConnection<'_, '_>,
+        conn: &mut BleConnection<'_, '_, Secured>,
         frame: &mut HciFrame,
         pending_acl_tx: &mut PendingAclQueue,
     ) -> bool {
@@ -676,7 +674,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
         cfg: &mut ControllerConfig,
         sec: &mut C,
         frame: &mut HciFrame,
-        conn: Option<&mut BleConnection<'_, '_>>,
+        conn: Option<&mut BleConnection<'_, '_, Secured>>,
     ) -> bool {
         if frame.kind != PacketKind::Cmd {
             return false;
