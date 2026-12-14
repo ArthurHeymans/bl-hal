@@ -21,6 +21,7 @@ pub mod flash;
 pub mod gpio;
 pub mod i2c;
 pub mod m154;
+pub mod pka;
 pub mod pm;
 pub mod pwm;
 pub mod rf;

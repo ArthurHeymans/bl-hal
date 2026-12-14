@@ -80,11 +80,12 @@ pub enum Error {
     InvalidLength,
 }
 
-/// Split handles for `SEC_ENG` (independent TRNG, SHA-256, and AES sub-blocks).
+/// Split handles for `SEC_ENG` (independent TRNG, SHA-256, AES, and PKA sub-blocks).
 pub struct CryptoParts<'d> {
     pub trng: Trng<'d>,
     pub sha: Sha256<'d>,
     pub aes: Aes<'d>,
+    pub pka: crate::pka::Pka<'d>,
 }
 
 /// Split `SEC_ENG` into its independent TRNG, SHA-256, and AES sub-blocks.
@@ -106,6 +107,7 @@ pub fn split<'d>(_peri: Peri<'d, SEC_ENG>) -> CryptoParts<'d> {
         aes: Aes {
             _marker: PhantomData,
         },
+        pka: crate::pka::Pka::from_split(),
     }
 }
 

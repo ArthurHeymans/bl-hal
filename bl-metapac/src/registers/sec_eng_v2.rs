@@ -128,6 +128,28 @@ impl SecEng {
             crate::common::Reg::from_ptr(self.ptr.add(0x0208usize + n * 4usize) as _)
         }
     }
+    ///PKA control and status register.
+    #[inline(always)]
+    pub const fn se_pka_0_ctrl_0(
+        self,
+    ) -> crate::common::Reg<regs::SePkaCtrl0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0300usize) as _) }
+    }
+    ///PKA random seed register.
+    #[inline(always)]
+    pub const fn se_pka_0_seed(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x030cusize) as _) }
+    }
+    ///PKA burst/bypass control register.
+    #[inline(always)]
+    pub const fn se_pka_0_ctrl_1(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0310usize) as _) }
+    }
+    ///PKA instruction and data FIFO port.
+    #[inline(always)]
+    pub const fn se_pka_0_rw(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0340usize) as _) }
+    }
 }
 pub mod regs {
     #[repr(transparent)]
@@ -281,6 +303,126 @@ pub mod regs {
         #[inline(always)]
         fn default() -> SeAesCtrl {
             SeAesCtrl(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct SePkaCtrl0(pub u32);
+    impl SePkaCtrl0 {
+        #[inline(always)]
+        pub const fn done(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_done(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn done_clr_1t(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_done_clr_1t(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn busy(&self) -> bool {
+            let val = (self.0 >> 2usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_busy(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 2usize)) | (((val as u32) & 0x01) << 2usize);
+        }
+        #[inline(always)]
+        pub const fn en(&self) -> bool {
+            let val = (self.0 >> 3usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 3usize)) | (((val as u32) & 0x01) << 3usize);
+        }
+        #[inline(always)]
+        pub const fn int(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_int(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn int_clr_1t(&self) -> bool {
+            let val = (self.0 >> 9usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_int_clr_1t(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+        #[inline(always)]
+        pub const fn int_set(&self) -> bool {
+            let val = (self.0 >> 10usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_int_set(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 10usize)) | (((val as u32) & 0x01) << 10usize);
+        }
+        #[inline(always)]
+        pub const fn int_mask(&self) -> bool {
+            let val = (self.0 >> 11usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_int_mask(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 11usize)) | (((val as u32) & 0x01) << 11usize);
+        }
+        #[inline(always)]
+        pub const fn endian(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_endian(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub const fn ram_clr_md(&self) -> bool {
+            let val = (self.0 >> 13usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ram_clr_md(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
+        }
+        #[inline(always)]
+        pub const fn status_clr_1t(&self) -> bool {
+            let val = (self.0 >> 15usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_status_clr_1t(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 15usize)) | (((val as u32) & 0x01) << 15usize);
+        }
+        #[inline(always)]
+        pub const fn status(&self) -> u16 {
+            let val = (self.0 >> 16usize) & 0xffff;
+            val as u16
+        }
+        #[inline(always)]
+        pub fn set_status(&mut self, val: u16) {
+            self.0 = (self.0 & !(0xffff << 16usize))
+                | (((val as u32) & 0xffff) << 16usize);
+        }
+    }
+    impl Default for SePkaCtrl0 {
+        #[inline(always)]
+        fn default() -> SePkaCtrl0 {
+            SePkaCtrl0(0)
         }
     }
     #[repr(transparent)]

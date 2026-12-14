@@ -71,6 +71,21 @@ block/SecEng:
         stride: 4
       access: Read
 
+    # PKA0 (0x300..0x360)
+    - name: se_pka_0_ctrl_0
+      description: PKA control and status register.
+      byte_offset: 0x300
+      fieldset: SePkaCtrl0
+    - name: se_pka_0_seed
+      description: PKA random seed register.
+      byte_offset: 0x30c
+    - name: se_pka_0_ctrl_1
+      description: PKA burst/bypass control register.
+      byte_offset: 0x310
+    - name: se_pka_0_rw
+      description: PKA instruction and data FIFO port.
+      byte_offset: 0x340
+
 fieldset/SeShaCtrl:
   fields:
     - name: busy
@@ -199,3 +214,42 @@ fieldset/SeTrngCtrl0:
     - name: manual_en
       bit_offset: 15
       bit_size: 1
+
+fieldset/SePkaCtrl0:
+  fields:
+    - name: done
+      bit_offset: 0
+      bit_size: 1
+    - name: done_clr_1t
+      bit_offset: 1
+      bit_size: 1
+    - name: busy
+      bit_offset: 2
+      bit_size: 1
+    - name: en
+      bit_offset: 3
+      bit_size: 1
+    - name: int
+      bit_offset: 8
+      bit_size: 1
+    - name: int_clr_1t
+      bit_offset: 9
+      bit_size: 1
+    - name: int_set
+      bit_offset: 10
+      bit_size: 1
+    - name: int_mask
+      bit_offset: 11
+      bit_size: 1
+    - name: endian
+      bit_offset: 12
+      bit_size: 1
+    - name: ram_clr_md
+      bit_offset: 13
+      bit_size: 1
+    - name: status_clr_1t
+      bit_offset: 15
+      bit_size: 1
+    - name: status
+      bit_offset: 16
+      bit_size: 16
