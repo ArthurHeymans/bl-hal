@@ -179,7 +179,7 @@ async fn kat_task(p: bl_hal::Peripherals) {
         let mut hw = [0u8; 64];
 
         let t0 = Instant::now();
-        crypto::with_aes(|a| a.crypt_ctr(AesKey::Aes128(&key), &iv, &pt, &mut hw)).unwrap();
+        crypto::with_aes(|a| a.apply_ctr(AesKey::Aes128(&key), &iv, &pt, &mut hw)).unwrap();
         let hw_us = t0.elapsed().as_micros();
 
         let t1 = Instant::now();
@@ -246,7 +246,7 @@ async fn kat_task(p: bl_hal::Peripherals) {
         let k256 = [0x19u8; 32];
         let nonce = [0xCAu8; 12];
         let aad = b"TLS 1.3 record header AAD";
-        let orig = [0x5Du8; 173]; // non-block-aligned length
+        let orig = [0x5Du8; 300]; // multi-chunk (>256 B) non-block-aligned payload
 
         let t0 = Instant::now();
         let mut hw128 = orig;
@@ -266,6 +266,7 @@ async fn kat_task(p: bl_hal::Peripherals) {
             .unwrap();
         let sw_us = t1.elapsed().as_micros();
 
+        let ct_match = hw128 == sw128 && hw256 == sw256;
         let mut bad_tag = tag128;
         bad_tag[0] ^= 0x01;
         let mut tamper_buf = hw128;
@@ -279,8 +280,9 @@ async fn kat_task(p: bl_hal::Peripherals) {
                 && hw256 == orig;
 
         report!(
-            "AES-128/256-GCM (SE_GMAC)",
-            tag128 == sw_t128.as_slice()
+            "AES-128/256-GCM (300 B)",
+            ct_match
+                && tag128 == sw_t128.as_slice()
                 && tag256 == sw_t256.as_slice()
                 && dec128_ok
                 && dec256_ok

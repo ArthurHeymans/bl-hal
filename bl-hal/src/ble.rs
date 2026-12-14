@@ -1018,7 +1018,11 @@ impl<'d> Ble<'d> {
             #[cfg(feature = "ble-hci")]
             eff_max_tx_octets: 27,
             #[cfg(feature = "ble-hci")]
+            eff_max_tx_time: 328,
+            #[cfg(feature = "ble-hci")]
             eff_max_rx_octets: 27,
+            #[cfg(feature = "ble-hci")]
+            eff_max_rx_time: 328,
             #[cfg(feature = "ble-hci")]
             pending_data_len_change: None,
             #[cfg(feature = "ble-hci")]
@@ -1493,7 +1497,11 @@ pub struct BleConnection<'a, 'd, S = Plain> {
     #[cfg(feature = "ble-hci")]
     eff_max_tx_octets: u16,
     #[cfg(feature = "ble-hci")]
+    eff_max_tx_time: u16,
+    #[cfg(feature = "ble-hci")]
     eff_max_rx_octets: u16,
+    #[cfg(feature = "ble-hci")]
+    eff_max_rx_time: u16,
     #[cfg(feature = "ble-hci")]
     pending_data_len_change: Option<(u16, u16, u16, u16)>,
     #[cfg(feature = "ble-hci")]
@@ -2350,7 +2358,8 @@ impl BleConnection<'_, '_, Secured> {
         on_acl_rx: &mut impl FnMut(u8, &[u8]),
     ) {
         match self.enc {
-            LinkSecurity::Plaintext | LinkSecurity::WaitingLtk { .. } => {
+            LinkSecurity::Plaintext
+            | LinkSecurity::WaitingLtk { refresh: false, .. } => {
                 if llid == LLID_CTRL {
                     self.handle_llcp_secured(buf, crypto);
                 } else if llid == LLID_START || llid == LLID_CONT_OR_EMPTY {
@@ -2437,7 +2446,7 @@ impl BleConnection<'_, '_, Secured> {
                     self.handle_llcp_common(buf);
                 }
             }
-            LinkSecurity::Paused => {
+            LinkSecurity::Paused | LinkSecurity::WaitingLtk { refresh: true, .. } => {
                 // Encryption paused for key refresh: drop all ACL; accept only LL_ENC_REQ / LL_TERMINATE_IND.
                 if llid == LLID_CTRL
                     && matches!(buf.first(), Some(&LL_ENC_REQ) | Some(&LL_TERMINATE_IND))
@@ -2461,9 +2470,20 @@ impl BleConnection<'_, '_, Secured> {
         let new_tx_time = peer_rx_time.clamp(328, MAX_DATA_TIME_US);
         let new_rx = peer_tx_oct.clamp(27, MAX_TX_DATA_OCTETS);
         let new_rx_time = peer_tx_time.clamp(328, MAX_DATA_TIME_US);
-        self.eff_max_tx_octets = new_tx;
-        self.eff_max_rx_octets = new_rx;
-        self.pending_data_len_change = Some((new_tx, new_tx_time, new_rx, new_rx_time));
+        if (new_tx, new_tx_time, new_rx, new_rx_time)
+            != (
+                self.eff_max_tx_octets,
+                self.eff_max_tx_time,
+                self.eff_max_rx_octets,
+                self.eff_max_rx_time,
+            )
+        {
+            self.eff_max_tx_octets = new_tx;
+            self.eff_max_tx_time = new_tx_time;
+            self.eff_max_rx_octets = new_rx;
+            self.eff_max_rx_time = new_rx_time;
+            self.pending_data_len_change = Some((new_tx, new_tx_time, new_rx, new_rx_time));
+        }
     }
 
     fn handle_llcp_secured(&mut self, pdu: &[u8], crypto: &mut impl BleCrypto) {
@@ -2472,7 +2492,7 @@ impl BleConnection<'_, '_, Secured> {
             // LL_ENC_REQ (23 bytes exact: op + rand(8) + ediv(2) + skdm(8) + ivm(4))
             LL_ENC_REQ => {
                 if pdu.len() != 23 {
-                    self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x12], crypto);
+                    self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x1E], crypto);
                     return;
                 }
                 match self.enc {
@@ -2521,7 +2541,7 @@ impl BleConnection<'_, '_, Secured> {
             // LL_PAUSE_ENC_REQ (1 byte exact, Core Spec Vol 6 Part B §5.1.3.2):
             LL_PAUSE_ENC_REQ => {
                 if pdu.len() != 1 {
-                    self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x12], crypto);
+                    self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x1E], crypto);
                     return;
                 }
                 if matches!(self.enc, LinkSecurity::Encrypted(_)) {

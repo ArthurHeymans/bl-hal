@@ -6,8 +6,6 @@ use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-#[cfg(feature = "embassy")]
-use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
 use crate::pac;
@@ -15,62 +13,6 @@ use crate::peripherals::SEC_ENG;
 use crate::trng::Trng;
 
 const TIMEOUT_SPINS: u32 = 2_000_000;
-
-#[cfg(feature = "embassy")]
-static SHA_WAKER: AtomicWaker = AtomicWaker::new();
-#[cfg(feature = "embassy")]
-pub(crate) static PKA_WAKER: AtomicWaker = AtomicWaker::new();
-#[cfg(feature = "embassy")]
-static SEC_ENG_IRQ_BOUND: AtomicBool = AtomicBool::new(false);
-
-/// Interrupt handler for `SEC_ENG_ID0` (IRQ 26): wakes async `SE_SHA_0` and `SE_PKA_0` waiters.
-#[cfg(feature = "embassy")]
-pub struct InterruptHandler;
-
-#[cfg(feature = "embassy")]
-impl crate::interrupt::typelevel::Handler<crate::interrupt::typelevel::SEC_ENG_ID0>
-    for InterruptHandler
-{
-    unsafe fn on_interrupt() {
-        let regs = pac::SEC_ENG;
-        if regs.se_sha_0_ctrl().read().int() {
-            regs.se_sha_0_ctrl().modify(|w| {
-                w.set_int_clr_1t(true);
-                w.set_int_mask(true);
-            });
-            SHA_WAKER.wake();
-        }
-        if regs.se_pka_0_ctrl_0().read().int() {
-            regs.se_pka_0_ctrl_0().modify(|w| {
-                w.set_int_clr_1t(true);
-                w.set_int_mask(true);
-            });
-            PKA_WAKER.wake();
-        }
-    }
-}
-
-/// Enable `SEC_ENG_ID0` (IRQ 26) for async `SE_SHA_0` and `SE_PKA_0` operations.
-#[cfg(feature = "embassy")]
-pub fn enable_irq(
-    _irq: impl crate::interrupt::typelevel::Binding<
-        crate::interrupt::typelevel::SEC_ENG_ID0,
-        InterruptHandler,
-    >,
-) {
-    use crate::interrupt::typelevel::Interrupt as _;
-    let regs = pac::SEC_ENG;
-    regs.se_sha_0_ctrl().modify(|w| {
-        w.set_int_clr_1t(true);
-        w.set_int_mask(true);
-    });
-    regs.se_pka_0_ctrl_0().modify(|w| {
-        w.set_int_clr_1t(true);
-        w.set_int_mask(true);
-    });
-    SEC_ENG_IRQ_BOUND.store(true, Ordering::Release);
-    crate::rt::enable_irq(crate::interrupt::typelevel::SEC_ENG_ID0::IRQ);
-}
 
 #[repr(align(32))]
 struct AlignedBuf<const N: usize>(UnsafeCell<[u8; N]>);
@@ -916,17 +858,6 @@ impl Aes<'_> {
     }
 
     /// AES-CTR encrypt/decrypt (`input.len() == output.len()`, multiple of 16 bytes).
-    pub fn crypt_ctr(
-        &mut self,
-        key: AesKey<'_>,
-        iv: &[u8; 16],
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<(), Error> {
-        self.run(1, false, key, Some(iv), input, AesOutput::All(output))
-    }
-
-    /// AES-CTR encrypt/decrypt (`input.len() == output.len()`, multiple of 16 bytes).
     pub fn apply_ctr(
         &mut self,
         key: AesKey<'_>,
@@ -1289,7 +1220,9 @@ impl Aes<'_> {
                 let chunk = (full - off).min(256);
                 let mut tmp = [0u8; 256];
                 tmp[..chunk].copy_from_slice(&payload[off..off + chunk]);
-                self.crypt_ctr(key, &ctr, &tmp[..chunk], &mut payload[off..off + chunk])?;
+                let res = self.apply_ctr(key, &ctr, &tmp[..chunk], &mut payload[off..off + chunk]);
+                scrub_bytes(&mut tmp[..chunk]);
+                res?;
                 let next_c = u32::from_be_bytes([ctr[12], ctr[13], ctr[14], ctr[15]])
                     .wrapping_add((chunk / 16) as u32);
                 ctr[12..16].copy_from_slice(&next_c.to_be_bytes());

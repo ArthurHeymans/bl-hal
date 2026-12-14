@@ -45,6 +45,10 @@ const R_T6: u8 = 14;
 const R_C3: u8 = 15;
 const R_C8: u8 = 16;
 const R_B: u8 = 17;
+const R_DX: u8 = 18;
+const R_DY: u8 = 19;
+const R_DZ: u8 = 20;
+const R_ONE_M: u8 = 21;
 
 /// NIST P-256 prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1` (big-endian bytes).
 pub const P256_P_BE: [u8; 32] = [
@@ -145,7 +149,7 @@ impl<'d> Pka<'d> {
     fn scrub_regs(&mut self) {
         let zeros = [0u8; 32];
         for reg in [
-            R_PX, R_PY, R_RX, R_RY, R_RZ, R_T1, R_T2, R_T3, R_T4, R_T5, R_T6,
+            R_PX, R_PY, R_RX, R_RY, R_RZ, R_T1, R_T2, R_T3, R_T4, R_T5, R_T6, R_DX, R_DY, R_DZ,
         ] {
             self.write_be(reg, &zeros);
         }
@@ -312,68 +316,98 @@ impl<'d> Pka<'d> {
     }
 
     /// Jacobian point doubling (`a = -3`, `dbl-2001-b`) in Montgomery domain on `(R_RX, R_RY, R_RZ)`.
+    /// Pipelined in 4-5 instruction bursts to saturate `SE_PKA_0` without overflowing its command FIFO.
     fn p256_double(&mut self) -> Result<(), Error> {
-        self.msqr(R_T1, R_RZ, true)?; // delta = Z^2
-        self.msqr(R_T2, R_RY, true)?; // gamma = Y^2
-        self.mmul(R_T3, R_RX, R_T2, true)?; // beta = X * gamma
-        self.msub(R_T4, R_RX, R_T1, true)?; // X - delta
+        self.msqr(R_T1, R_RZ, false)?; // delta = Z^2
+        self.msqr(R_T2, R_RY, false)?; // gamma = Y^2
+        self.mmul(R_T3, R_RX, R_T2, false)?; // beta = X * gamma
+        self.msub(R_T4, R_RX, R_T1, false)?; // X - delta
         self.madd(R_T5, R_RX, R_T1, true)?; // X + delta
 
-        self.mmul(R_T4, R_T4, R_T5, true)?; // (X-delta)(X+delta)
-        self.mmul(R_T4, R_T4, R_C3, true)?; // alpha = 3*(X^2 - Z^4)
-        self.msqr(R_T5, R_T4, true)?; // alpha^2
-        self.mmul(R_T6, R_T3, R_C8, true)?; // 8*beta
+        self.mmul(R_T4, R_T4, R_T5, false)?; // (X-delta)(X+delta)
+        self.mmul(R_T4, R_T4, R_C3, false)?; // alpha = 3*(X^2 - Z^4)
+        self.msqr(R_T5, R_T4, false)?; // alpha^2
+        self.mmul(R_T6, R_T3, R_C8, false)?; // 8*beta
         self.msub(R_T5, R_T5, R_T6, true)?; // T5 = X3
 
-        self.madd(R_T6, R_RY, R_RZ, true)?; // Y + Z
-        self.msqr(R_RZ, R_T6, true)?; // (Y+Z)^2
-        self.msub(R_RZ, R_RZ, R_T2, true)?; // - gamma
+        self.madd(R_T6, R_RY, R_RZ, false)?; // Y + Z
+        self.msqr(R_RZ, R_T6, false)?; // (Y+Z)^2
+        self.msub(R_RZ, R_RZ, R_T2, false)?; // - gamma
         self.msub(R_RZ, R_RZ, R_T1, true)?; // RZ = Z3
 
-        self.madd(R_T3, R_T3, R_T3, true)?; // 2*beta
-        self.madd(R_T3, R_T3, R_T3, true)?; // 4*beta
-        self.msub(R_T3, R_T3, R_T5, true)?; // 4*beta - X3
-        self.mmul(R_T3, R_T4, R_T3, true)?; // alpha*(4*beta - X3)
+        self.madd(R_T3, R_T3, R_T3, false)?; // 2*beta
+        self.madd(R_T3, R_T3, R_T3, false)?; // 4*beta
+        self.msub(R_T3, R_T3, R_T5, false)?; // 4*beta - X3
+        self.mmul(R_T3, R_T4, R_T3, false)?; // alpha*(4*beta - X3)
         self.msqr(R_T2, R_T2, true)?; // gamma^2
 
-        self.mmul(R_T2, R_T2, R_C8, true)?; // 8*gamma^2
-        self.msub(R_RY, R_T3, R_T2, true)?; // RY = Y3
+        self.mmul(R_T2, R_T2, R_C8, false)?; // 8*gamma^2
+        self.msub(R_RY, R_T3, R_T2, false)?; // RY = Y3
         self.movdat(R_RX, R_T5, true)?; // RX = X3
         Ok(())
     }
 
     /// Mixed Jacobian + Affine point addition in Montgomery domain (`Z2 = 1`).
     fn p256_add_affine(&mut self) -> Result<(), Error> {
-        self.msqr(R_T1, R_RZ, true)?; // Z1Z1 = Z1^2
-        self.mmul(R_T2, R_PX, R_T1, true)?; // U2 = X2 * Z1Z1
-        self.mmul(R_T3, R_PY, R_RZ, true)?; // Y2 * Z1
-        self.mmul(R_T3, R_T3, R_T1, true)?; // S2 = Y2 * Z1^3
+        self.msqr(R_T1, R_RZ, false)?; // Z1Z1 = Z1^2
+        self.mmul(R_T2, R_PX, R_T1, false)?; // U2 = X2 * Z1Z1
+        self.mmul(R_T3, R_PY, R_RZ, false)?; // Y2 * Z1
+        self.mmul(R_T3, R_T3, R_T1, false)?; // S2 = Y2 * Z1^3
         self.msub(R_T2, R_T2, R_RX, true)?; // H = U2 - X1
 
-        self.msqr(R_T4, R_T2, true)?; // HH = H^2
-        self.madd(R_T5, R_T4, R_T4, true)?; // 2*HH
-        self.madd(R_T5, R_T5, R_T5, true)?; // I = 4*HH
-        self.mmul(R_T4, R_T2, R_T5, true)?; // J = H * I
+        self.msqr(R_T4, R_T2, false)?; // HH = H^2
+        self.madd(R_T5, R_T4, R_T4, false)?; // 2*HH
+        self.madd(R_T5, R_T5, R_T5, false)?; // I = 4*HH
+        self.mmul(R_T4, R_T2, R_T5, false)?; // J = H * I
         self.msub(R_T3, R_T3, R_RY, true)?; // S2 - Y1
 
-        self.madd(R_T3, R_T3, R_T3, true)?; // r = 2*(S2 - Y1)
-        self.mmul(R_T6, R_RX, R_T5, true)?; // V = X1 * I
-        self.msqr(R_RX, R_T3, true)?; // r^2
-        self.msub(R_RX, R_RX, R_T4, true)?; // r^2 - J
-        self.msub(R_RX, R_RX, R_T6, true)?; // - V
+        self.madd(R_T3, R_T3, R_T3, false)?; // r = 2*(S2 - Y1)
+        self.mmul(R_T6, R_RX, R_T5, false)?; // V = X1 * I
+        self.msqr(R_RX, R_T3, false)?; // r^2
+        self.msub(R_RX, R_RX, R_T4, false)?; // r^2 - J
+        self.msub(R_RX, R_RX, R_T6, false)?; // - V
         self.msub(R_RX, R_RX, R_T6, true)?; // RX = X3
 
-        self.msub(R_T6, R_T6, R_RX, true)?; // V - X3
-        self.mmul(R_T6, R_T3, R_T6, true)?; // r*(V - X3)
-        self.mmul(R_T4, R_RY, R_T4, true)?; // Y1 * J
-        self.madd(R_T4, R_T4, R_T4, true)?; // 2*Y1*J
+        self.msub(R_T6, R_T6, R_RX, false)?; // V - X3
+        self.mmul(R_T6, R_T3, R_T6, false)?; // r*(V - X3)
+        self.mmul(R_T4, R_RY, R_T4, false)?; // Y1 * J
+        self.madd(R_T4, R_T4, R_T4, false)?; // 2*Y1*J
         self.msub(R_RY, R_T6, R_T4, true)?; // RY = Y3
 
-        self.madd(R_RZ, R_RZ, R_T2, true)?; // Z1 + H
-        self.msqr(R_RZ, R_RZ, true)?; // (Z1 + H)^2
-        self.msub(R_RZ, R_RZ, R_T1, true)?; // - Z1Z1
-        self.msqr(R_T2, R_T2, true)?; // HH
+        self.madd(R_RZ, R_RZ, R_T2, false)?; // Z1 + H
+        self.msqr(R_RZ, R_RZ, false)?; // (Z1 + H)^2
+        self.msub(R_RZ, R_RZ, R_T1, false)?; // - Z1Z1
+        self.msqr(R_T2, R_T2, false)?; // HH
         self.msub(R_RZ, R_RZ, R_T2, true)?; // RZ = Z3
+        Ok(())
+    }
+
+    /// Execute one constant-time double-and-add-always ladder bit entirely inside `SE_PKA_0`
+    /// registers (zero secret MMIO reads/writes inside the 256-bit loop).
+    #[inline]
+    fn p256_ladder_step(&mut self, b: u8, seen_one: u8) -> Result<(), Error> {
+        // D = 2 * R -> save in (R_DX, R_DY, R_DZ)
+        self.p256_double()?;
+        self.movdat(R_DX, R_RX, false)?;
+        self.movdat(R_DY, R_RY, false)?;
+        self.movdat(R_DZ, R_RZ, true)?;
+
+        // A = D + P -> stays in (R_RX, R_RY, R_RZ)
+        self.p256_add_affine()?;
+
+        // Constant-time register index select:
+        //   seen_one == 0 -> keep (R_PX, R_PY, R_ONE_M)
+        //   seen_one == 1 && b == 0 -> D (R_DX, R_DY, R_DZ)
+        //   seen_one == 1 && b == 1 -> A (R_RX, R_RY, R_RZ)
+        let da_x = ct_select_u8(b, R_RX, R_DX);
+        let da_y = ct_select_u8(b, R_RY, R_DY);
+        let da_z = ct_select_u8(b, R_RZ, R_DZ);
+        let src_x = ct_select_u8(seen_one, da_x, R_PX);
+        let src_y = ct_select_u8(seen_one, da_y, R_PY);
+        let src_z = ct_select_u8(seen_one, da_z, R_ONE_M);
+        self.movdat(R_RX, src_x, false)?;
+        self.movdat(R_RY, src_y, false)?;
+        self.movdat(R_RZ, src_z, true)?;
         Ok(())
     }
 
@@ -463,68 +497,19 @@ impl<'d> Pka<'d> {
             }
 
             // `p256_is_on_curve` loaded Montgomery-form (R_PX, R_PY).
-            let mut px_mont = self.read_be(R_PX)?;
-            let mut py_mont = self.read_be(R_PY)?;
-            let mut cur_x = px_mont;
-            let mut cur_y = py_mont;
-            let mut cur_z = P256_ONE_MONT_BE;
-
-            self.write_be(R_RX, &cur_x);
-            self.write_be(R_RY, &cur_y);
-            self.write_be(R_RZ, &cur_z);
+            self.write_be(R_ONE_M, &P256_ONE_MONT_BE);
+            self.movdat(R_RX, R_PX, false)?;
+            self.movdat(R_RY, R_PY, false)?;
+            self.movdat(R_RZ, R_ONE_M, true)?;
 
             let mut seen_one = 0u8;
             for &byte in scalar_be {
                 for bit in (0..8).rev() {
                     let b = (byte >> bit) & 1;
-
-                    // D = 2 * R
-                    self.p256_double()?;
-                    let mut dx = self.read_be(R_RX)?;
-                    let mut dy = self.read_be(R_RY)?;
-                    let mut dz = self.read_be(R_RZ)?;
-
-                    // A = D + P (always executed)
-                    self.p256_add_affine()?;
-                    let mut ax = self.read_be(R_RX)?;
-                    let mut ay = self.read_be(R_RY)?;
-                    let mut az = self.read_be(R_RZ)?;
-
-                    // Constant-time select:
-                    //   seen_one == 0 -> keep (px_mont, py_mont, 1_mont)
-                    //   seen_one == 1 && b == 0 -> D
-                    //   seen_one == 1 && b == 1 -> A
-                    let mut da_x = ct_select_32(b, &ax, &dx);
-                    let mut da_y = ct_select_32(b, &ay, &dy);
-                    let mut da_z = ct_select_32(b, &az, &dz);
-
-                    cur_x = ct_select_32(seen_one, &da_x, &px_mont);
-                    cur_y = ct_select_32(seen_one, &da_y, &py_mont);
-                    cur_z = ct_select_32(seen_one, &da_z, &P256_ONE_MONT_BE);
-
-                    self.write_be(R_RX, &cur_x);
-                    self.write_be(R_RY, &cur_y);
-                    self.write_be(R_RZ, &cur_z);
-
+                    self.p256_ladder_step(b, seen_one)?;
                     seen_one |= b;
-
-                    crate::crypto::scrub_bytes(&mut dx);
-                    crate::crypto::scrub_bytes(&mut dy);
-                    crate::crypto::scrub_bytes(&mut dz);
-                    crate::crypto::scrub_bytes(&mut ax);
-                    crate::crypto::scrub_bytes(&mut ay);
-                    crate::crypto::scrub_bytes(&mut az);
-                    crate::crypto::scrub_bytes(&mut da_x);
-                    crate::crypto::scrub_bytes(&mut da_y);
-                    crate::crypto::scrub_bytes(&mut da_z);
                 }
             }
-
-            crate::crypto::scrub_bytes(&mut px_mont);
-            crate::crypto::scrub_bytes(&mut py_mont);
-            crate::crypto::scrub_bytes(&mut cur_x);
-            crate::crypto::scrub_bytes(&mut cur_y);
-            crate::crypto::scrub_bytes(&mut cur_z);
 
             // Convert Jacobian (R_RX, R_RY, R_RZ) -> affine (x, y) in Montgomery domain
             // (SE_PKA_0 MINV operates directly in Montgomery form, matching ecp_normalize_swst).
@@ -561,8 +546,9 @@ impl<'d> Pka<'d> {
     }
 
     /// Add two affine NIST P-256 points `P + Q` on `SE_PKA_0`.
-    /// Returns `Ok(None)` if `P + Q = O` (point at infinity), `Err(Error::InvalidLength)` if
-    /// either coordinate is out of range.
+    ///
+    /// Precondition: callers must pass validated on-curve public points (this helper checks range
+    /// `< p` only, not the curve equation). Returns `Ok(None)` if `P + Q = O` (point at infinity).
     pub fn p256_point_add(
         &mut self,
         px_be: &[u8; 32],
@@ -748,64 +734,22 @@ impl<'d> Pka<'d> {
                 return Err(Error::InvalidLength);
             }
 
-            let mut px_mont = self.read_be(R_PX)?;
-            let mut py_mont = self.read_be(R_PY)?;
-            let mut cur_x = px_mont;
-            let mut cur_y = py_mont;
-            let mut cur_z = P256_ONE_MONT_BE;
-            self.write_be(R_RX, &cur_x);
-            self.write_be(R_RY, &cur_y);
-            self.write_be(R_RZ, &cur_z);
+            self.write_be(R_ONE_M, &P256_ONE_MONT_BE);
+            self.movdat(R_RX, R_PX, false)?;
+            self.movdat(R_RY, R_PY, false)?;
+            self.movdat(R_RZ, R_ONE_M, true)?;
 
             let mut seen_one = 0u8;
             for (byte_idx, &byte) in scalar_be.iter().enumerate() {
                 for shift in (0..8).rev() {
                     let b = (byte >> shift) & 1;
-
-                    self.p256_double()?;
-                    let mut dx = self.read_be(R_RX)?;
-                    let mut dy = self.read_be(R_RY)?;
-                    let mut dz = self.read_be(R_RZ)?;
-
-                    self.p256_add_affine()?;
-                    let mut ax = self.read_be(R_RX)?;
-                    let mut ay = self.read_be(R_RY)?;
-                    let mut az = self.read_be(R_RZ)?;
-
-                    let mut da_x = ct_select_32(b, &ax, &dx);
-                    let mut da_y = ct_select_32(b, &ay, &dy);
-                    let mut da_z = ct_select_32(b, &az, &dz);
-
-                    cur_x = ct_select_32(seen_one, &da_x, &px_mont);
-                    cur_y = ct_select_32(seen_one, &da_y, &py_mont);
-                    cur_z = ct_select_32(seen_one, &da_z, &P256_ONE_MONT_BE);
-
-                    self.write_be(R_RX, &cur_x);
-                    self.write_be(R_RY, &cur_y);
-                    self.write_be(R_RZ, &cur_z);
-
+                    self.p256_ladder_step(b, seen_one)?;
                     seen_one |= b;
-
-                    crate::crypto::scrub_bytes(&mut dx);
-                    crate::crypto::scrub_bytes(&mut dy);
-                    crate::crypto::scrub_bytes(&mut dz);
-                    crate::crypto::scrub_bytes(&mut ax);
-                    crate::crypto::scrub_bytes(&mut ay);
-                    crate::crypto::scrub_bytes(&mut az);
-                    crate::crypto::scrub_bytes(&mut da_x);
-                    crate::crypto::scrub_bytes(&mut da_y);
-                    crate::crypto::scrub_bytes(&mut da_z);
                 }
                 if (byte_idx & 1) == 1 {
                     embassy_futures::yield_now().await;
                 }
             }
-
-            crate::crypto::scrub_bytes(&mut px_mont);
-            crate::crypto::scrub_bytes(&mut py_mont);
-            crate::crypto::scrub_bytes(&mut cur_x);
-            crate::crypto::scrub_bytes(&mut cur_y);
-            crate::crypto::scrub_bytes(&mut cur_z);
 
             self.minv(R_T1, R_RZ, true)?;
             self.msqr(R_T2, R_T1, true)?;
@@ -877,7 +821,16 @@ pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> u8 {
     1 ^ nonzero
 }
 
+/// Constant-time `u8` select: returns `if_one` when `choice == 1`, `if_zero` when `choice == 0`.
+/// Uses `black_box` on the mask so LLVM does not lower constant register operands to a branch.
+#[inline]
+fn ct_select_u8(choice: u8, if_one: u8, if_zero: u8) -> u8 {
+    let mask = core::hint::black_box(0u8.wrapping_sub(choice & 1));
+    (if_one & mask) | (if_zero & !mask)
+}
+
 /// Constant-time select: returns `if_one` when `choice == 1`, `if_zero` when `choice == 0`.
+#[cfg(feature = "wifi-wpa3")]
 pub(crate) fn ct_select_32(choice: u8, if_one: &[u8; 32], if_zero: &[u8; 32]) -> [u8; 32] {
     let mask = 0u8.wrapping_sub(choice & 1);
     let mut out = [0u8; 32];

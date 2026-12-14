@@ -251,6 +251,8 @@ pub struct ApInfo {
     pub spp_amsdu_required: bool,
     /// The AP advertises WPA3-SAE (AKM `00-0F-AC-08`) in its RSN IE.
     pub sae_supported: bool,
+    /// The AP advertises WPA3-SAE Hash-to-Element (H2E, RSNXE Element ID 244 bit 5).
+    pub sae_h2e: bool,
     /// The AP advertises Management Frame Protection Capable (MFPC, RSN Cap bit 7).
     pub mfpc: bool,
     /// The AP requires Management Frame Protection (MFPR, RSN Cap bit 6).
@@ -274,6 +276,7 @@ impl ApInfo {
         rsn_group_cipher: None,
         spp_amsdu_required: false,
         sae_supported: false,
+        sae_h2e: false,
         mfpc: false,
         mfpr: false,
     };
@@ -1597,6 +1600,11 @@ impl<'d> Wifi<'d> {
         if let Some(ie) = rsn_ie {
             assoc[pos..pos + ie.len()].copy_from_slice(ie);
             pos += ie.len();
+            if ap.sae_h2e {
+                // RSNXE (Element ID 244, len 1, bit 5 = SAE H2E) required by H2E APs in Assoc Req.
+                assoc[pos..pos + 3].copy_from_slice(&[244, 1, 0x20]);
+                pos += 3;
+            }
         }
 
         #[cfg(feature = "wifi-ht")]
@@ -1886,8 +1894,8 @@ impl<'d> Wifi<'d> {
             CIPHER_CCMP, CcmpSession, Pairwise, aes_key_unwrap, parse_gtk_kde,
         };
         use crate::wifi_wpa3::{
-            IgtkSession, SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_ptk_sha256,
-            derive_pwe_hnp, eapol_key_mic_cmac, verify_eapol_key_mic_cmac,
+            IgtkSession, SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_pt_h2e,
+            derive_ptk_sha256, derive_pwe_hnp, eapol_key_mic_cmac, verify_eapol_key_mic_cmac,
         };
 
         self.reset_link();
@@ -1896,11 +1904,29 @@ impl<'d> Wifi<'d> {
         }
 
         // Precompute PWE + SAE Commit before switching radio into active STA mode.
-        let pwe = derive_pwe_hnp(passphrase, &self.mac, &ap.bssid, &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?
+        // Prefer constant-time Hash-to-Element (H2E, status=126) when the AP advertises RSNXE bit 5.
+        let (mut sae, commit_status) = if ap.sae_h2e {
+            let ssid_len = usize::from(ap.ssid_len).min(32);
+            let pt = derive_pt_h2e(passphrase, &ap.ssid[..ssid_len], b"", &mut self.crypto)
+                .map_err(|_| Error::ConnectFailed)?;
+            let sess = SaeSession::from_pt(
+                &pt,
+                &self.mac,
+                &ap.bssid,
+                rand_seed,
+                mask_seed,
+                &mut self.crypto,
+            )
             .ok_or(Error::ConnectFailed)?;
-        let mut sae = SaeSession::new(pwe, rand_seed, mask_seed, &mut self.crypto)
-            .ok_or(Error::ConnectFailed)?;
+            (sess, 126u16) // SAE_HASH_TO_ELEMENT (IEEE 802.11-2020 Table 9-50)
+        } else {
+            let pwe = derive_pwe_hnp(passphrase, &self.mac, &ap.bssid, &mut self.crypto)
+                .map_err(|_| Error::ConnectFailed)?
+                .ok_or(Error::ConnectFailed)?;
+            let sess = SaeSession::new(pwe, rand_seed, mask_seed, &mut self.crypto)
+                .ok_or(Error::ConnectFailed)?;
+            (sess, 0u16)
+        };
 
         self.set_channel(ap.channel)?;
         self.set_bssid(ap.bssid);
@@ -1909,7 +1935,7 @@ impl<'d> Wifi<'d> {
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
         let mut rx_buf = [0u8; 2352];
 
-        // 1. SAE Authentication Commit (algo=3, seq=1, status=0)
+        // 1. SAE Authentication Commit (algo=3, seq=1, status=0 for H&P or 126 for H2E)
         let mut commit_frame = [0u8; 30 + 98];
         commit_frame[0] = 0xB0;
         commit_frame[4..10].copy_from_slice(&ap.bssid);
@@ -1918,7 +1944,7 @@ impl<'d> Wifi<'d> {
         commit_frame[22..24].copy_from_slice(&self.next_seq_ctrl());
         commit_frame[24..26].copy_from_slice(&3u16.to_le_bytes()); // SAE
         commit_frame[26..28].copy_from_slice(&1u16.to_le_bytes()); // Commit
-        commit_frame[28..30].copy_from_slice(&0u16.to_le_bytes()); // Status 0
+        commit_frame[28..30].copy_from_slice(&commit_status.to_le_bytes());
         commit_frame[30..128].copy_from_slice(&sae.own_commit().to_bytes());
         if !self.send_raw_80211(&commit_frame, RATE_1M_DSSS)? {
             return Err(Error::ConnectFailed);
@@ -1937,7 +1963,7 @@ impl<'d> Wifi<'d> {
                     let algo = u16::from_le_bytes([rx_buf[24], rx_buf[25]]);
                     let seq = u16::from_le_bytes([rx_buf[26], rx_buf[27]]);
                     let status = u16::from_le_bytes([rx_buf[28], rx_buf[29]]);
-                    if algo == 3 && seq == 1 && status == 0 {
+                    if algo == 3 && seq == 1 && status == commit_status {
                         peer_commit = SaeCommit::from_bytes(&rx_buf[30..copied - 4]);
                         break;
                     }
@@ -2608,6 +2634,7 @@ impl<'d> Wifi<'d> {
                             existing.rsn_group_cipher = Some(cipher);
                             existing.spp_amsdu_required |= ap.spp_amsdu_required;
                             existing.sae_supported |= ap.sae_supported;
+                            existing.sae_h2e |= ap.sae_h2e;
                             existing.mfpc |= ap.mfpc;
                             existing.mfpr |= ap.mfpr;
                         }
@@ -3163,6 +3190,7 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
     let mut rsn_group_cipher = None;
     let mut spp_amsdu_required = false;
     let mut sae_supported = false;
+    let mut sae_h2e = false;
     let mut mfpc = false;
     let mut mfpr = false;
     let mut idx = 36usize;
@@ -3210,6 +3238,10 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
                 mfpc |= rest.first().is_some_and(|b| b & 0x80 != 0);
                 spp_amsdu_required |= rest.get(1).is_some_and(|b| b & 8 != 0);
             }
+            // RSNXE (Element ID 244, IEEE 802.11-2020 §9.4.2.241): octet 0 bit 5 = SAE H2E.
+            244 if len >= 1 => {
+                sae_h2e |= (frame[idx + 2] & 0x20) != 0;
+            }
             _ => {}
         }
         idx += 2 + len;
@@ -3224,6 +3256,7 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
         rsn_group_cipher,
         spp_amsdu_required,
         sae_supported,
+        sae_h2e,
         mfpc,
         mfpr,
     })
