@@ -19,10 +19,25 @@ block/Hbn:
       description: High 8 bits of latched RTC counter and latch trigger.
       byte_offset: 0x10
       fieldset: RtcTimeH
+    - name: irq_mode
+      description: HBN wakeup pin mode, mask, and interrupt enables (0x14).
+      byte_offset: 0x14
+      fieldset: HbnIrqMode
+    - name: irq_stat
+      description: HBN wakeup/interrupt status flags (0x18).
+      byte_offset: 0x18
+      access: Read
+    - name: irq_clr
+      description: HBN wakeup/interrupt clear register (0x1C).
+      byte_offset: 0x1c
     - name: glb
       description: Global clock source selection in HBN domain.
       byte_offset: 0x30
       fieldset: HbnGlb
+    - name: rsv
+      description: Always-on 32-bit retention scratchpad registers (HBN_RSV0..3, 0x100..0x10C).
+      byte_offset: 0x100
+      array: { len: 4, stride: 4 }
     - name: xtal32k
       description: 32 kHz crystal oscillator control.
       byte_offset: 0x204
@@ -55,6 +70,51 @@ fieldset/HbnCtl:
       bit_size: 3
     - name: rtc_dly_option
       bit_offset: 4
+      bit_size: 1
+    - name: hbn_mode
+      description: Write 1 to enter HBN deep sleep mode.
+      bit_offset: 7
+      bit_size: 1
+    - name: pwrdn_hbn_core
+      description: Power down HBN core domain in HBN1/HBN2.
+      bit_offset: 9
+      bit_size: 1
+    - name: pwrdn_hbn_rtc
+      description: Power down HBN RTC domain in HBN2.
+      bit_offset: 11
+      bit_size: 1
+    - name: sw_rst
+      bit_offset: 12
+      bit_size: 1
+    - name: ldo11_rt_vout_sel
+      bit_offset: 15
+      bit_size: 4
+    - name: ldo11_aon_vout_sel
+      bit_offset: 19
+      bit_size: 4
+    - name: hbn_state
+      bit_offset: 28
+      bit_size: 4
+
+fieldset/HbnIrqMode:
+  fields:
+    - name: pin_wakeup_mode
+      bit_offset: 0
+      bit_size: 4
+    - name: pin_wakeup_mask
+      bit_offset: 4
+      bit_size: 4
+    - name: en_hw_pu_pd
+      bit_offset: 16
+      bit_size: 1
+    - name: irq_bor_en
+      bit_offset: 18
+      bit_size: 1
+    - name: pin_wakeup_sel
+      bit_offset: 24
+      bit_size: 3
+    - name: pin_wakeup_en
+      bit_offset: 27
       bit_size: 1
 
 fieldset/RtcTimeH:

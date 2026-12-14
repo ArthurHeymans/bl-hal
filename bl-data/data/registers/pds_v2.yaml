@@ -1,12 +1,96 @@
 block/Pds:
-  description: Power Down Sleep controller (PDS v2, BL616/BL618, USB PHY controls).
+  description: Power Down Sleep controller (PDS v2, BL616/BL618).
   items:
+    - name: ctl
+      description: PDS main control register (0x00).
+      byte_offset: 0x00
+    - name: time1
+      description: PDS sleep timer duration in 32 kHz cycles (0x04).
+      byte_offset: 0x04
+    - name: int
+      description: PDS interrupt status, mask, clear, and wakeup source/event register (0x0C).
+      byte_offset: 0x0c
+      fieldset: PdsInt
+    - name: ctl2
+      description: PDS force power/iso/reset/clk control for NP/WB/USB (0x10).
+      byte_offset: 0x10
+    - name: ctl3
+      description: PDS force control for MISC and domain isolation enables (0x14).
+      byte_offset: 0x14
+    - name: ctl4
+      description: PDS sleep power/reset/stby/clk control per domain (0x18).
+      byte_offset: 0x18
+    - name: stat
+      description: PDS state machine status and reset event flags (0x1C).
+      byte_offset: 0x1c
+      fieldset: PdsStat
+    - name: ram1
+      description: PDS SRAM clock control (0x20).
+      byte_offset: 0x20
+    - name: ctl5
+      description: PDS WFI mask, LDO18IO, and GPIO keep control (0x24).
+      byte_offset: 0x24
+    - name: ram2
+      description: PDS WRAM sleep/retention mask (0x28).
+      byte_offset: 0x28
+    - name: gpio_int
+      description: PDS GPIO wakeup interrupt control (0x40).
+      byte_offset: 0x40
+    - name: gpio_stat
+      description: PDS GPIO wakeup interrupt status (0x44).
+      byte_offset: 0x44
+      access: Read
+    - name: ram3
+      description: PDS OCRAM retention mask (0x48).
+      byte_offset: 0x48
+    - name: ram4
+      description: PDS OCRAM sleep mask (0x4C).
+      byte_offset: 0x4c
     - name: usb_ctl
       byte_offset: 0x500
       fieldset: UsbCtl
     - name: usb_phy_ctrl
       byte_offset: 0x504
       fieldset: UsbPhyCtrl
+
+fieldset/PdsInt:
+  fields:
+    - name: wake_int
+      bit_offset: 0
+      bit_size: 1
+    - name: rf_done_int
+      bit_offset: 1
+      bit_size: 1
+    - name: wake_int_mask
+      bit_offset: 4
+      bit_size: 1
+    - name: rf_done_int_mask
+      bit_offset: 5
+      bit_size: 1
+    - name: int_clr
+      bit_offset: 8
+      bit_size: 1
+    - name: wakeup_src_en
+      bit_offset: 10
+      bit_size: 10
+    - name: wakeup_event
+      bit_offset: 21
+      bit_size: 10
+
+fieldset/PdsStat:
+  fields:
+    - name: pds_state
+      bit_offset: 0
+      bit_size: 5
+    - name: rf_state
+      bit_offset: 8
+      bit_size: 5
+    - name: reset_event
+      bit_offset: 24
+      bit_size: 3
+    - name: clr_reset_event
+      bit_offset: 31
+      bit_size: 1
 
 fieldset/UsbCtl:
   fields:

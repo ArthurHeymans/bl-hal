@@ -50,10 +50,35 @@ impl Hbn {
     ) -> crate::common::Reg<regs::RtcTimeH, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x10usize) as _) }
     }
+    ///HBN wakeup pin mode, mask, and interrupt enables (0x14).
+    #[inline(always)]
+    pub const fn irq_mode(
+        self,
+    ) -> crate::common::Reg<regs::HbnIrqMode, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x14usize) as _) }
+    }
+    ///HBN wakeup/interrupt status flags (0x18).
+    #[inline(always)]
+    pub const fn irq_stat(self) -> crate::common::Reg<u32, crate::common::R> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x18usize) as _) }
+    }
+    ///HBN wakeup/interrupt clear register (0x1C).
+    #[inline(always)]
+    pub const fn irq_clr(self) -> crate::common::Reg<u32, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x1cusize) as _) }
+    }
     ///Global clock source selection in HBN domain.
     #[inline(always)]
     pub const fn glb(self) -> crate::common::Reg<regs::HbnGlb, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x30usize) as _) }
+    }
+    ///Always-on 32-bit retention scratchpad registers (HBN_RSV0..3, 0x100..0x10C).
+    #[inline(always)]
+    pub const fn rsv(self, n: usize) -> crate::common::Reg<u32, crate::common::RW> {
+        assert!(n < 4usize);
+        unsafe {
+            crate::common::Reg::from_ptr(self.ptr.add(0x0100usize + n * 4usize) as _)
+        }
     }
     ///32 kHz crystal oscillator control.
     #[inline(always)]
@@ -96,6 +121,75 @@ pub mod regs {
         #[inline(always)]
         pub fn set_rtc_dly_option(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+        ///Write 1 to enter HBN deep sleep mode.
+        #[inline(always)]
+        pub const fn hbn_mode(&self) -> bool {
+            let val = (self.0 >> 7usize) & 0x01;
+            val != 0
+        }
+        ///Write 1 to enter HBN deep sleep mode.
+        #[inline(always)]
+        pub fn set_hbn_mode(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 7usize)) | (((val as u32) & 0x01) << 7usize);
+        }
+        ///Power down HBN core domain in HBN1/HBN2.
+        #[inline(always)]
+        pub const fn pwrdn_hbn_core(&self) -> bool {
+            let val = (self.0 >> 9usize) & 0x01;
+            val != 0
+        }
+        ///Power down HBN core domain in HBN1/HBN2.
+        #[inline(always)]
+        pub fn set_pwrdn_hbn_core(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+        ///Power down HBN RTC domain in HBN2.
+        #[inline(always)]
+        pub const fn pwrdn_hbn_rtc(&self) -> bool {
+            let val = (self.0 >> 11usize) & 0x01;
+            val != 0
+        }
+        ///Power down HBN RTC domain in HBN2.
+        #[inline(always)]
+        pub fn set_pwrdn_hbn_rtc(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 11usize)) | (((val as u32) & 0x01) << 11usize);
+        }
+        #[inline(always)]
+        pub const fn sw_rst(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_sw_rst(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub const fn ldo11_rt_vout_sel(&self) -> u8 {
+            let val = (self.0 >> 15usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ldo11_rt_vout_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 15usize)) | (((val as u32) & 0x0f) << 15usize);
+        }
+        #[inline(always)]
+        pub const fn ldo11_aon_vout_sel(&self) -> u8 {
+            let val = (self.0 >> 19usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ldo11_aon_vout_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 19usize)) | (((val as u32) & 0x0f) << 19usize);
+        }
+        #[inline(always)]
+        pub const fn hbn_state(&self) -> u8 {
+            let val = (self.0 >> 28usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_hbn_state(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 28usize)) | (((val as u32) & 0x0f) << 28usize);
         }
     }
     impl Default for HbnCtl {
@@ -169,6 +263,71 @@ pub mod regs {
         #[inline(always)]
         fn default() -> HbnGlb {
             HbnGlb(0)
+        }
+    }
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct HbnIrqMode(pub u32);
+    impl HbnIrqMode {
+        #[inline(always)]
+        pub const fn pin_wakeup_mode(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_pin_wakeup_mode(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 0usize)) | (((val as u32) & 0x0f) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn pin_wakeup_mask(&self) -> u8 {
+            let val = (self.0 >> 4usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_pin_wakeup_mask(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 4usize)) | (((val as u32) & 0x0f) << 4usize);
+        }
+        #[inline(always)]
+        pub const fn en_hw_pu_pd(&self) -> bool {
+            let val = (self.0 >> 16usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_en_hw_pu_pd(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 16usize)) | (((val as u32) & 0x01) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn irq_bor_en(&self) -> bool {
+            let val = (self.0 >> 18usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_irq_bor_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 18usize)) | (((val as u32) & 0x01) << 18usize);
+        }
+        #[inline(always)]
+        pub const fn pin_wakeup_sel(&self) -> u8 {
+            let val = (self.0 >> 24usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_pin_wakeup_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 24usize)) | (((val as u32) & 0x07) << 24usize);
+        }
+        #[inline(always)]
+        pub const fn pin_wakeup_en(&self) -> bool {
+            let val = (self.0 >> 27usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_pin_wakeup_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 27usize)) | (((val as u32) & 0x01) << 27usize);
+        }
+    }
+    impl Default for HbnIrqMode {
+        #[inline(always)]
+        fn default() -> HbnIrqMode {
+            HbnIrqMode(0)
         }
     }
     #[repr(transparent)]

@@ -31,6 +31,8 @@ bind_interrupts!(struct Irqs {
     GPADC_DMA => adc::InterruptHandler;
     TIMER0_CH0 => bl_hal::timer::Ch0InterruptHandler;
     M154_INT => bl_hal::m154::InterruptHandler;
+    PDS_WAKEUP => bl_hal::pm::PdsWakeupHandler;
+    HBN_OUT0 => bl_hal::pm::HbnOut0Handler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -366,8 +368,8 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     }
 
     // 1j. HBN 40-bit 32 kHz RTC counter
+    let mut rtc = bl_hal::rtc::Rtc::new(p.RTC, bl_hal::rtc::RtcClock::Rc32k);
     {
-        let rtc = bl_hal::rtc::Rtc::new(p.RTC, bl_hal::rtc::RtcClock::Rc32k);
         let r0 = rtc.now_ticks();
         Timer::after_millis(20).await;
         let r1 = rtc.now_ticks();
@@ -414,6 +416,43 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let _ = console.flush().await;
         mac.unwrap_or([0x02, 0xB6, 0x16, 0x00, 0x00, 0x01])
     };
+
+    // 1l. Power management: HBN_RSV scratchpad, async HBN_OUT0 RTC alarm, and PDS1 sleep/wakeup
+    {
+        let orig = bl_hal::pm::read_scratch(3).unwrap_or(0);
+        let _ = bl_hal::pm::write_scratch(3, 0xA55A_5AA5);
+        let scratch_ok = bl_hal::pm::read_scratch(3) == Ok(0xA55A_5AA5);
+        let _ = bl_hal::pm::write_scratch(3, orig);
+
+        bl_hal::pm::clear_hbn_irqs();
+        let a0 = rtc.now_ticks();
+        rtc.set_alarm_ticks(1638); // ~50 ms
+        let alarm_stat = bl_hal::pm::wait_rtc_alarm(Irqs).await;
+        let alarm_dt = rtc.now_ticks().saturating_sub(a0);
+
+        let s0 = rtc.now_ticks();
+        let pds_res = bl_hal::pm::sleep_pds1_ms(50, bl_hal::pm::WakeupSources::PDS_TIMER, Irqs);
+        let pds_dt = rtc.now_ticks().saturating_sub(s0);
+
+        let pm_pass = scratch_ok
+            && alarm_stat != 0
+            && (800..=3200).contains(&alarm_dt)
+            && matches!(pds_res, Ok(ev) if ev.pds_timer())
+            && (800..=3200).contains(&pds_dt);
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[1l] PM (scratch={} alarm_dt={} stat=0x{:x} pds1={:?} pds_dt={}): {}\r",
+            scratch_ok,
+            alarm_dt,
+            alarm_stat,
+            pds_res.map(|e| e.raw()),
+            pds_dt,
+            if pm_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
 
     // 1m. Wi-Fi 2.4 GHz passive scan + active 802.11 Probe Request TX test (pure Rust, zero C blobs)
     {
