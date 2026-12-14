@@ -12,6 +12,7 @@ pub mod adc;
 pub mod ble;
 #[cfg(feature = "ble-hci")]
 pub mod ble_hci;
+pub mod cks;
 pub mod clocks;
 pub mod crypto;
 pub mod dma;

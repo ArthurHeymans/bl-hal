@@ -509,6 +509,41 @@ pub fn enter_hbn(mode: Hibernation) -> ! {
     }
 }
 
+/// Brown-out detector (BOD) voltage threshold (`HBN_BOR_CFG.bod_vth`).
+pub use crate::pac::hbn::vals::BodThreshold;
+
+/// Brown-out detector (BOD) action when supply falls below [`BodThreshold`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodMode {
+    /// POR-independent: assert status/interrupt only (does not reset the chip).
+    InterruptOnly,
+    /// POR-relevant: trigger hardware brown-out reset when supply drops below threshold.
+    Reset,
+}
+
+/// Enable and configure the AON/HBN Brown-Out Detector (BOD).
+pub fn configure_bod(threshold: BodThreshold, mode: BodMode) {
+    pac::HBN.bor_cfg().modify(|w| {
+        w.set_bod_vth(threshold);
+        w.set_bod_sel(mode == BodMode::Reset);
+        w.set_pu_bod(true);
+    });
+}
+
+/// Power down the AON/HBN Brown-Out Detector comparator.
+pub fn disable_bod() {
+    pac::HBN.bor_cfg().modify(|w| {
+        w.set_pu_bod(false);
+        w.set_bod_sel(false);
+    });
+}
+
+/// Read the live AON/HBN Brown-Out Detector comparator output (`true` = supply below threshold).
+#[inline]
+pub fn bod_triggered() -> bool {
+    pac::HBN.bor_cfg().read().r_bod_out()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

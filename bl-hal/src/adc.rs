@@ -117,6 +117,16 @@ pub struct Config {
     pub clk_div: ClkDiv,
 }
 
+/// GPADC temperature sensor diode selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TsenMode {
+    /// On-die internal temperature diode (`tsext_sel = 0`).
+    #[default]
+    InternalDiode,
+    /// External temperature diode (`tsext_sel = 1`).
+    ExternalDiode,
+}
+
 /// GPADC conversion error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -210,6 +220,86 @@ impl Drop for CancelGuard {
     }
 }
 
+/// Restores GPADC analog configuration registers after a TSEN measurement (even on timeout/cancel).
+struct TsenGuard {
+    saved_cmd: pac::gpadc::regs::Cmd,
+    saved_cfg1: pac::gpadc::regs::Config1,
+    saved_cfg2: pac::gpadc::regs::Config2,
+}
+
+impl TsenGuard {
+    fn enter(mode: TsenMode) -> Self {
+        let adc = pac::GPADC;
+        let saved_cmd = adc.cmd().read();
+        let saved_cfg1 = adc.config1().read();
+        let saved_cfg2 = adc.config2().read();
+
+        adc.cmd().modify(|w| {
+            w.set_conv_start(false);
+            w.set_pos_sel(Channel::TsenP as u8);
+            w.set_neg_sel(Channel::Gnd as u8);
+            w.set_neg_gnd(true);
+            w.set_dwa_en(false);
+            w.set_mic2_diff(true);
+            w.set_chip_sen_pu(false);
+            w.set_sen_sel(0);
+            w.set_sen_test_en(false);
+        });
+        adc.config1().modify(|w| {
+            w.set_cont_conv_en(true);
+            w.set_scan_en(false);
+            w.set_dither_en(false);
+            w.set_res_sel(Resolution::Bits16 as u8);
+            w.set_clk_div_ratio(ClkDiv::Div32 as u8);
+        });
+        adc.config2().modify(|w| {
+            w.set_diff_mode(false);
+            w.set_vref_sel(true); // 2.0 V reference required by TSEN formula
+            w.set_vbat_en(false);
+            w.set_ts_en(true);
+            w.set_tsext_sel(mode == TsenMode::ExternalDiode);
+            w.set_tsvbe_low(false);
+            w.set_pga_vcmi_en(false);
+            w.set_test_en(false);
+            w.set_test_sel(0);
+            w.set_chop_mode(1); // Vref AZ
+            w.set_dly_sel(2);
+            w.set_pga_vcm(1);
+            w.set_pga_os_cal(0);
+        });
+        delay_us(100);
+
+        Self {
+            saved_cmd,
+            saved_cfg1,
+            saved_cfg2,
+        }
+    }
+}
+
+impl Drop for TsenGuard {
+    fn drop(&mut self) {
+        pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+        let adc = pac::GPADC;
+        adc.cmd().modify(|w| w.set_conv_start(false));
+        adc.config1().write_value(self.saved_cfg1);
+        adc.config2().write_value(self.saved_cfg2);
+        let mut cmd = self.saved_cmd;
+        cmd.set_conv_start(false);
+        adc.cmd().write_value(cmd);
+        pulse_clear_gpip_flags(true);
+    }
+}
+
+/// Convert the two TSEN Vbe readings (`v0` high-current, `v1` low-current) and factory eFuse
+/// offset into die temperature in milli-degrees Celsius (`( |v0 - v1| - offset ) / 7.753 °C`).
+#[inline]
+pub(crate) fn tsen_to_milli_c(v0: u16, v1: u16, offset: u16) -> i32 {
+    let diff = i64::from(v0.abs_diff(v1));
+    let delta = diff - i64::from(offset);
+    ((delta * 1_000_000) / 7753) as i32
+}
+
 /// General-Purpose ADC driver, parameterized by [`Blocking`] or [`Async`] mode.
 pub struct Adc<'d, M: Mode = Blocking> {
     _peri: Peri<'d, GPADC>,
@@ -290,6 +380,53 @@ impl<'d> Adc<'d, Async> {
         }
         let code = self.read_raw(Channel::VbatHalf).await?;
         Ok(self.code_to_mv(code).saturating_mul(2))
+    }
+
+    async fn async_tsen_phase(&self, tsvbe_low: bool) -> Result<u16, Error> {
+        pulse_clear_gpip_flags(true);
+        pac::GPADC.config2().modify(|w| w.set_tsvbe_low(tsvbe_low));
+        pac::GPADC.cmd().modify(|w| w.set_conv_start(true));
+
+        let mut sum = 0u32;
+        for i in 0..24u32 {
+            poll_fn(|cx| {
+                if pac::GPIP.gpadc_config().read().fifo_data_count() > 0 {
+                    pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+                    return Poll::Ready(());
+                }
+                WAKER.register(cx.waker());
+                critical_section::with(|_| {
+                    pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(false));
+                });
+                if pac::GPIP.gpadc_config().read().fifo_data_count() > 0 {
+                    pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+
+            let raw = pac::GPIP.gpadc_dma_rdata().read() & 0xffff;
+            if i >= 8 {
+                sum += raw;
+            }
+        }
+        pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+        pulse_clear_gpip_flags(false);
+        Ok(((sum + 8) / 16) as u16)
+    }
+
+    /// Asynchronously read the chip temperature sensor (TSEN) in milli-degrees Celsius.
+    ///
+    /// Uses factory eFuse TSEN offset trim when programmed (falling back to `2042`) and
+    /// restores the prior GPADC configuration before returning or on cancellation.
+    pub async fn read_temperature_mc(&mut self, mode: TsenMode) -> Result<i32, Error> {
+        let offset = crate::efuse::read_tsen_offset();
+        let _guard = TsenGuard::enter(mode);
+        let v0 = self.async_tsen_phase(false).await?;
+        let v1 = self.async_tsen_phase(true).await?;
+        Ok(tsen_to_milli_c(v0, v1, offset))
     }
 }
 
@@ -432,6 +569,61 @@ impl<'d, M: Mode> Adc<'d, M> {
         let res = self.blocking_read_raw(Channel::VbatHalf);
         pac::GPADC.config2().modify(|w| w.set_vbat_en(false));
         res.map(|code| self.code_to_mv(code).saturating_mul(2))
+    }
+
+    fn blocking_tsen_phase(&mut self, tsvbe_low: bool) -> Result<u16, Error> {
+        pulse_clear_gpip_flags(true);
+        pac::GPADC.config2().modify(|w| w.set_tsvbe_low(tsvbe_low));
+        pac::GPADC.cmd().modify(|w| w.set_conv_start(true));
+
+        let mut sum = 0u32;
+        for i in 0..24u32 {
+            let mut spins = 0u32;
+            while pac::GPIP.gpadc_config().read().fifo_data_count() == 0 {
+                spins += 1;
+                if spins >= TIMEOUT_SPINS {
+                    pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+                    return Err(Error::Timeout);
+                }
+                core::hint::spin_loop();
+            }
+            let raw = pac::GPIP.gpadc_dma_rdata().read() & 0xffff;
+            if i >= 8 {
+                sum += raw;
+            }
+        }
+        pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+        pulse_clear_gpip_flags(false);
+        Ok(((sum + 8) / 16) as u16)
+    }
+
+    /// Blocking read of the chip temperature sensor (TSEN) in milli-degrees Celsius.
+    ///
+    /// Uses factory eFuse TSEN offset trim when programmed (falling back to `2042`) and
+    /// restores the prior GPADC configuration before returning.
+    pub fn blocking_read_temperature_mc(&mut self, mode: TsenMode) -> Result<i32, Error> {
+        let offset = crate::efuse::read_tsen_offset();
+        let _guard = TsenGuard::enter(mode);
+        let v0 = self.blocking_tsen_phase(false)?;
+        let v1 = self.blocking_tsen_phase(true)?;
+        Ok(tsen_to_milli_c(v0, v1, offset))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsen_fixed_point_conversion() {
+        // 0 °C when |v0 - v1| == offset
+        assert_eq!(tsen_to_milli_c(4042, 2000, 2042), 0);
+        // +25.02 °C: diff = 2042 + 194 = 2236 -> 194 / 7.753 = 25.02257 °C
+        assert_eq!(tsen_to_milli_c(4236, 2000, 2042), 25_022);
+        // Symmetric when v1 > v0
+        assert_eq!(tsen_to_milli_c(2000, 4236, 2042), 25_022);
+        // Negative temperature: diff = 2042 - 78 = 1964 -> -10.060 °C
+        assert_eq!(tsen_to_milli_c(3964, 2000, 2042), -10_060);
     }
 }
 
