@@ -1536,7 +1536,7 @@ impl<'d> Wifi<'d> {
             return Err(Error::ConnectFailed);
         }
 
-        let mut rx_buf = [0u8; 2352];
+        let mut rx_buf = [0u8; 512];
         let start_us = mtime_now_us();
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
         let mut authed = false;
@@ -1565,16 +1565,17 @@ impl<'d> Wifi<'d> {
         }
 
         // 2. Association Request
-        self.assoc_with_rsn(ap, rsn_ie, timeout_ms)
+        self.assoc_with_rsn(ap, rsn_ie, None, timeout_ms)
     }
 
     fn assoc_with_rsn(
         &mut self,
         ap: &ApInfo,
         rsn_ie: Option<&[u8]>,
+        rsnxe: Option<&[u8]>,
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        let mut rx_buf = [0u8; 2352];
+        let mut rx_buf = [0u8; 512];
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
         let ssid_len = usize::from(ap.ssid_len).min(32);
         let mut assoc = [0u8; 192];
@@ -1600,10 +1601,9 @@ impl<'d> Wifi<'d> {
         if let Some(ie) = rsn_ie {
             assoc[pos..pos + ie.len()].copy_from_slice(ie);
             pos += ie.len();
-            if ap.sae_h2e {
-                // RSNXE (Element ID 244, len 1, bit 5 = SAE H2E) required by H2E APs in Assoc Req.
-                assoc[pos..pos + 3].copy_from_slice(&[244, 1, 0x20]);
-                pos += 3;
+            if let Some(xe) = rsnxe {
+                assoc[pos..pos + xe.len()].copy_from_slice(xe);
+                pos += xe.len();
             }
         }
 
@@ -1933,7 +1933,7 @@ impl<'d> Wifi<'d> {
         self.set_sta_mode();
 
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
-        let mut rx_buf = [0u8; 2352];
+        let mut rx_buf = [0u8; 512];
 
         // 1. SAE Authentication Commit (algo=3, seq=1, status=0 for H&P or 126 for H2E)
         let mut commit_frame = [0u8; 30 + 98];
@@ -2033,9 +2033,12 @@ impl<'d> Wifi<'d> {
         }
 
         // 3. Association Request with WPA3-SAE RSN IE (AKM 8, MFPC+MFPR, BIP-CMAC-128)
+        // and, when H2E was negotiated, RSNXE (Element ID 244, bit 5 = SAE H2E).
+        const RSNXE_H2E: [u8; 3] = [244, 1, 0x20];
+        let rsnxe: Option<&[u8]> = if ap.sae_h2e { Some(&RSNXE_H2E) } else { None };
         let group_cipher = ap.rsn_group_cipher.unwrap_or(CIPHER_CCMP);
         let rsn_ie = build_wpa3_rsn_ie(group_cipher);
-        let aid = self.assoc_with_rsn(ap, Some(&rsn_ie), timeout_ms)?;
+        let aid = self.assoc_with_rsn(ap, Some(&rsn_ie), rsnxe, timeout_ms)?;
 
         // 4. AKM 8 4-way EAPOL-Key handshake (KDF-SHA256-384, HMAC-SHA256-128 MIC, Version 0)
         let mut eth_buf = [0u8; 512];
@@ -2077,13 +2080,17 @@ impl<'d> Wifi<'d> {
         )
         .map_err(|_| Error::ConnectFailed)?;
 
-        // EAPOL-Key Message 2 (Key Info = 0x0108: Version=0 for AKM 8, Pairwise, MIC)
-        let eapol_body_len = 95 + rsn_ie.len();
-        let mut m2 = [0u8; 14 + 4 + 95 + 28];
+        // EAPOL-Key Message 2 (Key Info = 0x0108: Version=0 for AKM 8, Pairwise, MIC).
+        // Per IEEE 802.11-2020 §12.7.6.3, Key Data must carry the exact RSN IE + RSNXE
+        // sent in the Association Request.
+        let key_data_len = rsn_ie.len() + rsnxe.map_or(0, |xe| xe.len());
+        let eapol_body_len = 95 + key_data_len;
+        let m2_len = 14 + 4 + eapol_body_len;
+        let mut m2 = [0u8; 14 + 4 + 95 + 28 + 3];
         m2[0..6].copy_from_slice(&ap.bssid);
         m2[6..12].copy_from_slice(&self.mac);
         m2[12..14].copy_from_slice(&0x888Eu16.to_be_bytes());
-        let ep = &mut m2[14..];
+        let ep = &mut m2[14..m2_len];
         ep[0] = 2; // 802.1X-2004
         ep[1] = 3; // EAPOL-Key
         ep[2..4].copy_from_slice(&(eapol_body_len as u16).to_be_bytes());
@@ -2092,12 +2099,15 @@ impl<'d> Wifi<'d> {
         ep[7..9].copy_from_slice(&16u16.to_be_bytes());
         ep[9..17].copy_from_slice(&msg1_replay);
         ep[17..49].copy_from_slice(&snonce);
-        ep[97..99].copy_from_slice(&(rsn_ie.len() as u16).to_be_bytes());
+        ep[97..99].copy_from_slice(&(key_data_len as u16).to_be_bytes());
         ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
+        if let Some(xe) = rsnxe {
+            ep[99 + rsn_ie.len()..99 + key_data_len].copy_from_slice(xe);
+        }
         let mic2 = eapol_key_mic_cmac(&ptk.kck, ep, &mut self.crypto)
             .map_err(|_| Error::ConnectFailed)?;
         ep[81..97].copy_from_slice(&mic2);
-        if !self.send_ethernet(&m2)? {
+        if !self.send_ethernet(&m2[..m2_len])? {
             return Err(Error::ConnectFailed);
         }
 
