@@ -166,6 +166,10 @@ const LL_FEATURE_REQ: u8 = 0x08;
 #[cfg(feature = "ble-hci")]
 const LL_FEATURE_RSP: u8 = 0x09;
 #[cfg(feature = "ble-hci")]
+const LL_PAUSE_ENC_REQ: u8 = 0x0A;
+#[cfg(feature = "ble-hci")]
+const LL_PAUSE_ENC_RSP: u8 = 0x0B;
+#[cfg(feature = "ble-hci")]
 const LL_VERSION_IND: u8 = 0x0C;
 #[cfg(feature = "ble-hci")]
 const LL_REJECT_IND: u8 = 0x0D;
@@ -177,6 +181,19 @@ const LL_PING_RSP: u8 = 0x13;
 const LL_LENGTH_REQ: u8 = 0x14;
 #[cfg(feature = "ble-hci")]
 const LL_LENGTH_RSP: u8 = 0x15;
+#[cfg(feature = "ble-hci")]
+const LL_PHY_REQ: u8 = 0x16;
+#[cfg(feature = "ble-hci")]
+const LL_PHY_RSP: u8 = 0x17;
+#[cfg(feature = "ble-hci")]
+const LL_PHY_UPDATE_IND: u8 = 0x18;
+
+/// Maximum plaintext TX PDU length (leaves 4 bytes for the AES-CCM MIC inside 251-byte air PDUs).
+#[cfg(feature = "ble-hci")]
+pub(crate) const MAX_TX_DATA_OCTETS: u16 = (MAX_DATA_PDU_LEN - 4) as u16;
+/// Maximum BLE 5.x TX/RX data PDU air time in microseconds (`251 B` on 1M PHY = 2120 us).
+#[cfg(feature = "ble-hci")]
+pub(crate) const MAX_DATA_TIME_US: u16 = 2120;
 
 /// Cryptographic backend for BLE Link-Layer encryption (`SE_AES_0` + `SE_TRNG_0`).
 #[cfg(feature = "ble-hci")]
@@ -995,7 +1012,23 @@ impl<'d> Ble<'d> {
             #[cfg(feature = "ble-hci")]
             pending_enc_change: None,
             #[cfg(feature = "ble-hci")]
+            pending_key_refresh: None,
+            #[cfg(feature = "ble-hci")]
             pending_ctrl: PendingCtrlQueue::new(),
+            #[cfg(feature = "ble-hci")]
+            eff_max_tx_octets: 27,
+            #[cfg(feature = "ble-hci")]
+            eff_max_rx_octets: 27,
+            #[cfg(feature = "ble-hci")]
+            pending_data_len_change: None,
+            #[cfg(feature = "ble-hci")]
+            tx_phy: 1,
+            #[cfg(feature = "ble-hci")]
+            rx_phy: 1,
+            #[cfg(feature = "ble-hci")]
+            pending_phy_upd: None,
+            #[cfg(feature = "ble-hci")]
+            pending_phy_complete: None,
             _security: PhantomData,
         }
     }
@@ -1299,6 +1332,14 @@ struct PendingChMapUpdate {
     ch_map: [u8; 5],
 }
 
+#[cfg(feature = "ble-hci")]
+#[derive(Debug, Clone, Copy)]
+struct PendingPhyUpdate {
+    instant: u16,
+    tx_phy: u8,
+    rx_phy: u8,
+}
+
 /// Parameters from a peer `LL_ENC_REQ` forwarded to the HCI host as `LE_Long_Term_Key_Request`.
 #[cfg(feature = "ble-hci")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1327,22 +1368,30 @@ struct LinkSession {
     rx_pkt_cnt: u64,
 }
 
-/// Peripheral Link-Layer encryption state machine (Bluetooth Core Spec Vol 6 Part B §5.1.3.1).
+/// Peripheral Link-Layer encryption state machine (Bluetooth Core Spec Vol 6 Part B §5.1.3).
 #[cfg(feature = "ble-hci")]
 enum LinkSecurity {
-    /// Unencrypted link.
+    /// Unencrypted link (initial state before encryption is ever enabled).
     Plaintext,
     /// `LL_ENC_REQ` received and `LL_ENC_RSP` queued plaintext; waiting for host LTK reply.
     WaitingLtk {
         skdm: [u8; 8],
         skds: [u8; 8],
         iv: [u8; 8],
+        refresh: bool,
     },
     /// Host provided LTK; `LL_START_ENC_REQ` queued plaintext. RX is decrypted expecting
     /// encrypted `LL_START_ENC_RSP` from Central; TX remains plaintext until received.
-    Starting(LinkSession),
+    Starting { sess: LinkSession, refresh: bool },
     /// Both TX and RX are encrypted with AES-128-CCM (`M=4, L=2`).
     Encrypted(LinkSession),
+    /// `LL_PAUSE_ENC_REQ` received; all queued TX up to and including `LL_PAUSE_ENC_RSP`
+    /// are encrypted (`!rsp_sent`), then TX switches to plaintext while waiting for the
+    /// Central's unencrypted `LL_PAUSE_ENC_RSP`.
+    Pausing { sess: LinkSession, rsp_sent: bool },
+    /// Encryption has been paused for key refresh: ACL TX and RX are blocked both ways,
+    /// and only `LL_ENC_REQ` or `LL_TERMINATE_IND` are accepted.
+    Paused,
 }
 
 /// Bounded ordered FIFO of deferred LLCP control PDUs so encryption handshake replies
@@ -1438,7 +1487,23 @@ pub struct BleConnection<'a, 'd, S = Plain> {
     #[cfg(feature = "ble-hci")]
     pending_enc_change: Option<u8>,
     #[cfg(feature = "ble-hci")]
+    pending_key_refresh: Option<u8>,
+    #[cfg(feature = "ble-hci")]
     pending_ctrl: PendingCtrlQueue,
+    #[cfg(feature = "ble-hci")]
+    eff_max_tx_octets: u16,
+    #[cfg(feature = "ble-hci")]
+    eff_max_rx_octets: u16,
+    #[cfg(feature = "ble-hci")]
+    pending_data_len_change: Option<(u16, u16, u16, u16)>,
+    #[cfg(feature = "ble-hci")]
+    tx_phy: u8,
+    #[cfg(feature = "ble-hci")]
+    rx_phy: u8,
+    #[cfg(feature = "ble-hci")]
+    pending_phy_upd: Option<PendingPhyUpdate>,
+    #[cfg(feature = "ble-hci")]
+    pending_phy_complete: Option<(u8, u8)>,
     _security: PhantomData<S>,
 }
 
@@ -1516,6 +1581,19 @@ impl<S> BleConnection<'_, '_, S> {
             em::write_u16(cs + 0x34, u16::from_le_bytes([upd.ch_map[2], upd.ch_map[3]]));
             em::write_u16(cs + 0x36, (upd.ch_map[4] & 0x1F) as u16);
             self.pending_ch_map = None;
+        }
+        #[cfg(feature = "ble-hci")]
+        if let Some(upd) = self.pending_phy_upd
+            && upd.instant == self.evt_cnt
+        {
+            self.tx_phy = upd.tx_phy;
+            self.rx_phy = upd.rx_phy;
+            let tx_rate: u16 = if self.tx_phy == 2 { 1 } else { 0 };
+            let rx_rate: u16 = if self.rx_phy == 2 { 1 } else { 0 };
+            // RW-BLE EM_BLE_THRCNTL_RATECNTL (CS + 0x06): AUXTHR=1, RXTHR=1, RXRATE[3:2], TXRATE[1:0].
+            em::write_u16(cs + 0x06, 0x1100 | (rx_rate << 2) | tx_rate);
+            self.pending_phy_upd = None;
+            self.pending_phy_complete = Some((self.tx_phy, self.rx_phy));
         }
         if let Some(upd) = self.pending_conn_upd
             && upd.instant == self.evt_cnt
@@ -1808,7 +1886,17 @@ impl BleConnection<'_, '_, Secured> {
         is_acl: bool,
         crypto: &mut impl BleCrypto,
     ) -> Result<usize, BleError> {
-        if let LinkSecurity::Encrypted(ref mut sess) = self.enc
+        let enc_sess = match &mut self.enc {
+            LinkSecurity::Encrypted(sess) => Some((sess, None)),
+            LinkSecurity::Pausing { sess, rsp_sent } if !*rsp_sent => {
+                // Encrypt every pending TX PDU up to and including `LL_PAUSE_ENC_RSP` so
+                // previously deferred control replies never leak plaintext ahead of it.
+                let mark = (llid == LLID_CTRL && payload == [LL_PAUSE_ENC_RSP]).then_some(rsp_sent);
+                Some((sess, mark))
+            }
+            _ => None,
+        };
+        if let Some((sess, mark_sent)) = enc_sess
             && !payload.is_empty()
         {
             if payload.len() + 4 > MAX_DATA_PDU_LEN {
@@ -1827,6 +1915,9 @@ impl BleConnection<'_, '_, Secured> {
             let mic = crypto.ccm_encrypt_tag4(&sess.sk.0, &nonce, &aad, &mut enc[..payload.len()])?;
             enc[payload.len()..payload.len() + 4].copy_from_slice(&mic);
             sess.tx_pkt_cnt = sess.tx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
+            if let Some(sent) = mark_sent {
+                *sent = true;
+            }
             return self.queue_tx_raw(llid, &enc[..payload.len() + 4], is_acl);
         }
         self.queue_tx_raw(llid, payload, is_acl)
@@ -1856,23 +1947,86 @@ impl BleConnection<'_, '_, Secured> {
         }
     }
 
-    /// Queue a host ACL Data Channel PDU (encrypting when the link is encrypted) and track its
-    /// hardware TX descriptor for credit reclaim.
-    pub(crate) fn queue_acl_tx(
+    /// Queue one host ACL Data Channel PDU fragment (encrypting when the link is encrypted).
+    /// Pass `is_final = true` only for the last fragment of a host HCI ACL packet so
+    /// `Number_Of_Completed_Packets` returns exactly one credit per host packet.
+    pub(crate) fn queue_acl_tx_chunk(
         &mut self,
         llid: u8,
         payload: &[u8],
+        is_final: bool,
         crypto: &mut impl BleCrypto,
     ) -> Result<(), BleError> {
-        self.queue_tx_secured(llid, payload, true, crypto)
+        self.queue_tx_secured(llid, payload, is_final, crypto)
             .map(|_| ())
     }
 
-    /// Returns `true` while an encryption handshake is in flight and ACL TX must be paused.
+    /// Negotiated maximum plaintext TX payload octets per Link-Layer Data PDU (27..=247).
+    pub(crate) fn eff_max_tx_octets(&self) -> usize {
+        usize::from(self.eff_max_tx_octets)
+    }
+
+    /// Current active `(tx_phy, rx_phy)` (`1` = LE 1M, `2` = LE 2M).
+    pub(crate) fn current_phys(&self) -> (u8, u8) {
+        (self.tx_phy, self.rx_phy)
+    }
+
+    /// Initiate a Link-Layer Data Length Update (`LL_LENGTH_REQ`, Core Spec Vol 6 Part B §5.1.9).
+    pub(crate) fn request_data_length(
+        &mut self,
+        tx_octets: u16,
+        tx_time: u16,
+        crypto: &mut impl BleCrypto,
+    ) -> Result<(), BleError> {
+        if self.is_encryption_paused() {
+            return Err(BleError::InvalidState);
+        }
+        let tx_oct = tx_octets.clamp(27, MAX_TX_DATA_OCTETS);
+        let tx_t = tx_time.clamp(328, MAX_DATA_TIME_US);
+        let rx_oct = MAX_TX_DATA_OCTETS.to_le_bytes();
+        let rx_t = MAX_DATA_TIME_US.to_le_bytes();
+        let tx_o = tx_oct.to_le_bytes();
+        let tx_tb = tx_t.to_le_bytes();
+        let req = [
+            LL_LENGTH_REQ,
+            rx_oct[0],
+            rx_oct[1],
+            rx_t[0],
+            rx_t[1],
+            tx_o[0],
+            tx_o[1],
+            tx_tb[0],
+            tx_tb[1],
+        ];
+        self.queue_ctrl_or_defer(&req, crypto);
+        Ok(())
+    }
+
+    /// Initiate a Link-Layer PHY Update (`LL_PHY_REQ`, Core Spec Vol 6 Part B §5.1.10).
+    pub(crate) fn request_phy(
+        &mut self,
+        tx_phys: u8,
+        rx_phys: u8,
+        crypto: &mut impl BleCrypto,
+    ) -> Result<(), BleError> {
+        if self.is_encryption_paused() {
+            return Err(BleError::InvalidState);
+        }
+        // Clamp to supported PHYs: bit 0 = LE 1M, bit 1 = LE 2M.
+        let tx = (tx_phys & 0x03).max(0x01);
+        let rx = (rx_phys & 0x03).max(0x01);
+        self.queue_ctrl_or_defer(&[LL_PHY_REQ, tx, rx], crypto);
+        Ok(())
+    }
+
+    /// Returns `true` while an encryption start or pause/refresh handshake is in flight and ACL TX must be paused.
     pub(crate) fn is_encryption_paused(&self) -> bool {
         matches!(
             self.enc,
-            LinkSecurity::WaitingLtk { .. } | LinkSecurity::Starting(_)
+            LinkSecurity::WaitingLtk { .. }
+                | LinkSecurity::Starting { .. }
+                | LinkSecurity::Pausing { .. }
+                | LinkSecurity::Paused
         )
     }
 
@@ -1886,6 +2040,21 @@ impl BleConnection<'_, '_, Secured> {
         self.pending_enc_change.take()
     }
 
+    /// Take a pending `Encryption_Key_Refresh_Complete` status after pause + re-encrypt completes.
+    pub(crate) fn take_key_refresh(&mut self) -> Option<u8> {
+        self.pending_key_refresh.take()
+    }
+
+    /// Take a pending `LE_Data_Length_Change` `(max_tx_oct, max_tx_time, max_rx_oct, max_rx_time)`.
+    pub(crate) fn take_data_length_change(&mut self) -> Option<(u16, u16, u16, u16)> {
+        self.pending_data_len_change.take()
+    }
+
+    /// Take a pending `LE_PHY_Update_Complete` `(tx_phy, rx_phy)`.
+    pub(crate) fn take_phy_update(&mut self) -> Option<(u8, u8)> {
+        self.pending_phy_complete.take()
+    }
+
     /// Provide the 16-byte little-endian LTK from `LE_Long_Term_Key_Request_Reply` (`0x201A`),
     /// derive the session key `SK = AES-128-ECB(LTK, SKD)`, and queue plaintext `LL_START_ENC_REQ`.
     pub(crate) fn reply_ltk(
@@ -1893,7 +2062,13 @@ impl BleConnection<'_, '_, Secured> {
         ltk_le: &[u8; 16],
         crypto: &mut impl BleCrypto,
     ) -> Result<(), BleError> {
-        let LinkSecurity::WaitingLtk { skdm, skds, iv } = self.enc else {
+        let LinkSecurity::WaitingLtk {
+            skdm,
+            skds,
+            iv,
+            refresh,
+        } = self.enc
+        else {
             return Err(BleError::InvalidState);
         };
         let mut ltk_be = [0u8; 16];
@@ -1908,25 +2083,34 @@ impl BleConnection<'_, '_, Secured> {
         enc_res?;
 
         // `LL_START_ENC_REQ` (0x05) is sent unencrypted per BLE Core Spec Vol 6 Part B §5.1.3.1.
-        self.enc = LinkSecurity::Starting(LinkSession {
-            sk: SessionKey(sk_be),
-            iv,
-            tx_pkt_cnt: 0,
-            rx_pkt_cnt: 0,
-        });
+        self.enc = LinkSecurity::Starting {
+            sess: LinkSession {
+                sk: SessionKey(sk_be),
+                iv,
+                tx_pkt_cnt: 0,
+                rx_pkt_cnt: 0,
+            },
+            refresh,
+        };
         crate::crypto::scrub_bytes(&mut sk_be);
         self.queue_ctrl_or_defer(&[LL_START_ENC_REQ], crypto);
         Ok(())
     }
 
     /// Reject the peer's `LL_ENC_REQ` (`LE_Long_Term_Key_Request_Negative_Reply`, `0x201B`)
-    /// with `LL_REJECT_IND` (PIN or Key Missing = `0x06`).
+    /// with `LL_REJECT_IND` (PIN or Key Missing = `0x06`). During a key refresh, rejecting the
+    /// LTK terminates the link so it can never fall back to plaintext.
     pub(crate) fn reject_ltk(&mut self, crypto: &mut impl BleCrypto) -> Result<(), BleError> {
-        if !matches!(self.enc, LinkSecurity::WaitingLtk { .. }) {
+        let LinkSecurity::WaitingLtk { refresh, .. } = self.enc else {
             return Err(BleError::InvalidState);
+        };
+        if refresh {
+            self.enc = LinkSecurity::Paused;
+            self.disconnect_secured(0x06, crypto);
+        } else {
+            self.enc = LinkSecurity::Plaintext;
+            self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x06], crypto);
         }
-        self.enc = LinkSecurity::Plaintext;
-        self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x06], crypto);
         Ok(())
     }
 
@@ -2173,7 +2357,7 @@ impl BleConnection<'_, '_, Secured> {
                     on_acl_rx(llid, buf);
                 }
             }
-            LinkSecurity::Starting(ref mut sess) => {
+            LinkSecurity::Starting { ref mut sess, .. } => {
                 // Allow plaintext `LL_TERMINATE_IND` if Central aborts before encryption starts.
                 if llid == LLID_CTRL && buf.len() == 2 && buf[0] == LL_TERMINATE_IND {
                     self.remote_terminate_reason = Some(buf[1]);
@@ -2201,15 +2385,18 @@ impl BleConnection<'_, '_, Secured> {
                 }
                 sess.rx_pkt_cnt = sess.rx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
                 if llid == LLID_CTRL && plain_len >= 1 && buf[0] == LL_START_ENC_RSP {
-                    // Received encrypted `LL_START_ENC_RSP` from Central: promote session to
-                    // `Encrypted` without copying key material, queue encrypted `LL_START_ENC_RSP`,
-                    // and notify host.
-                    let prev = core::mem::replace(&mut self.enc, LinkSecurity::Plaintext);
-                    if let LinkSecurity::Starting(sess) = prev {
+                    let prev = core::mem::replace(&mut self.enc, LinkSecurity::Paused);
+                    let mut was_refresh = false;
+                    if let LinkSecurity::Starting { sess, refresh } = prev {
                         self.enc = LinkSecurity::Encrypted(sess);
+                        was_refresh = refresh;
                     }
                     self.queue_ctrl_or_defer(&[LL_START_ENC_RSP], crypto);
-                    self.pending_enc_change = Some(0x00);
+                    if was_refresh {
+                        self.pending_key_refresh = Some(0x00);
+                    } else {
+                        self.pending_enc_change = Some(0x00);
+                    }
                 } else if llid == LLID_CTRL {
                     self.handle_llcp_secured(&buf[..plain_len], crypto);
                 }
@@ -2240,10 +2427,45 @@ impl BleConnection<'_, '_, Secured> {
                     on_acl_rx(llid, &buf[..plain_len]);
                 }
             }
+            LinkSecurity::Pausing { rsp_sent, .. } => {
+                // Core Spec Vol 6 Part B §5.1.3.2: only accept peer's unencrypted
+                // `LL_PAUSE_ENC_RSP` once our encrypted `LL_PAUSE_ENC_RSP` has actually been
+                // queued, then drop the old key and enter `Paused` (blocking ACL both ways).
+                if llid == LLID_CTRL && rsp_sent && buf.len() == 1 && buf[0] == LL_PAUSE_ENC_RSP {
+                    self.enc = LinkSecurity::Paused;
+                } else if llid == LLID_CTRL && buf.first() == Some(&LL_TERMINATE_IND) {
+                    self.handle_llcp_common(buf);
+                }
+            }
+            LinkSecurity::Paused => {
+                // Encryption paused for key refresh: drop all ACL; accept only LL_ENC_REQ / LL_TERMINATE_IND.
+                if llid == LLID_CTRL
+                    && matches!(buf.first(), Some(&LL_ENC_REQ) | Some(&LL_TERMINATE_IND))
+                {
+                    self.handle_llcp_secured(buf, crypto);
+                }
+            }
         }
     }
 
-    #[cfg(feature = "ble-hci")]
+    fn apply_length_negotiation(&mut self, pdu: &[u8]) {
+        if pdu.len() != 9 {
+            return;
+        }
+        let peer_rx_oct = u16::from_le_bytes([pdu[1], pdu[2]]);
+        let peer_rx_time = u16::from_le_bytes([pdu[3], pdu[4]]);
+        let peer_tx_oct = u16::from_le_bytes([pdu[5], pdu[6]]);
+        let peer_tx_time = u16::from_le_bytes([pdu[7], pdu[8]]);
+        // Cap both TX and RX plaintext octets at 247 so encrypted + 4 B MIC <= 251 B air PDU.
+        let new_tx = peer_rx_oct.clamp(27, MAX_TX_DATA_OCTETS);
+        let new_tx_time = peer_rx_time.clamp(328, MAX_DATA_TIME_US);
+        let new_rx = peer_tx_oct.clamp(27, MAX_TX_DATA_OCTETS);
+        let new_rx_time = peer_tx_time.clamp(328, MAX_DATA_TIME_US);
+        self.eff_max_tx_octets = new_tx;
+        self.eff_max_rx_octets = new_rx;
+        self.pending_data_len_change = Some((new_tx, new_tx_time, new_rx, new_rx_time));
+    }
+
     fn handle_llcp_secured(&mut self, pdu: &[u8], crypto: &mut impl BleCrypto) {
         let Some(&opcode) = pdu.first() else { return };
         match opcode {
@@ -2254,7 +2476,8 @@ impl BleConnection<'_, '_, Secured> {
                     return;
                 }
                 match self.enc {
-                    LinkSecurity::Plaintext => {
+                    LinkSecurity::Plaintext | LinkSecurity::Paused => {
+                        let refresh = matches!(self.enc, LinkSecurity::Paused);
                         let mut rand = [0u8; 8];
                         rand.copy_from_slice(&pdu[1..9]);
                         let ediv = u16::from_le_bytes([pdu[9], pdu[10]]);
@@ -2276,21 +2499,49 @@ impl BleConnection<'_, '_, Secured> {
                         rsp[0] = LL_ENC_RSP;
                         rsp[1..9].copy_from_slice(&skds);
                         rsp[9..13].copy_from_slice(&ivs);
-                        self.enc = LinkSecurity::WaitingLtk { skdm, skds, iv };
+                        self.enc = LinkSecurity::WaitingLtk {
+                            skdm,
+                            skds,
+                            iv,
+                            refresh,
+                        };
                         self.pending_ltk_req = Some(LtkRequest { rand, ediv });
                         self.queue_ctrl_or_defer(&rsp, crypto);
                     }
                     LinkSecurity::WaitingLtk { .. } => {
                         // Duplicate retransmission while waiting for host LTK: ignore.
                     }
-                    LinkSecurity::Starting(_) | LinkSecurity::Encrypted(_) => {
+                    LinkSecurity::Starting { .. }
+                    | LinkSecurity::Encrypted(_)
+                    | LinkSecurity::Pausing { .. } => {
                         self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x0C], crypto);
                     }
                 }
             }
-            // LL_FEATURE_REQ -> LL_FEATURE_RSP (advertise LE Encryption = bit 0)
+            // LL_PAUSE_ENC_REQ (1 byte exact, Core Spec Vol 6 Part B §5.1.3.2):
+            LL_PAUSE_ENC_REQ => {
+                if pdu.len() != 1 {
+                    self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x12], crypto);
+                    return;
+                }
+                if matches!(self.enc, LinkSecurity::Encrypted(_)) {
+                    let prev = core::mem::replace(&mut self.enc, LinkSecurity::Paused);
+                    if let LinkSecurity::Encrypted(sess) = prev {
+                        self.enc = LinkSecurity::Pausing {
+                            sess,
+                            rsp_sent: false,
+                        };
+                    }
+                    self.queue_ctrl_or_defer(&[LL_PAUSE_ENC_RSP], crypto);
+                } else {
+                    self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x0C], crypto);
+                }
+            }
+            // LL_FEATURE_REQ -> LL_FEATURE_RSP:
+            // Byte 0: bit 0 = LE Encryption (0x01), bit 5 = LE Data Packet Length Extension (0x20).
+            // Byte 1: bit 0 = LE 2M PHY (0x01).
             LL_FEATURE_REQ => {
-                let rsp = [LL_FEATURE_RSP, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                let rsp = [LL_FEATURE_RSP, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                 self.queue_ctrl_or_defer(&rsp, crypto);
             }
             LL_VERSION_IND => {
@@ -2300,9 +2551,55 @@ impl BleConnection<'_, '_, Secured> {
             LL_PING_REQ => {
                 self.queue_ctrl_or_defer(&[LL_PING_RSP], crypto);
             }
-            LL_LENGTH_REQ => {
-                let rsp = [LL_LENGTH_RSP, 27, 0, 0x48, 0x01, 27, 0, 0x48, 0x01];
+            // LL_LENGTH_REQ -> LL_LENGTH_RSP (247 B RX / 247 B TX so +4B MIC fits 251 B air PDU)
+            LL_LENGTH_REQ if pdu.len() == 9 => {
+                self.apply_length_negotiation(pdu);
+                let oct = MAX_TX_DATA_OCTETS.to_le_bytes();
+                let t = MAX_DATA_TIME_US.to_le_bytes();
+                let rsp = [
+                    LL_LENGTH_RSP,
+                    oct[0],
+                    oct[1],
+                    t[0],
+                    t[1],
+                    oct[0],
+                    oct[1],
+                    t[0],
+                    t[1],
+                ];
                 self.queue_ctrl_or_defer(&rsp, crypto);
+            }
+            LL_LENGTH_RSP if pdu.len() == 9 => {
+                self.apply_length_negotiation(pdu);
+            }
+            // LL_PHY_REQ -> LL_PHY_RSP (support LE 1M + LE 2M = 0x03)
+            LL_PHY_REQ if pdu.len() >= 3 => {
+                self.queue_ctrl_or_defer(&[LL_PHY_RSP, 0x03, 0x03], crypto);
+            }
+            // LL_PHY_UPDATE_IND (5 bytes: op + phy_c_to_p + phy_p_to_c + instant(2))
+            LL_PHY_UPDATE_IND if pdu.len() >= 5 => {
+                let c_to_p = pdu[1]; // Central -> Peripheral = our RX PHY
+                let p_to_c = pdu[2]; // Peripheral -> Central = our TX PHY
+                let instant = u16::from_le_bytes([pdu[3], pdu[4]]);
+                let new_rx = match c_to_p {
+                    0x01 => 1,
+                    0x02 => 2,
+                    _ => self.rx_phy,
+                };
+                let new_tx = match p_to_c {
+                    0x01 => 1,
+                    0x02 => 2,
+                    _ => self.tx_phy,
+                };
+                if c_to_p == 0 && p_to_c == 0 {
+                    self.pending_phy_complete = Some((self.tx_phy, self.rx_phy));
+                } else {
+                    self.pending_phy_upd = Some(PendingPhyUpdate {
+                        instant,
+                        tx_phy: new_tx,
+                        rx_phy: new_rx,
+                    });
+                }
             }
             LL_CONN_UPDATE_IND
             | LL_CHANNEL_MAP_IND
@@ -2312,7 +2609,7 @@ impl BleConnection<'_, '_, Secured> {
             | LL_REJECT_IND
             | 0x11
             | LL_PING_RSP
-            | LL_LENGTH_RSP => {
+            | LL_PHY_RSP => {
                 self.handle_llcp_common(pdu);
             }
             other => {

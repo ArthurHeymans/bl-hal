@@ -16,7 +16,7 @@ use embedded_io::{ErrorKind, ErrorType, Read, Write};
 use crate::ble::{
     AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble, BleConnection, BleCrypto, BleError,
     ConnectRequest, LLID_CONT_OR_EMPTY, LLID_START, MAX_ADV_DATA_LEN, MAX_DATA_PDU_LEN,
-    OwnedBleCrypto, Secured, SharedBleCrypto,
+    MAX_DATA_TIME_US, MAX_TX_DATA_OCTETS, OwnedBleCrypto, Secured, SharedBleCrypto,
 };
 use crate::crypto::{Aes, scrub_bytes};
 use crate::trng::Trng;
@@ -24,8 +24,9 @@ use crate::trng::Trng;
 /// Maximum HCI packet body size (3-byte command header + 255-byte params = 258 B, which also
 /// covers 4-byte ACL header + 251-byte BLE 5.x payload = 255 B and 2-byte event + 255 B = 257 B).
 const MAX_HCI_BODY: usize = 258;
-/// Advertised HCI LE ACL packet length, matching the Link Layer's 27-byte `LL_LENGTH_RSP`.
-const LE_ACL_PACKET_LEN: u16 = 27;
+/// Advertised HCI LE ACL packet length (247 B plaintext leaves 4 B for AES-CCM MIC inside 251 B air PDUs).
+/// Packets larger than the currently negotiated Link-Layer TX length are segmented automatically.
+const LE_ACL_PACKET_LEN: u16 = MAX_TX_DATA_OCTETS;
 /// Number of controller ACL TX buffers advertised in `LE_Read_Buffer_Size`.
 /// Reserves 2 of the 4 hardware TX descriptors for LLCP responses and `LL_TERMINATE_IND`.
 const LE_ACL_BUFFER_COUNT: u8 = 2;
@@ -267,11 +268,13 @@ impl ControllerConfig {
     }
 }
 
-/// Bounded FIFO of host ACL TX packets buffered while Link-Layer encryption is paused
-/// or the hardware TX ring is temporarily full. Capacity exceeds `LE_ACL_BUFFER_COUNT`
-/// so `from_host` never stalls waiting on ACL backpressure (preventing `WaitingLtk` deadlock).
+/// Bounded FIFO of host ACL TX packets buffered while Link-Layer encryption is paused,
+/// when segmenting across the current Link-Layer TX PDU length, or when the hardware TX ring
+/// is temporarily full. Capacity exceeds `LE_ACL_BUFFER_COUNT` so `from_host` never stalls
+/// waiting on ACL backpressure (preventing `WaitingLtk` deadlock).
 struct PendingAclQueue {
-    slots: [(u8, u16, [u8; MAX_DATA_PDU_LEN]); 4],
+    // (llid, sent_offset, total_len, payload)
+    slots: [(u8, u16, u16, [u8; MAX_DATA_PDU_LEN]); 4],
     head: usize,
     len: usize,
 }
@@ -279,10 +282,14 @@ struct PendingAclQueue {
 impl PendingAclQueue {
     const fn new() -> Self {
         Self {
-            slots: [(0, 0, [0u8; MAX_DATA_PDU_LEN]); 4],
+            slots: [(0, 0, 0, [0u8; MAX_DATA_PDU_LEN]); 4],
             head: 0,
             len: 0,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     fn push(&mut self, llid: u8, payload: &[u8]) -> bool {
@@ -291,22 +298,52 @@ impl PendingAclQueue {
         }
         let idx = (self.head + self.len) % self.slots.len();
         self.slots[idx].0 = llid;
-        self.slots[idx].1 = payload.len() as u16;
-        self.slots[idx].2[..payload.len()].copy_from_slice(payload);
+        self.slots[idx].1 = 0;
+        self.slots[idx].2 = payload.len() as u16;
+        self.slots[idx].3[..payload.len()].copy_from_slice(payload);
         self.len += 1;
         true
     }
 
-    fn front(&self) -> Option<(u8, &[u8])> {
+    /// Return `(llid, chunk, is_final)` for the next fragment of the front ACL packet.
+    fn front_chunk(&self, max_chunk: usize) -> Option<(u8, &[u8], bool)> {
         if self.len == 0 {
             return None;
         }
-        let (llid, plen, ref buf) = self.slots[self.head];
-        Some((llid, &buf[..usize::from(plen)]))
+        let (orig_llid, off, total, ref buf) = self.slots[self.head];
+        let off = usize::from(off);
+        let total = usize::from(total);
+        let end = (off + max_chunk.max(1)).min(total);
+        let llid = if off == 0 {
+            orig_llid
+        } else {
+            LLID_CONT_OR_EMPTY
+        };
+        Some((llid, &buf[off..end], end == total))
+    }
+
+    /// Advance the front slot by `consumed` bytes, popping and scrubbing when finished.
+    fn advance(&mut self, consumed: usize) {
+        if self.len == 0 {
+            return;
+        }
+        let slot = &mut self.slots[self.head];
+        slot.1 = slot.1.saturating_add(consumed as u16);
+        if slot.1 >= slot.2 {
+            scrub_bytes(&mut slot.3[..usize::from(slot.2)]);
+            slot.1 = 0;
+            slot.2 = 0;
+            self.head = (self.head + 1) % self.slots.len();
+            self.len -= 1;
+        }
     }
 
     fn pop(&mut self) {
         if self.len > 0 {
+            let slot = &mut self.slots[self.head];
+            scrub_bytes(&mut slot.3[..usize::from(slot.2)]);
+            slot.1 = 0;
+            slot.2 = 0;
             self.head = (self.head + 1) % self.slots.len();
             self.len -= 1;
         }
@@ -463,13 +500,15 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
         let mut pending_acl_tx = PendingAclQueue::new();
 
         loop {
-            // Flush any backpressured ACL TX packets once encryption is not paused.
+            // Flush any backpressured or segmented ACL TX packets once encryption is not paused.
             while !conn.is_encryption_paused() {
-                let Some((llid, payload)) = pending_acl_tx.front() else {
+                let max_tx = conn.eff_max_tx_octets();
+                let Some((llid, chunk, is_final)) = pending_acl_tx.front_chunk(max_tx) else {
                     break;
                 };
-                match conn.queue_acl_tx(llid, payload, sec) {
-                    Ok(()) => pending_acl_tx.pop(),
+                let chunk_len = chunk.len();
+                match conn.queue_acl_tx_chunk(llid, chunk, is_final, sec) {
+                    Ok(()) => pending_acl_tx.advance(chunk_len),
                     Err(BleError::TxQueueFull) => break,
                     Err(_) => {
                         // Unsendable or crypto failure: drop and return credit so host never leaks.
@@ -562,6 +601,38 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     .send(encode_encryption_change_v1(enc_status, CONN_HANDLE, 0x01))
                     .await;
             }
+            if let Some(kr_status) = conn.take_key_refresh() {
+                state
+                    .to_host
+                    .send(encode_encryption_key_refresh_complete(
+                        kr_status,
+                        CONN_HANDLE,
+                    ))
+                    .await;
+            }
+            if let Some((tx_oct, tx_time, rx_oct, rx_time)) = conn.take_data_length_change() {
+                state
+                    .to_host
+                    .send(encode_le_data_length_change(
+                        CONN_HANDLE,
+                        tx_oct,
+                        tx_time,
+                        rx_oct,
+                        rx_time,
+                    ))
+                    .await;
+            }
+            if let Some((tx_phy, rx_phy)) = conn.take_phy_update() {
+                state
+                    .to_host
+                    .send(encode_le_phy_update_complete(
+                        CONN_HANDLE,
+                        0x00,
+                        tx_phy,
+                        rx_phy,
+                    ))
+                    .await;
+            }
 
             // Reclaim ACL TX descriptors actually completed by RW-BLE hardware (`TXDONE == 1`).
             let completed = conn.reclaim_completed_acl_tx();
@@ -626,7 +697,10 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                         LLID_START
                     };
                     let payload = &body[4..4 + len];
-                    if conn.is_encryption_paused() || pending_acl_tx.front().is_some() {
+                    if conn.is_encryption_paused()
+                        || !pending_acl_tx.is_empty()
+                        || payload.len() > conn.eff_max_tx_octets()
+                    {
                         if !pending_acl_tx.push(llid, payload) {
                             state
                                 .to_host
@@ -634,7 +708,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                                 .await;
                         }
                     } else {
-                        match conn.queue_acl_tx(llid, payload, sec) {
+                        match conn.queue_acl_tx_chunk(llid, payload, true, sec) {
                             Ok(()) => {}
                             Err(BleError::TxQueueFull) => {
                                 if !pending_acl_tx.push(llid, payload) {
@@ -744,13 +818,15 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     ))
                     .await;
             }
-            // LE_Read_Local_Supported_Features (bit 0 = LE Encryption)
+            // LE_Read_Local_Supported_Features:
+            // Byte 0: bit 0 = LE Encryption (0x01), bit 5 = LE DLE (0x20).
+            // Byte 1: bit 0 = LE 2M PHY (0x01).
             0x2003 => {
                 state
                     .to_host
                     .send(encode_cmd_complete(
                         opcode,
-                        &[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        &[0x00, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
                     ))
                     .await;
             }
@@ -951,6 +1027,109 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     ))
                     .await;
             }
+            // LE_Set_Data_Length (handle(2), tx_octets(2), tx_time(2))
+            0x2022 if params.len() == 6 => {
+                let req_handle = u16::from_le_bytes([params[0], params[1]]);
+                let h = req_handle.to_le_bytes();
+                let status = if req_handle == CONN_HANDLE
+                    && let Some(c) = conn
+                {
+                    let tx_oct = u16::from_le_bytes([params[2], params[3]]);
+                    let tx_time = u16::from_le_bytes([params[4], params[5]]);
+                    if c.request_data_length(tx_oct, tx_time, sec).is_ok() {
+                        0x00
+                    } else {
+                        0x0C // Command Disallowed during encryption handshake
+                    }
+                } else {
+                    0x02 // Unknown Connection Identifier
+                };
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[status, h[0], h[1]]))
+                    .await;
+            }
+            // LE_Read_Suggested_Default_Data_Length
+            0x2023 => {
+                let oct = MAX_TX_DATA_OCTETS.to_le_bytes();
+                let t = MAX_DATA_TIME_US.to_le_bytes();
+                state
+                    .to_host
+                    .send(encode_cmd_complete(
+                        opcode,
+                        &[0x00, oct[0], oct[1], t[0], t[1]],
+                    ))
+                    .await;
+            }
+            // LE_Write_Suggested_Default_Data_Length
+            0x2024 if params.len() == 4 => {
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Read_Maximum_Data_Length (247 B TX / 247 B RX so +4B MIC fits 251 B air PDU)
+            0x202F => {
+                let oct = MAX_TX_DATA_OCTETS.to_le_bytes();
+                let t = MAX_DATA_TIME_US.to_le_bytes();
+                state
+                    .to_host
+                    .send(encode_cmd_complete(
+                        opcode,
+                        &[
+                            0x00, oct[0], oct[1], t[0], t[1], oct[0], oct[1], t[0], t[1],
+                        ],
+                    ))
+                    .await;
+            }
+            // LE_Read_PHY (handle(2))
+            0x2030 if params.len() == 2 => {
+                let req_handle = u16::from_le_bytes([params[0], params[1]]);
+                let h = req_handle.to_le_bytes();
+                if req_handle == CONN_HANDLE
+                    && let Some(c) = conn
+                {
+                    let (tx_phy, rx_phy) = c.current_phys();
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(
+                            opcode,
+                            &[0x00, h[0], h[1], tx_phy, rx_phy],
+                        ))
+                        .await;
+                } else {
+                    state
+                        .to_host
+                        .send(encode_cmd_complete(opcode, &[0x02, h[0], h[1], 1, 1]))
+                        .await;
+                }
+            }
+            // LE_Set_Default_PHY
+            0x2031 if params.len() == 3 => {
+                state
+                    .to_host
+                    .send(encode_cmd_complete(opcode, &[0x00]))
+                    .await;
+            }
+            // LE_Set_PHY (handle(2), all_phys(1), tx_phys(1), rx_phys(1), phy_options(2))
+            0x2032 if params.len() == 7 => {
+                let req_handle = u16::from_le_bytes([params[0], params[1]]);
+                if req_handle == CONN_HANDLE
+                    && let Some(c) = conn
+                {
+                    let all_phys = params[2];
+                    let tx_phys = if all_phys & 0x01 != 0 { 0x03 } else { params[3] };
+                    let rx_phys = if all_phys & 0x02 != 0 { 0x03 } else { params[4] };
+                    let st = if c.request_phy(tx_phys, rx_phys, sec).is_ok() {
+                        0x00
+                    } else {
+                        0x0C // Command Disallowed during encryption handshake
+                    };
+                    state.to_host.send(encode_cmd_status(opcode, st)).await;
+                } else {
+                    state.to_host.send(encode_cmd_status(opcode, 0x02)).await;
+                }
+            }
             _ => {
                 if is_async_hci_cmd(opcode) {
                     state.to_host.send(encode_cmd_status(opcode, 0x01)).await;
@@ -1046,6 +1225,49 @@ fn encode_le_ltk_request(handle: u16, rand: &[u8; 8], ediv: u16) -> HciFrame {
     f.data[5..13].copy_from_slice(rand);
     f.data[13..15].copy_from_slice(&ediv.to_le_bytes());
     f.len = 15;
+    f
+}
+
+fn encode_encryption_key_refresh_complete(status: u8, handle: u16) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    f.data[0] = 0x30; // Encryption Key Refresh Complete
+    f.data[1] = 3;
+    f.data[2] = status;
+    f.data[3..5].copy_from_slice(&handle.to_le_bytes());
+    f.len = 5;
+    f
+}
+
+fn encode_le_data_length_change(
+    handle: u16,
+    max_tx_octets: u16,
+    max_tx_time: u16,
+    max_rx_octets: u16,
+    max_rx_time: u16,
+) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    f.data[0] = 0x3E; // LE Meta Event
+    f.data[1] = 11;
+    f.data[2] = 0x07; // Subevent_Code: LE Data Length Change
+    f.data[3..5].copy_from_slice(&handle.to_le_bytes());
+    f.data[5..7].copy_from_slice(&max_tx_octets.to_le_bytes());
+    f.data[7..9].copy_from_slice(&max_tx_time.to_le_bytes());
+    f.data[9..11].copy_from_slice(&max_rx_octets.to_le_bytes());
+    f.data[11..13].copy_from_slice(&max_rx_time.to_le_bytes());
+    f.len = 13;
+    f
+}
+
+fn encode_le_phy_update_complete(handle: u16, status: u8, tx_phy: u8, rx_phy: u8) -> HciFrame {
+    let mut f = HciFrame::empty(PacketKind::Event);
+    f.data[0] = 0x3E; // LE Meta Event
+    f.data[1] = 6;
+    f.data[2] = 0x0C; // Subevent_Code: LE PHY Update Complete
+    f.data[3] = status;
+    f.data[4..6].copy_from_slice(&handle.to_le_bytes());
+    f.data[6] = tx_phy;
+    f.data[7] = rx_phy;
+    f.len = 8;
     f
 }
 
@@ -1187,5 +1409,37 @@ mod tests {
         );
         let enc_evt = encode_encryption_change_v1(0x00, CONN_HANDLE, 0x01);
         assert_eq!(enc_evt.as_slice(), &[0x08, 4, 0x00, 0x01, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn acl_queue_segments_and_ble5x_events_encode() {
+        let mut q = PendingAclQueue::new();
+        let payload = [0xA5u8; 60];
+        assert!(q.push(LLID_START, &payload));
+
+        let (llid1, c1, f1) = q.front_chunk(27).unwrap();
+        assert_eq!((llid1, c1.len(), f1), (LLID_START, 27, false));
+        q.advance(27);
+
+        let (llid2, c2, f2) = q.front_chunk(27).unwrap();
+        assert_eq!((llid2, c2.len(), f2), (LLID_CONT_OR_EMPTY, 27, false));
+        q.advance(27);
+
+        let (llid3, c3, f3) = q.front_chunk(27).unwrap();
+        assert_eq!((llid3, c3.len(), f3), (LLID_CONT_OR_EMPTY, 6, true));
+        q.advance(6);
+        assert!(q.is_empty());
+
+        let kr = encode_encryption_key_refresh_complete(0x00, 0x0001);
+        assert_eq!(kr.as_slice(), &[0x30, 3, 0x00, 0x01, 0x00]);
+
+        let dlc = encode_le_data_length_change(0x0001, 247, 2120, 251, 2120);
+        assert_eq!(
+            dlc.as_slice(),
+            &[0x3E, 11, 0x07, 0x01, 0x00, 247, 0, 0x48, 0x08, 251, 0, 0x48, 0x08]
+        );
+
+        let phy = encode_le_phy_update_complete(0x0001, 0x00, 2, 2);
+        assert_eq!(phy.as_slice(), &[0x3E, 6, 0x0C, 0x00, 0x01, 0x00, 2, 2]);
     }
 }
