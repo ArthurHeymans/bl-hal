@@ -43,7 +43,7 @@ const HE_SU: u32 = 5 << 11;
 
 /// DMA status captured before returning each descriptor to NXMAC.
 #[derive(Clone, Copy)]
-pub(crate) struct RxStatus(u32);
+pub(crate) struct RxStatus(pub(crate) u32);
 
 #[cfg(feature = "wifi-ht")]
 impl RxStatus {
@@ -1469,11 +1469,13 @@ impl<'d> Wifi<'d> {
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
         while mtime_now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, frmlen, rssi)) = self.poll_rx_raw(&mut rx_buf) {
-                if copied >= 36
-                    && (36..=1600).contains(&frmlen)
+                if copied == frmlen
+                    && copied >= 40
+                    && (40..=1600).contains(&frmlen)
                     && rx_buf[0] == 0x50
                     && rx_buf[4..10] == self.mac
-                    && let Some(ap) = parse_beacon_or_probe_resp(&rx_buf[..copied], channel, rssi)
+                    && let Some(ap) =
+                        parse_beacon_or_probe_resp(&rx_buf[..copied - 4], channel, rssi)
                 {
                     return Ok((tx_acked, Some(ap)));
                 }

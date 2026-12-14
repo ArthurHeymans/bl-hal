@@ -636,7 +636,12 @@ impl SoftAp {
         };
 
         match self.stations[idx].state {
-            StationState::WaitM2 { anonce, replay, .. } if rx_replay == replay => {
+            StationState::WaitM2 {
+                anonce,
+                replay,
+                retries,
+                ..
+            } if rx_replay <= replay && replay.saturating_sub(rx_replay) <= u64::from(retries) => {
                 // M2: Pairwise (0x0008) | MIC (0x0100), Ack (0x0080) == 0
                 if (key_info & 0x0188) != 0x0108 {
                     return SoftApEvent::None;
@@ -659,7 +664,12 @@ impl SoftAp {
                 };
                 SoftApEvent::TxMgmt(m3_len)
             }
-            StationState::WaitM4 { ptk, replay, .. } if rx_replay == replay => {
+            StationState::WaitM4 {
+                ptk,
+                replay,
+                retries,
+                ..
+            } if rx_replay <= replay && replay.saturating_sub(rx_replay) <= u64::from(retries) => {
                 // M4: Pairwise | MIC | Secure
                 if (key_info & 0x0388) != 0x0308 || !verify_eapol_key_mic(&ptk.kck, eapol) {
                     return SoftApEvent::None;

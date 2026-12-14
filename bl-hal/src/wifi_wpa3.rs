@@ -62,6 +62,7 @@ pub fn derive_pwe_hnp(passphrase: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Op
     mac_key[..6].copy_from_slice(mac_max);
     mac_key[6..12].copy_from_slice(mac_min);
 
+    let mut found: Option<AffinePoint> = None;
     for counter in 1u8..=40 {
         let mut h = <HmacSha256 as HmacMac>::new_from_slice(&mac_key).expect("HMAC key");
         h.update(passphrase);
@@ -84,12 +85,12 @@ pub fn derive_pwe_hnp(passphrase: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Op
         sec1[1..33].copy_from_slice(&pwd_value);
         if let Ok(ep) = EncodedPoint::from_bytes(sec1) {
             let ct_pt = AffinePoint::from_encoded_point(&ep);
-            if bool::from(ct_pt.is_some()) {
-                return Some(ct_pt.unwrap());
+            if bool::from(ct_pt.is_some()) && found.is_none() {
+                found = Some(ct_pt.unwrap());
             }
         }
     }
-    None
+    found
 }
 
 /// Wire representation of a Group 19 SAE Commit message (98 bytes).
@@ -404,9 +405,11 @@ impl IgtkSession {
         {
             return None;
         }
-        // IEEE 802.11-2020 §12.5.4.2 AAD: masked FC (2B) || A1 (6B) || A2 (6B) || A3 (6B)
+        // IEEE 802.11-2020 §12.5.4.2 AAD: masked FC (2B) || A1 (6B) || A2 (6B) || A3 (6B).
+        // Only Retry (bit 11), PwrMgt (bit 12), and MoreData (bit 13) in FC byte 1 are masked;
+        // FC byte 0 (including management subtype) is preserved verbatim.
         let mut aad = [0u8; 20];
-        aad[0] = mgmt_frame_with_mmie[0] & 0x8F;
+        aad[0] = mgmt_frame_with_mmie[0];
         aad[1] = mgmt_frame_with_mmie[1] & 0xC7;
         aad[2..20].copy_from_slice(&mgmt_frame_with_mmie[4..22]);
 
@@ -547,6 +550,12 @@ mod tests {
         frame[mmie + 4..mmie + 10].copy_from_slice(&[2, 0, 0, 0, 0, 0]); // ipn = 2
         let mic = IgtkSession::compute_bip_mic(&igtk.key, &frame).expect("BIP MIC");
         frame[mmie + 10..mmie + 18].copy_from_slice(&mic);
+
+        // Changing management subtype (0xC0 Deauth -> 0xA0 Disassoc) must change the BIP MIC.
+        let mut disassoc = frame;
+        disassoc[0] = 0xA0;
+        let disassoc_mic = IgtkSession::compute_bip_mic(&igtk.key, &disassoc).expect("disassoc MIC");
+        assert_ne!(mic, disassoc_mic);
 
         assert!(igtk.verify_mmie(&frame));
         assert_eq!(igtk.ipn, 2);

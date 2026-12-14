@@ -292,13 +292,14 @@ impl CcmpSession {
         ]
     }
 
-    /// Build the CCMP Additional Authentication Data (AAD, 22 bytes for non-QoS or 24 bytes for
-    /// QoS 3-address Data frames, per IEEE 802.11-2012 §11.4.3.3.3).
-    fn build_aad(hdr: &[u8], is_qos: bool) -> ([u8; 24], usize) {
+    /// Build the CCMP Additional Authentication Data (AAD, 22 bytes for non-QoS / Management or
+    /// 24 bytes for QoS 3-address Data frames, per IEEE 802.11-2020 §12.5.3.3.3).
+    fn build_aad(hdr: &[u8], is_mgmt: bool, is_qos: bool) -> ([u8; 24], usize) {
         let mut aad = [0u8; 24];
-        // Mask Frame Control: zero subtype bits 6:4 (for Data), zero Retry/PwrMgt/MoreData, set Protected=1.
-        aad[0] = hdr[0] & 0x8F;
-        aad[1] = (hdr[1] & 0xC7) | 0x40;
+        // Mask Frame Control: zero subtype bits 6:4 only for Data frames (Management frames retain
+        // subtype); zero Retry/PwrMgt/MoreData, set Protected=1, and clear Order for QoS Data.
+        aad[0] = if is_mgmt { hdr[0] } else { hdr[0] & 0x8F };
+        aad[1] = (hdr[1] & if is_qos { 0x47 } else { 0xC7 }) | 0x40;
         // A1, A2, A3
         aad[2..20].copy_from_slice(&hdr[4..22]);
         // Sequence Control: keep fragment number (bits 3:0), zero sequence number (bits 15:4)
@@ -325,7 +326,8 @@ impl CcmpSession {
         hw_aes: Option<&mut crate::crypto::Aes<'_>>,
         write_payload: impl FnOnce(&mut [u8]),
     ) -> Option<usize> {
-        let is_qos = (hdr[0] & 0x80) != 0;
+        let is_mgmt = (hdr[0] & 0x0C) == 0x00;
+        let is_qos = (hdr[0] & 0x0C) == 0x08 && (hdr[0] & 0x80) != 0;
         let hdr_len = if is_qos { 26 } else { 24 };
         if hdr.len() != hdr_len {
             return None;
@@ -365,9 +367,15 @@ impl CcmpSession {
             #[cfg(feature = "wifi-ht")]
             Pairwise::Nxmac => return Some(payload_end), // DMA adds the MIC
         };
-        let priority = if is_qos { hdr[24] & 0x0F } else { 0 };
+        let priority = if is_mgmt {
+            0x10
+        } else if is_qos {
+            hdr[24] & 0x0F
+        } else {
+            0
+        };
         let nonce = Self::build_nonce(priority, &out[10..16], pn);
-        let (aad, aad_len) = Self::build_aad(&out[..hdr_len], is_qos);
+        let (aad, aad_len) = Self::build_aad(&out[..hdr_len], is_mgmt, is_qos);
 
         if let Some(aes) = hw_aes {
             let tag = aes
@@ -405,7 +413,9 @@ impl CcmpSession {
         #[cfg(feature = "wifi-ht")] status: crate::wifi::RxStatus,
         hw_aes: Option<&mut crate::crypto::Aes<'_>>,
     ) -> Option<(&'a [u8], RxPn)> {
-        let is_qos = hdr.first()? & 0x80 != 0;
+        let fc0 = *hdr.first()?;
+        let is_mgmt = (fc0 & 0x0C) == 0x00;
+        let is_qos = (fc0 & 0x0C) == 0x08 && (fc0 & 0x80) != 0;
         if hdr.len() != (if is_qos { 26 } else { 24 }) {
             return None;
         }
@@ -454,9 +464,15 @@ impl CcmpSession {
             Pairwise::Host(key) => key,
             Pairwise::Nxmac => return status.pairwise_ccmp().then_some((payload, packet)),
         };
-        let priority = if is_qos { hdr[24] & 0x0F } else { 0 };
+        let priority = if is_mgmt {
+            0x10
+        } else if is_qos {
+            hdr[24] & 0x0F
+        } else {
+            0
+        };
         let nonce = Self::build_nonce(priority, &hdr[10..16], pn);
-        let (aad, aad_len) = Self::build_aad(hdr, is_qos);
+        let (aad, aad_len) = Self::build_aad(hdr, is_mgmt, is_qos);
         if let Some(aes) = hw_aes {
             if !aes
                 .ccm_decrypt_128(&key, &nonce, &aad[..aad_len], payload, tag)
@@ -494,5 +510,60 @@ impl CcmpSession {
         }
         *last = packet.pn;
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pmf_unicast_deauth_ccmp_roundtrip_preserves_mgmt_subtype() {
+        let tk = [0x42u8; 16];
+        let mut tx = CcmpSession::new(Pairwise::Host(tk), None);
+        let mut rx = CcmpSession::new(Pairwise::Host(tk), None);
+
+        // 24-byte 802.11 Deauthentication header (0xC0 has bit 7 set as mgmt subtype, not QoS).
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0xC0;
+        hdr[4..10].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        hdr[10..16].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        hdr[16..22].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+
+        let mut mpdu = [0u8; 64];
+        let total = tx
+            .encrypt_data_mpdu(&hdr, 2, &mut mpdu, None, |p| {
+                p.copy_from_slice(&3u16.to_le_bytes());
+            })
+            .expect("encrypt protected deauth");
+        assert_eq!(total, 24 + 8 + 2 + 8);
+
+        // Flipping mgmt subtype (0xC0 -> 0xA0) must fail AAD authentication.
+        let mut tampered = mpdu;
+        tampered[0] = 0xA0;
+        let (t_hdr, t_body) = tampered[..total].split_at_mut(24);
+        assert!(
+            rx.decrypt_data_mpdu(
+                t_hdr,
+                t_body,
+                #[cfg(feature = "wifi-ht")]
+                crate::wifi::RxStatus(0),
+                None,
+            )
+            .is_none()
+        );
+
+        let (r_hdr, r_body) = mpdu[..total].split_at_mut(24);
+        let (pt, pn) = rx
+            .decrypt_data_mpdu(
+                r_hdr,
+                r_body,
+                #[cfg(feature = "wifi-ht")]
+                crate::wifi::RxStatus(0),
+                None,
+            )
+            .expect("decrypt protected deauth");
+        assert_eq!(pt, &3u16.to_le_bytes());
+        assert!(rx.release(pn).is_some());
     }
 }
