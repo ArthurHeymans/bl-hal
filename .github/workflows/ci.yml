@@ -39,7 +39,7 @@ jobs:
 
       - name: Build and clippy examples
         run: |
-          for ex in bl618-ble-demo bl618-ble-trouble bl618-embassy bl618-selftest bl618-usb-cdc bl618-usb-boot; do
+          for ex in bl618-ble-demo bl618-ble-trouble bl618-embassy bl618-selftest bl618-usb-cdc bl618-usb-boot bl618-wifi-ble-coex; do
             (cd "bl-hal/examples/$ex" && cargo clippy --release -- -D warnings && cargo build --release)
           done
 

@@ -13,6 +13,7 @@ exclude = [
     "bl-hal/examples/bl618-selftest",
     "bl-hal/examples/bl618-usb-cdc",
     "bl-hal/examples/bl618-usb-boot",
+    "bl-hal/examples/bl618-wifi-ble-coex",
     "tools/bl-usb-load",
 ]
 

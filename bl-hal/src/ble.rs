@@ -284,6 +284,21 @@ impl From<RfError> for BleError {
     }
 }
 
+/// Reserve the 32 KiB BLE Exchange Memory window (`EM_32K`, shrinking Wi-Fi WRAM from
+/// 160 KiB to 128 KiB) before initializing [`crate::wifi::Wifi`] in concurrent Wi-Fi + BLE mode.
+///
+/// Must be called before `Wifi::new()` if you intend to initialize Wi-Fi before [`Ble::new()`].
+/// (Initializing `Ble::new()` before `Wifi::new()` reserves `EM_32K` automatically.)
+pub fn reserve_exchange_memory() {
+    critical_section::with(|_| {
+        if pac::GLB.sram_cfg3().read().em_sel() == ExchangeMemory::EM_0K {
+            pac::GLB
+                .sram_cfg3()
+                .modify(|w| w.set_em_sel(ExchangeMemory::EM_32K));
+        }
+    });
+}
+
 /// Pure-Rust BL616/BL618 BLE 5.x baseband controller.
 pub struct Ble<'d> {
     _peri: PhantomData<Peri<'d, BLE>>,
@@ -1092,7 +1107,9 @@ impl Drop for Ble<'_> {
         pac::BLE.dm_int_ack1().write_value(0xFFFF_FFFF);
         pac::BLE.ble_int_ack0().write_value(0xFFFF_FFFF);
         pac::BLE.ble_coex_if_cntl0().write_value(0);
-        rf::restore_bz_modem_defaults();
+        if !rf::m154_active() {
+            rf::restore_bz_modem_defaults();
+        }
     }
 }
 

@@ -911,6 +911,14 @@ impl<'d> Wifi<'d> {
         // 4. Wi-Fi PHY + AGC microcode init (after NXMAC reset, matching macsw startup order).
         phy_init();
 
+        // Preserve RW-BLE BZ modem tuning and balanced PTA weights if BLE was initialized first.
+        if rf::ble_active() {
+            rf::apply_ble_modem_tuning();
+            rf::mmio_write(0x24B0_0400, 0x0000_0048);
+            rf::mmio_write(0x24B0_0404, 0x0024_6637);
+            rf::mmio_write(0x24B0_0400, 0x0000_0049);
+        }
+
         let default_mac = [0x02, 0xB1, 0x61, 0x60, 0x00, 0x01];
         let mut wifi = Self {
             _peri: peri,
@@ -1176,6 +1184,9 @@ impl<'d> Wifi<'d> {
         self.rx1.drain();
         self.rx2.drain();
         phy_hw_set_channel_20m(freq_mhz);
+        if rf::ble_active() {
+            rf::apply_ble_modem_tuning();
+        }
         machw_set_state(3)?; // ACTIVE
         self.channel = ch;
         Ok(())

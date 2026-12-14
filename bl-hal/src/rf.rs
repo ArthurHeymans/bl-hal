@@ -151,9 +151,17 @@ fn apply_coex_policy(clients: u8) {
             mmio_write(0x2492_0004, 0x5000_0013);
         }
         _ => {
+            // Concurrent Wi-Fi + BLE/M154 PTA arbitration (`hal_machw_coex_pta_switch(2)`):
+            // release BT/BLE/M154 resets, enable PTA grant for both radios (`0x5000_0013` / `0x02`),
+            // and lower NXMAC default PTI weight (`0x0024_6637`) if Wi-Fi is already clocked/unreset.
             mmio_rmw(0x2000_0540, !0x0000_0F00, 0);
-            mmio_write(0x2492_0028, 0x0000_000A);
-            mmio_write(0x2492_0004, 0x5010_001F);
+            mmio_write(0x2492_0028, 0x0000_0002);
+            mmio_write(0x2492_0004, 0x5000_0013);
+            if (mmio_read(0x2000_0588) & 0x10) != 0 && (mmio_read(0x2000_0540) & 0x10) == 0 {
+                mmio_write(0x24B0_0400, 0x0000_0048);
+                mmio_write(0x24B0_0404, 0x0024_6637);
+                mmio_write(0x24B0_0400, 0x0000_0049);
+            }
         }
     }
 }
@@ -168,9 +176,17 @@ pub(crate) fn m154_active() -> bool {
     ACTIVE_CLIENTS.load(Ordering::Acquire) & CLIENT_M154 != 0
 }
 
+/// Return whether BLE currently holds a [`RadioLease`].
+pub(crate) fn ble_active() -> bool {
+    ACTIVE_CLIENTS.load(Ordering::Acquire) & CLIENT_BLE != 0
+}
+
 /// Apply the BZ/PHY modem register tuning required by the RW-BLE baseband (`rf_reset`).
 pub(crate) fn apply_ble_modem_tuning() {
     critical_section::with(|_| {
+        // Ensure RF_BASE + 0x02C bit 5 (pulsed by Wi-Fi modem_init_core) is cleared so the
+        // BZ/BLE RF path is not held off when Wi-Fi initializes after BLE.
+        mmio_rmw(0x2000_102C, 0xFFFF_FFDF, 0x0000_0000);
         mmio_rmw(0x2000_1220, 0xF3FF_FFFF, 0x0000_0000);
         mmio_write(0x2000_2C84, 0x1208_102B);
         mmio_rmw(0x2000_288C, 0xFF80_3FFF, 0x0001_4000);
