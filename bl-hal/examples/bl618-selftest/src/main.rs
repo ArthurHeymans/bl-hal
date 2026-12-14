@@ -435,32 +435,29 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let alarm_dt = rtc.now_ticks().saturating_sub(a0);
 
         let s0 = rtc.now_ticks();
-        let (wb, pds_res) = match bl_hal::pm::sleep_pds1(
+        let (wb, pds_ev) = bl_hal::pm::sleep_pds1(
             wb,
             bl_hal::pm::PdsWakeup::Timed {
                 ticks: bl_hal::pm::PdsTicks::from_ms(50).unwrap(),
-                extra: bl_hal::pm::WakeupSources::NONE,
+                extra: None,
             },
             Irqs,
-        ) {
-            Ok((wb_cold, ev)) => (wb_cold, Ok(ev)),
-            Err((wb_cold, e)) => (wb_cold, Err(e)),
-        };
+        );
         let pds_dt = rtc.now_ticks().saturating_sub(s0);
 
         let pm_pass = scratch_ok
             && alarm_stat != 0
             && (800..=3200).contains(&alarm_dt)
-            && matches!(pds_res, Ok(ev) if ev.pds_timer())
+            && pds_ev.pds_timer()
             && (800..=3200).contains(&pds_dt);
         line.clear();
         let _ = writeln!(
             line,
-            "[1l] PM (scratch={} alarm_dt={} stat=0x{:x} pds1={:?} pds_dt={}): {}\r",
+            "[1l] PM (scratch={} alarm_dt={} stat=0x{:x} pds1=0x{:x} pds_dt={}): {}\r",
             scratch_ok,
             alarm_dt,
             alarm_stat,
-            pds_res.map(|e| e.raw()),
+            pds_ev.raw(),
             pds_dt,
             if pm_pass { "PASS" } else { "FAIL" }
         );

@@ -277,6 +277,11 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
         }
     }
 
+    /// Recover the owned [`Ble`], [`Trng`], and [`Aes`] handles (e.g. for `Wb` reunion / PDS1).
+    pub fn into_parts(self) -> (Ble<'d>, Trng<'d>, Aes<'d>) {
+        (self.ble, self.sec.trng, self.sec.aes)
+    }
+
     /// Run the HCI command dispatcher, advertising/scanning scheduler, and connection loop forever.
     pub async fn run(&mut self) -> ! {
         let mut next_adv = Instant::now();
@@ -798,14 +803,14 @@ impl<'a, 'd> BleHciRunner<'a, 'd> {
                 }
             }
             // LE_Read_Supported_States (Core Spec Vol 4, Part E, §7.8.27):
-            // Byte 0 (0x97): bits 0..2 (non-conn/scannable/connectable adv), bit 4 (passive scan),
-            // bit 7 (peripheral connection). Byte 1 (0x07): bits 8..10 (adv + passive scan combos).
+            // Byte 0 (0x95): bit 0 (non-conn adv), bit 2 (connectable adv), bit 4 (passive scan),
+            // bit 7 (peripheral connection). Byte 1 (0x05): bits 8, 10 (non-conn/conn adv + passive scan).
             0x201C => {
                 state
                     .to_host
                     .send(encode_cmd_complete(
                         opcode,
-                        &[0x00, 0x97, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        &[0x00, 0x95, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
                     ))
                     .await;
             }

@@ -186,34 +186,41 @@ impl Sha256<'_> {
         });
     }
 
-    /// Compute a one-shot 20-byte SHA-1 digest using `SEC_ENG` SHA0 (`SHA_MODE_SHA1 = 2`).
-    pub fn digest_sha1(&mut self, data: &[u8]) -> Result<[u8; 20], Error> {
-        self.reset_mode(2);
-        self.update(data)?;
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        let mut pad = [0u8; 64];
-        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-        pad[self.buf_len] = 0x80;
-        if self.buf_len >= 56 {
-            self.feed_block(&pad)?;
-            pad = [0u8; 64];
-        }
-        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        self.feed_block(&pad)?;
-
-        let regs = pac::SEC_ENG;
-        let mut out = [0u8; 20];
-        for i in 0..5 {
-            let w = regs.se_sha_0_hash_l(i).read();
-            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        regs.se_sha_0_ctrl().modify(|w| w.set_en(false));
+    fn cleanup_sha(&mut self) {
+        pac::SEC_ENG.se_sha_0_ctrl().modify(|w| w.set_en(false));
         scrub_uncached(SHA_BLK.0.get().cast::<u8>(), 64);
         self.mode = 0;
         self.buf_len = 0;
         self.total_bytes = 0;
         self.fed = false;
-        Ok(out)
+    }
+
+    /// Compute a one-shot 20-byte SHA-1 digest using `SEC_ENG` SHA0 (`SHA_MODE_SHA1 = 2`).
+    pub fn digest_sha1(&mut self, data: &[u8]) -> Result<[u8; 20], Error> {
+        self.reset_mode(2);
+        let res = (|| {
+            self.update(data)?;
+            let bit_len = self.total_bytes.wrapping_mul(8);
+            let mut pad = [0u8; 64];
+            pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+            pad[self.buf_len] = 0x80;
+            if self.buf_len >= 56 {
+                self.feed_block(&pad)?;
+                pad = [0u8; 64];
+            }
+            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            self.feed_block(&pad)?;
+
+            let regs = pac::SEC_ENG;
+            let mut out = [0u8; 20];
+            for i in 0..5 {
+                let w = regs.se_sha_0_hash_l(i).read();
+                out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            Ok(out)
+        })();
+        self.cleanup_sha();
+        res
     }
 
     /// Compute HMAC-SHA1 using `SEC_ENG` hardware SHA-1.
@@ -323,31 +330,29 @@ impl Sha256<'_> {
 
     /// Finalize padding and return the 32-byte SHA-256 digest.
     pub fn finish(&mut self) -> Result<[u8; 32], Error> {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        let mut pad = [0u8; 64];
-        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-        pad[self.buf_len] = 0x80;
+        let res = (|| {
+            let bit_len = self.total_bytes.wrapping_mul(8);
+            let mut pad = [0u8; 64];
+            pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+            pad[self.buf_len] = 0x80;
 
-        if self.buf_len >= 56 {
+            if self.buf_len >= 56 {
+                self.feed_block(&pad)?;
+                pad = [0u8; 64];
+            }
+            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
             self.feed_block(&pad)?;
-            pad = [0u8; 64];
-        }
-        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        self.feed_block(&pad)?;
 
-        let regs = pac::SEC_ENG;
-        let mut out = [0u8; 32];
-        for i in 0..8 {
-            let w = regs.se_sha_0_hash_l(i).read();
-            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        regs.se_sha_0_ctrl().modify(|w| w.set_en(false));
-        scrub_uncached(SHA_BLK.0.get().cast::<u8>(), 64);
-        self.mode = 0;
-        self.buf_len = 0;
-        self.total_bytes = 0;
-        self.fed = false;
-        Ok(out)
+            let regs = pac::SEC_ENG;
+            let mut out = [0u8; 32];
+            for i in 0..8 {
+                let w = regs.se_sha_0_hash_l(i).read();
+                out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            Ok(out)
+        })();
+        self.cleanup_sha();
+        res
     }
 
     /// One-shot hardware SHA-256 digest.

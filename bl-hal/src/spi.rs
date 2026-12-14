@@ -353,19 +353,22 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 w.set_dma_rx_en(true);
             });
             let _guard = SpiDmaGuard { regs };
-            let len = words.len();
-            let rx_fut = unsafe {
-                rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), words)
-            };
-            let tx_fut = unsafe {
-                tx_dma.write_repeat_to_periph(
-                    T::tx_dma_request(),
-                    regs.fifo_wdata().as_ptr(),
-                    0xFFu8,
-                    len,
-                )
-            };
-            try_join_dma(rx_fut, tx_fut).await?;
+            // Schedule matched STAGE_BYTES chunks (RX armed first) so TX never outruns RX staging.
+            for chunk in words.chunks_mut(dma::STAGE_BYTES) {
+                let len = chunk.len();
+                let rx_fut = unsafe {
+                    rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), chunk)
+                };
+                let tx_fut = unsafe {
+                    tx_dma.write_repeat_to_periph(
+                        T::tx_dma_request(),
+                        regs.fifo_wdata().as_ptr(),
+                        0xFFu8,
+                        len,
+                    )
+                };
+                try_join_dma(rx_fut, tx_fut).await?;
+            }
             return Self::wait_bus_idle_async(regs).await;
         }
         self.run_transfer_async(words.len(), |_| 0xFF, |i, b| words[i] = b)
@@ -386,17 +389,19 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 w.set_dma_rx_en(true);
             });
             let _guard = SpiDmaGuard { regs };
-            let rx_fut = unsafe {
-                rx_dma.read_discard_from_periph::<u8>(
-                    T::rx_dma_request(),
-                    regs.fifo_rdata().as_ptr(),
-                    words.len(),
-                )
-            };
-            let tx_fut = unsafe {
-                tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), words)
-            };
-            try_join_dma(rx_fut, tx_fut).await?;
+            for chunk in words.chunks(dma::STAGE_BYTES) {
+                let rx_fut = unsafe {
+                    rx_dma.read_discard_from_periph::<u8>(
+                        T::rx_dma_request(),
+                        regs.fifo_rdata().as_ptr(),
+                        chunk.len(),
+                    )
+                };
+                let tx_fut = unsafe {
+                    tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), chunk)
+                };
+                try_join_dma(rx_fut, tx_fut).await?;
+            }
             return Self::wait_bus_idle_async(regs).await;
         }
         self.run_transfer_async(words.len(), |i| words[i], |_, _| {})
@@ -419,13 +424,26 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 w.set_dma_rx_en(true);
             });
             let _guard = SpiDmaGuard { regs };
-            let rx_fut = unsafe {
-                rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), read)
-            };
-            let tx_fut = unsafe {
-                tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), write)
-            };
-            try_join_dma(rx_fut, tx_fut).await?;
+            for (r_chunk, w_chunk) in read
+                .chunks_mut(dma::STAGE_BYTES)
+                .zip(write.chunks(dma::STAGE_BYTES))
+            {
+                let rx_fut = unsafe {
+                    rx_dma.read_from_periph(
+                        T::rx_dma_request(),
+                        regs.fifo_rdata().as_ptr(),
+                        r_chunk,
+                    )
+                };
+                let tx_fut = unsafe {
+                    tx_dma.write_to_periph(
+                        T::tx_dma_request(),
+                        regs.fifo_wdata().as_ptr(),
+                        w_chunk,
+                    )
+                };
+                try_join_dma(rx_fut, tx_fut).await?;
+            }
             return Self::wait_bus_idle_async(regs).await;
         }
         let len = read.len().max(write.len());

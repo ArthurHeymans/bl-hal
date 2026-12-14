@@ -426,9 +426,13 @@ impl<'d, S: WdtInactive> Watchdog<'d, S> {
         compare: u16,
         _irq: impl Binding<TIMER0_WDT, WdtInterruptHandler>,
     ) -> Watchdog<'d, wdt_state::Interrupt> {
-        WDT_FIRED.store(false, Ordering::Release);
-        crate::rt::enable_irq(TIMER0_WDT::IRQ);
-        Self::configure_and_start(clock, divider, compare, false);
+        critical_section::with(|_| {
+            Self::configure_and_start(clock, divider, compare, false);
+            Self::unlock();
+            pac::TIMER0.wicr().write(|w| w.set_wiclr(true));
+            WDT_FIRED.store(false, Ordering::Release);
+            crate::rt::enable_irq(TIMER0_WDT::IRQ);
+        });
         Watchdog {
             _marker: PhantomData,
             _state: PhantomData,
@@ -485,8 +489,8 @@ impl Watchdog<'_, wdt_state::Interrupt> {
         critical_section::with(|_| {
             Self::unlock();
             pac::TIMER0.wicr().write(|w| w.set_wiclr(true));
+            WDT_FIRED.store(false, Ordering::Release);
         });
-        WDT_FIRED.store(false, Ordering::Release);
     }
 
     /// Asynchronously wait for the watchdog match interrupt (`TIMER0_WDT`).

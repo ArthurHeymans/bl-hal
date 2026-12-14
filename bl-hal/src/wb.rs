@@ -59,9 +59,11 @@ pub mod state {
     pub(crate) trait SealedState {}
 
     /// RF front-end is uncalibrated (after boot or `PDS1` `WB` power-down).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Cold;
     /// 40 MHz RF front-end and VCO LO calibration have completed.
-    pub struct Ready;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Ready(pub(crate) crate::rf::CalSummary);
 
     impl SealedState for Cold {}
     impl SealedState for Ready {}
@@ -82,14 +84,13 @@ pub enum CoexError {
 /// Owned handle to the BL616/BL618 2.4 GHz wireless block (`WB`).
 pub struct Wb<L: EmLayout = layout::Em0, S: WbState = state::Cold> {
     peri: Peri<'static, WB>,
-    cal: Option<CalSummary>,
+    state: S,
     _layout: PhantomData<L>,
-    _state: PhantomData<S>,
 }
 
-impl<L: EmLayout, S: WbState> core::fmt::Debug for Wb<L, S> {
+impl<L: EmLayout, S: WbState + core::fmt::Debug> core::fmt::Debug for Wb<L, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Wb").field("cal", &self.cal).finish()
+        f.debug_struct("Wb").field("state", &self.state).finish()
     }
 }
 
@@ -98,9 +99,8 @@ impl Wb<layout::Em0, state::Cold> {
     pub fn new(peri: Peri<'static, WB>) -> Self {
         Self {
             peri,
-            cal: None,
+            state: state::Cold,
             _layout: PhantomData,
-            _state: PhantomData,
         }
     }
 }
@@ -115,9 +115,8 @@ impl<S: WbState> Wb<layout::Em0, S> {
         });
         Wb {
             peri: self.peri,
-            cal: self.cal,
+            state: self.state,
             _layout: PhantomData,
-            _state: PhantomData,
         }
     }
 }
@@ -132,9 +131,8 @@ impl<S: WbState> Wb<layout::Em32, S> {
         });
         Wb {
             peri: self.peri,
-            cal: self.cal,
+            state: self.state,
             _layout: PhantomData,
-            _state: PhantomData,
         }
     }
 }
@@ -143,9 +141,8 @@ impl<L: EmLayout, S: WbState> Wb<L, S> {
     pub(crate) fn into_cold(self) -> Wb<L, state::Cold> {
         Wb {
             peri: self.peri,
-            cal: None,
+            state: state::Cold,
             _layout: PhantomData,
-            _state: PhantomData,
         }
     }
 }
@@ -160,9 +157,8 @@ impl<L: EmLayout> Wb<L, state::Cold> {
         match rf::init_40mhz(pkg) {
             Ok(cal) => Ok(Wb {
                 peri: self.peri,
-                cal: Some(cal),
+                state: state::Ready(cal),
                 _layout: PhantomData,
-                _state: PhantomData,
             }),
             Err(err) => Err((self, err)),
         }
@@ -176,7 +172,7 @@ impl<L: EmLayout> Wb<L, state::Ready> {
     /// Calibration summary from the most recent RF bring-up.
     #[inline]
     pub fn cal_summary(&self) -> CalSummary {
-        self.cal.expect("Ready Wb always holds CalSummary")
+        self.state.0
     }
 
     /// Start Wi-Fi in standalone mode (full Wi-Fi PTA priority).
@@ -275,10 +271,23 @@ pub struct WifiReunion<L: EmLayout> {
     wb: Wb<L, state::Ready>,
 }
 
+fn quiesce_wifi_hw() {
+    // Assert and release Wi-Fi hardware reset (GLB_SWRST_CFG0 bit 4) after Drop so NXMAC
+    // cannot have an in-flight DMA/TX transaction when switching profiles or entering PDS1.
+    critical_section::with(|_| {
+        rf::mmio_rmw(0x2000_0540, !0x10, 0x10);
+    });
+    rf::delay_us(2);
+    critical_section::with(|_| {
+        rf::mmio_rmw(0x2000_0540, !0x10, 0x00);
+    });
+}
+
 impl<L: EmLayout> WifiReunion<L> {
-    /// Drop `wifi` and recover the idle [`Wb`] wireless domain.
+    /// Drop `wifi`, reset Wi-Fi hardware to quiescent state, and recover idle [`Wb`].
     pub fn rejoin(self, wifi: Wifi<'static>) -> Wb<L, state::Ready> {
         drop(wifi);
+        quiesce_wifi_hw();
         self.wb
     }
 }
@@ -315,10 +324,11 @@ pub struct WifiBleReunion {
 }
 
 impl WifiBleReunion {
-    /// Drop both `wifi` and `ble` and recover the idle [`Wb`] wireless domain.
+    /// Drop both `wifi` and `ble`, reset Wi-Fi hardware, and recover idle [`Wb`].
     pub fn rejoin(self, wifi: Wifi<'static>, ble: Ble<'static>) -> Wb<layout::Em32, state::Ready> {
         drop(ble);
         drop(wifi);
+        quiesce_wifi_hw();
         self.wb
     }
 }
@@ -329,7 +339,7 @@ pub struct WifiM154Reunion<L: EmLayout> {
 }
 
 impl<L: EmLayout> WifiM154Reunion<L> {
-    /// Drop both `wifi` and `radio` and recover the idle [`Wb`] wireless domain.
+    /// Drop both `wifi` and `radio`, reset Wi-Fi hardware, and recover idle [`Wb`].
     pub fn rejoin<M: crate::mode::Mode>(
         self,
         wifi: Wifi<'static>,
@@ -337,6 +347,7 @@ impl<L: EmLayout> WifiM154Reunion<L> {
     ) -> Wb<L, state::Ready> {
         drop(radio);
         drop(wifi);
+        quiesce_wifi_hw();
         self.wb
     }
 }

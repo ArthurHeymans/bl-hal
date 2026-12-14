@@ -17,7 +17,8 @@ use crate::{Peri, PeripheralType};
 const NUM_CHANNELS: usize = 4;
 const MAX_TRANSFER_WORDS: usize = 4095;
 const MEMCPY_TIMEOUT_SPINS: u32 = 4_000_000;
-const STAGE_BYTES: usize = 256;
+/// Size in bytes of each DMA channel's private uncached staging buffer.
+pub(crate) const STAGE_BYTES: usize = 256;
 
 /// Map a BL616/BL618 cached OCRAM/WRAM address (`0x6xxx_xxxx`) to its uncached alias (`0x2xxx_xxxx`).
 #[inline]
@@ -43,63 +44,6 @@ static STAGE_BUFS: [StageBuf; NUM_CHANNELS] = [
     StageBuf(UnsafeCell::new([0; STAGE_BYTES])),
     StageBuf(UnsafeCell::new([0; STAGE_BYTES])),
 ];
-
-/// 32-byte-aligned, cache-line-isolated buffer for zero-copy DMA transfers.
-///
-/// All CPU reads and writes go through the BL616 uncached RAM alias (`0x2xxx_xxxx`)
-/// so transfers remain coherent when the E907 D-cache is enabled.
-#[repr(align(32))]
-pub struct DmaBuffer<T: Word, const N: usize> {
-    data: UnsafeCell<[T; N]>,
-}
-
-impl<T: Word, const N: usize> DmaBuffer<T, N> {
-    /// Create a new DMA buffer initialized with `init`.
-    pub const fn new(init: [T; N]) -> Self {
-        Self {
-            data: UnsafeCell::new(init),
-        }
-    }
-
-    /// Number of elements in this buffer.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        N
-    }
-
-    /// Returns `true` if `N == 0`.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        N == 0
-    }
-
-    /// Write `src` into this buffer via the uncached alias.
-    ///
-    /// Panics if `src.len() > N`.
-    pub fn write_from_slice(&mut self, src: &[T]) {
-        assert!(src.len() <= N);
-        let dst = uncached_addr(self.data.get().cast::<T>());
-        for (i, &v) in src.iter().enumerate() {
-            unsafe { dst.add(i).write_volatile(v) };
-        }
-    }
-
-    /// Read from this buffer into `dst` via the uncached alias.
-    ///
-    /// Panics if `dst.len() > N`.
-    pub fn read_to_slice(&self, dst: &mut [T]) {
-        assert!(dst.len() <= N);
-        let src = uncached_addr(self.data.get().cast::<T>());
-        for (i, slot) in dst.iter_mut().enumerate() {
-            *slot = unsafe { src.add(i).read_volatile() };
-        }
-    }
-
-    #[inline]
-    fn dma_ptr(&self) -> u32 {
-        uncached_addr(self.data.get().cast::<T>()) as u32
-    }
-}
 
 /// Order normal memory writes before MMIO DMA trigger (`fence w,o`).
 #[inline]
@@ -457,33 +401,6 @@ impl<'d> DmaChannel<'d, Async> {
         Ok(())
     }
 
-    /// Zero-copy async memory-to-memory DMA copy between [`DmaBuffer`]s.
-    pub async fn memcpy_buf<T: Word, const N: usize>(
-        &mut self,
-        src: &DmaBuffer<T, N>,
-        dst: &mut DmaBuffer<T, N>,
-    ) -> Result<(), Error> {
-        let mut offset = 0usize;
-        let elem = core::mem::size_of::<T>() as u32;
-        while offset < N {
-            let chunk = (N - offset).min(MAX_TRANSFER_WORDS);
-            let cfg = TransferConfig {
-                src_addr: src.dma_ptr() + (offset as u32) * elem,
-                dst_addr: dst.dma_ptr() + (offset as u32) * elem,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: true,
-                dst_inc: true,
-                direction: Direction::MEM_TO_MEM,
-                src_req: None,
-                dst_req: None,
-            };
-            self.run_chunk_async(&cfg).await?;
-            offset += chunk;
-        }
-        Ok(())
-    }
-
     /// Async memory-to-peripheral DMA transfer via uncached channel staging.
     ///
     /// # Safety
@@ -682,33 +599,6 @@ impl<M: Mode> DmaChannel<'_, M> {
             };
             self.run_chunk_blocking(&cfg, Some(MEMCPY_TIMEOUT_SPINS))?;
             read_stage(ch, half_bytes, &mut dst[offset..offset + chunk]);
-            offset += chunk;
-        }
-        Ok(())
-    }
-
-    /// Zero-copy blocking memory-to-memory DMA copy between [`DmaBuffer`]s.
-    pub fn blocking_memcpy_buf<T: Word, const N: usize>(
-        &mut self,
-        src: &DmaBuffer<T, N>,
-        dst: &mut DmaBuffer<T, N>,
-    ) -> Result<(), Error> {
-        let mut offset = 0usize;
-        let elem = core::mem::size_of::<T>() as u32;
-        while offset < N {
-            let chunk = (N - offset).min(MAX_TRANSFER_WORDS);
-            let cfg = TransferConfig {
-                src_addr: src.dma_ptr() + (offset as u32) * elem,
-                dst_addr: dst.dma_ptr() + (offset as u32) * elem,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: true,
-                dst_inc: true,
-                direction: Direction::MEM_TO_MEM,
-                src_req: None,
-                dst_req: None,
-            };
-            self.run_chunk_blocking(&cfg, Some(MEMCPY_TIMEOUT_SPINS))?;
             offset += chunk;
         }
         Ok(())

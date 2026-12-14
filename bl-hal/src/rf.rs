@@ -30,13 +30,9 @@ pub(crate) fn apply_wifi_only_pta() {
     });
 }
 
-/// Program PTA for BZ-only operation (BLE or IEEE 802.15.4 without Wi-Fi).
+/// Program PTA for BZ-only or concurrent Wi-Fi + BLE/M154 arbitration (`hal_machw_coex_pta_switch(2)`).
 pub(crate) fn apply_bz_only_pta() {
-    critical_section::with(|_| {
-        mmio_rmw(0x2000_0540, !0x0000_0F00, 0);
-        mmio_write(0x2492_0028, 0x0000_0002);
-        mmio_write(0x2492_0004, 0x5000_0013);
-    });
+    apply_coex_pta();
 }
 
 /// Program PTA for concurrent Wi-Fi + BLE/M154 arbitration (`hal_machw_coex_pta_switch(2)`).

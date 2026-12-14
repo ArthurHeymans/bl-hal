@@ -641,6 +641,11 @@ impl<'d, M: Mode> Drop for Radio<'d, M> {
             pac::M154.int_en().write_value(0);
             pac::M154.int_clr().write_value(0xFFFF_FFFF);
             crate::rt::disable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
+            // Pulse M154 hardware reset so any in-flight TX/MAC activity is fully quiescent
+            // before `M154Reunion::rejoin` returns an idle `Wb`.
+            pac::GLB.swrst_cfg0().modify(|w| w.set_m154(true));
+            core::hint::spin_loop();
+            pac::GLB.swrst_cfg0().modify(|w| w.set_m154(false));
         });
     }
 }

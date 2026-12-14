@@ -28,8 +28,60 @@ pub const SLEEP_TICK_HZ: u32 = 32_768;
 pub enum Error {
     /// Scratchpad register index is out of range (`0..=3`).
     InvalidScratchIndex,
-    /// `PdsWakeup::External` was passed an empty [`WakeupSources`] mask.
-    EmptyWakeupSources,
+}
+
+/// Validated 40-bit non-zero HBN RTC hibernation duration (`1..=0x00FF_FFFF_FFFF` ticks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HbnTicks(NonZeroU64);
+
+impl HbnTicks {
+    /// Maximum 40-bit HBN RTC compare delta.
+    pub const MAX: u64 = 0x00FF_FFFF_FFFF;
+
+    /// Construct from 32.768 kHz ticks; returns `None` if `0` or `> 0x00FF_FFFF_FFFF`.
+    #[inline]
+    pub const fn new(ticks: u64) -> Option<Self> {
+        if ticks > Self::MAX {
+            return None;
+        }
+        match NonZeroU64::new(ticks) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Non-empty bitmask of external (non-timer) PDS wakeup sources (`PDS_INT.wakeup_src_en`).
+///
+/// Excludes `PDS_TIMER` (bit 0) and empty masks by construction so `PdsWakeup::External`
+/// can never enter indefinite sleep without a real external wakeup source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalWakeup(u16);
+
+impl ExternalWakeup {
+    /// Wake on `HBN_OUT0` (RTC alarm or AON GPIO, bit 1).
+    pub const HBN_OUT0: Self = Self(1 << 1);
+    /// Wake on GLB GPIO interrupt (bit 2).
+    pub const GLB_GPIO: Self = Self(1 << 2);
+    /// Wake on PDS GPIO interrupt (bit 3).
+    pub const PDS_GPIO: Self = Self(1 << 3);
+
+    /// Combine two non-empty external wakeup source masks.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Raw 10-bit mask written to `PDS_INT.wakeup_src_en` (always non-zero, bit 0 clear).
+    #[inline]
+    pub const fn bits(self) -> u16 {
+        self.0 & 0x03FE
+    }
 }
 
 /// Validated PDS1 sleep duration (`> PDS_MIN_SLEEP_TICKS` 32.768 kHz ticks).
@@ -69,13 +121,13 @@ impl PdsTicks {
 /// Validated PDS1 wakeup plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdsWakeup {
-    /// Sleep for `ticks` on `PDS_TIME1`, optionally also waking early on `extra` sources.
+    /// Sleep for `ticks` on `PDS_TIME1`, optionally also waking early on `extra` external sources.
     Timed {
         ticks: PdsTicks,
-        extra: WakeupSources,
+        extra: Option<ExternalWakeup>,
     },
     /// Sleep indefinitely until one of the non-empty external `sources` fires.
-    External(WakeupSources),
+    External(ExternalWakeup),
 }
 
 /// HBN deep hibernation mode (wakes via chip reset).
@@ -84,9 +136,9 @@ pub enum PdsWakeup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hibernation {
     /// `HBN0`: AON + HBN RTC + HBN core powered; main core/RAM off.
-    Hbn0 { rtc_ticks: Option<NonZeroU64> },
+    Hbn0 { rtc_ticks: Option<HbnTicks> },
     /// `HBN1`: AON + HBN RTC powered; HBN core and main core/RAM off.
-    Hbn1 { rtc_ticks: Option<NonZeroU64> },
+    Hbn1 { rtc_ticks: Option<HbnTicks> },
     /// `HBN2`: AON only; HBN RTC, HBN core, and main core/RAM off (AON GPIO wakeup only).
     Hbn2,
 }
@@ -124,35 +176,6 @@ impl WakeupEvents {
     #[inline]
     pub const fn raw(self) -> u16 {
         self.0
-    }
-}
-
-/// Bitmask of wakeup sources enabled for PDS sleep (`PDS_INT.wakeup_src_en`, bits 19:10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WakeupSources(u16);
-
-impl WakeupSources {
-    /// No additional wakeup sources.
-    pub const NONE: Self = Self(0);
-    /// Wake on `PDS_TIME1` timer expiration (bit 0).
-    pub const PDS_TIMER: Self = Self(1 << 0);
-    /// Wake on `HBN_OUT0` (RTC alarm or AON GPIO, bit 1).
-    pub const HBN_OUT0: Self = Self(1 << 1);
-    /// Wake on GLB GPIO interrupt (bit 2).
-    pub const GLB_GPIO: Self = Self(1 << 2);
-    /// Wake on PDS GPIO interrupt (bit 3).
-    pub const PDS_GPIO: Self = Self(1 << 3);
-
-    /// Combine two wakeup source bitmasks.
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Raw 10-bit mask written to `PDS_INT.wakeup_src_en`.
-    #[inline]
-    pub const fn bits(self) -> u16 {
-        self.0 & 0x03FF
     }
 }
 
@@ -321,9 +344,6 @@ pub async fn wait_rtc_alarm(
     .await
 }
 
-/// Result returned by [`sleep_pds1`], returning `Wb` in [`state::Cold`] on wake or unchanged on error.
-pub type PdsResult<L, S> = Result<(Wb<L, state::Cold>, WakeupEvents), (Wb<L, S>, Error)>;
-
 /// Enter **PDS1** retained sleep, powering down the wireless (`WB`) domain while retaining
 /// CPU state, OCRAM, WRAM, and active clocks.
 ///
@@ -337,17 +357,14 @@ pub fn sleep_pds1<L: EmLayout, S: WbState>(
         crate::interrupt::typelevel::PDS_WAKEUP,
         PdsWakeupHandler,
     >,
-) -> PdsResult<L, S> {
+) -> (Wb<L, state::Cold>, WakeupEvents) {
     use crate::interrupt::typelevel::Interrupt as _;
 
-    let (sleep_ticks_32k, sources) = match wakeup {
-        PdsWakeup::Timed { ticks, extra } => (ticks.ticks(), extra.union(WakeupSources::PDS_TIMER)),
-        PdsWakeup::External(src) => {
-            if src.bits() == 0 {
-                return Err((wb, Error::EmptyWakeupSources));
-            }
-            (0, src)
+    let (sleep_ticks_32k, sources_bits) = match wakeup {
+        PdsWakeup::Timed { ticks, extra } => {
+            (ticks.ticks(), (1 << 0) | extra.map_or(0, ExternalWakeup::bits))
         }
+        PdsWakeup::External(src) => (0, src.bits()),
     };
 
     let events = critical_section::with(|_| {
@@ -366,7 +383,7 @@ pub fn sleep_pds1<L: EmLayout, S: WbState>(
         pds.int().modify(|w| {
             w.set_int_clr(false);
             w.set_wake_int_mask(false);
-            w.set_wakeup_src_en(sources.bits());
+            w.set_wakeup_src_en(sources_bits);
         });
         pds.int().modify(|w| w.set_int_clr(true));
         pds.int().modify(|w| w.set_int_clr(false));
@@ -426,7 +443,7 @@ pub fn sleep_pds1<L: EmLayout, S: WbState>(
         crate::rt::disable_irq(crate::interrupt::typelevel::PDS_WAKEUP::IRQ);
 
         // If `HBN_OUT0` woke PDS1, disable RTC compare (if fired) and clear HBN IRQ.
-        if (captured & WakeupSources::HBN_OUT0.bits()) != 0 {
+        if (captured & ExternalWakeup::HBN_OUT0.bits()) != 0 {
             if (pac::HBN.irq_stat().read() & (1 << 16)) != 0 {
                 pac::HBN.ctl().modify(|w| w.set_rtc_ctl(0));
             }
@@ -436,7 +453,7 @@ pub fn sleep_pds1<L: EmLayout, S: WbState>(
         captured
     });
 
-    Ok((wb.into_cold(), WakeupEvents(events)))
+    (wb.into_cold(), WakeupEvents(events))
 }
 
 /// Enter **HBN** deep hibernation (`Hbn0`, `Hbn1`, or `Hbn2`).
@@ -498,8 +515,8 @@ mod tests {
 
     #[test]
     fn wakeup_events_and_sources_decode_bits() {
-        let src = WakeupSources::PDS_TIMER.union(WakeupSources::HBN_OUT0);
-        assert_eq!(src.bits(), 0x0003);
+        let src = ExternalWakeup::HBN_OUT0.union(ExternalWakeup::GLB_GPIO);
+        assert_eq!(src.bits(), 0x0006);
 
         let ev = WakeupEvents(0x0005);
         assert!(ev.pds_timer());
@@ -511,5 +528,8 @@ mod tests {
         assert!(PdsTicks::new(33).is_some());
         assert!(PdsTicks::from_ms(1).is_none());
         assert!(PdsTicks::from_ms(2).is_some());
+        assert!(HbnTicks::new(0).is_none());
+        assert!(HbnTicks::new(HbnTicks::MAX).is_some());
+        assert!(HbnTicks::new(HbnTicks::MAX + 1).is_none());
     }
 }
