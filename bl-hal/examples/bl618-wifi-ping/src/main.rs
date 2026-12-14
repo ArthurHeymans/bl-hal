@@ -634,14 +634,26 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
 
     #[cfg(feature = "softap")]
     {
-        use bl_hal::wifi::{SoftAp, SoftApConfig};
+        use bl_hal::wifi::{SoftAp, SoftApConfig, SoftApSecurity};
         let mut gtk = [0u8; 16];
         parts.trng.fill_bytes(&mut gtk).expect("gtk trng");
+        let security = if target_pass.is_empty() {
+            SoftApSecurity::Open
+        } else {
+            #[cfg(feature = "wpa3")]
+            {
+                SoftApSecurity::Wpa3Sae(target_pass.as_bytes())
+            }
+            #[cfg(not(feature = "wpa3"))]
+            {
+                SoftApSecurity::Wpa2Psk(target_pass.as_bytes())
+            }
+        };
         let cfg = SoftApConfig {
             ssid: target_ssid.as_bytes(),
             channel: 6,
             beacon_interval_tu: 100,
-            passphrase: (!target_pass.is_empty()).then_some(target_pass.as_bytes()),
+            security,
         };
         let mut ap = SoftAp::new(mac, &cfg, gtk).expect("softap init");
         wifi.set_ap_mode(cfg.channel).expect("ap mode");
