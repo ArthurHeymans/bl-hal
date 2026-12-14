@@ -1,0 +1,194 @@
+block/Ble:
+  description: RivieraWaves RW-DM (0x2800_0000) and RW-BLE 5.2 (0x2800_0800) baseband controller.
+  items:
+    # --- RW-DM (Dual-Mode / IP core) registers @ 0x2800_0000 ---
+    - name: dm_cntl
+      description: RW-DM core control (bit 31 = master_soft_rst).
+      byte_offset: 0x000
+      fieldset: DmCntl
+    - name: dm_int_cntl1
+      description: RW-DM interrupt enable mask (bit 15 = fifo_int, bits 3..1 = timers).
+      byte_offset: 0x018
+    - name: dm_int_stat1
+      description: RW-DM masked interrupt status.
+      byte_offset: 0x01c
+      access: Read
+    - name: dm_int_ack1
+      description: RW-DM interrupt acknowledge (write 1 to clear).
+      byte_offset: 0x020
+      access: Write
+    - name: dm_act_fifo_stat
+      description: Activity FIFO status (bit 1 = end, 2 = skip, 3 = tx, 4 = rx, 27..24 = curr_et, 31..28 = skip_et).
+      byte_offset: 0x024
+      access: Read
+      fieldset: ActFifoStat
+    - name: dm_deepsl_cntl
+      description: Deep sleep control.
+      byte_offset: 0x030
+    - name: dm_enb_preset
+      description: Oscillator / radio wakeup timing preset.
+      byte_offset: 0x03c
+    - name: dm_timgen_cntl
+      description: Prefetch (bits 8..0) and prefetch-abort (bits 25..16) timing in microseconds.
+      byte_offset: 0x0e0
+    - name: dm_slot_clk
+      description: Half-slot (312.5 us) clock counter (write bit 31 to sample; read bits 27..0).
+      byte_offset: 0x100
+      fieldset: SlotClk
+    - name: dm_fine_time_cnt
+      description: Half-microsecond down-counter within current half-slot (0..624).
+      byte_offset: 0x104
+      access: Read
+    - name: dm_act_sch_cntl
+      description: Activity scheduler trigger (bit 31 = start_act, bits 3..0 = et_idx).
+      byte_offset: 0x110
+      fieldset: ActSchCntl
+
+    # --- RW-BLE core registers @ 0x2800_0800 ---
+    - name: ble_cntl
+      description: RW-BLE core control (bit 8 = rwble_en, bit 31 = master_soft_rst).
+      byte_offset: 0x800
+      fieldset: BleCntl
+    - name: ble_int_cntl0
+      description: RW-BLE interrupt enable mask.
+      byte_offset: 0x80c
+    - name: ble_int_stat0
+      description: RW-BLE masked interrupt status.
+      byte_offset: 0x810
+      access: Read
+    - name: ble_int_ack0
+      description: RW-BLE interrupt acknowledge (write 1 to clear).
+      byte_offset: 0x814
+      access: Write
+    - name: ble_curr_rx_desc_ptr
+      description: Exchange memory 32-bit word offset of current RX descriptor.
+      byte_offset: 0x828
+    - name: ble_adv_tim
+      description: Advertising timing control.
+      byte_offset: 0x82c
+    - name: ble_radio_txrx_tim0
+      description: 1M PHY radio TX/RX path delay timing.
+      byte_offset: 0x880
+    - name: ble_radio_txrx_tim1
+      description: 2M PHY radio TX/RX path delay timing.
+      byte_offset: 0x884
+    - name: ble_radio_txrx_tim2
+      description: Coded PHY radio TX/RX path delay timing.
+      byte_offset: 0x888
+    - name: ble_radio_txrx_tim3
+      description: Radio TX/RX timing 3.
+      byte_offset: 0x88c
+    - name: ble_radio_pwrup_dn0
+      description: 1M PHY radio power-up/down timing.
+      byte_offset: 0x890
+    - name: ble_radio_pwrup_dn1
+      description: 2M PHY radio power-up/down timing.
+      byte_offset: 0x894
+    - name: ble_radio_pwrup_dn2
+      description: Coded S=8 PHY radio power-up/down timing.
+      byte_offset: 0x898
+    - name: ble_radio_pwrup_dn3
+      description: Coded S=2 PHY radio power-up/down timing.
+      byte_offset: 0x89c
+    - name: ble_timgen_cntl
+      description: BLE timing generator control.
+      byte_offset: 0x930
+    - name: ble_wl_cntl
+      description: Whitelist control (entry count in bits 23..16, EM word pointer in bits 13..0).
+      byte_offset: 0x940
+    - name: ble_wl_ptr
+      description: Whitelist base EM word pointer.
+      byte_offset: 0x944
+    - name: ble_wl_nbdev
+      description: Whitelist device count / scan backoff.
+      byte_offset: 0x948
+    - name: ble_ral_cntl
+      description: Resolving address list control.
+      byte_offset: 0x970
+    - name: ble_ral_ptr
+      description: Resolving address list base EM word pointer.
+      byte_offset: 0x974
+    - name: ble_ral_local_rnd
+      description: Local RPA PRAND seed (bit 31 = init).
+      byte_offset: 0x978
+    - name: ble_ral_peer_rnd
+      description: Peer RPA PRAND seed (bit 31 = init).
+      byte_offset: 0x97c
+    - name: ble_radio_txrx_tim_ext0
+      description: Extended radio TX/RX timing 0.
+      byte_offset: 0x980
+    - name: ble_radio_txrx_tim_ext1
+      description: Extended radio TX/RX timing 1.
+      byte_offset: 0x984
+    - name: ble_radio_txrx_tim_ext2
+      description: Extended radio TX/RX timing 2.
+      byte_offset: 0x988
+    - name: ble_radio_txrx_tim_ext3
+      description: Extended radio TX/RX timing 3.
+      byte_offset: 0x98c
+    - name: ble_coex_cntl0
+      description: BLE coexistence control 0.
+      byte_offset: 0x9c0
+    - name: ble_search_timeout
+      description: Search timeout / coexistence control 1.
+      byte_offset: 0x9e0
+
+fieldset/DmCntl:
+  fields:
+    - name: master_soft_rst
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/ActFifoStat:
+  fields:
+    - name: start_act
+      bit_offset: 0
+      bit_size: 1
+    - name: end_act
+      bit_offset: 1
+      bit_size: 1
+    - name: skip_act
+      bit_offset: 2
+      bit_size: 1
+    - name: tx_int
+      bit_offset: 3
+      bit_size: 1
+    - name: rx_int
+      bit_offset: 4
+      bit_size: 1
+    - name: curr_et_idx
+      bit_offset: 24
+      bit_size: 4
+    - name: skip_et_idx
+      bit_offset: 28
+      bit_size: 4
+
+fieldset/SlotClk:
+  fields:
+    - name: sclk
+      bit_offset: 0
+      bit_size: 28
+    - name: samp
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/ActSchCntl:
+  fields:
+    - name: entry_idx
+      bit_offset: 0
+      bit_size: 4
+    - name: start_act
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/BleCntl:
+  fields:
+    - name: rwble_en
+      bit_offset: 8
+      bit_size: 1
+    - name: advertfilt_en
+      bit_offset: 22
+      bit_size: 1
+    - name: master_soft_rst
+      bit_offset: 31
+      bit_size: 1

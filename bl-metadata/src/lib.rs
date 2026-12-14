@@ -50,6 +50,7 @@ pub struct Peripheral {
 pub const ALL_CHIPS: &[&str] = &["bl616", "bl618"];
 pub const ALL_FAMILIES: &[&str] = &["bl616"];
 pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
+    "BLE",
     "DMA0",
     "EFUSE",
     "GLB",
@@ -71,6 +72,7 @@ pub const ALL_PERIPHERAL_NAMES: &[&str] = &[
     "WIFI",
 ];
 pub const ALL_PERIPHERAL_VERSIONS: &[(&str, &[&str])] = &[
+    ("ble", &["v2"]),
     ("dma", &["v2"]),
     ("ef_data", &["v2"]),
     ("glb", &["v2"]),

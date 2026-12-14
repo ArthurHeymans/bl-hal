@@ -347,6 +347,17 @@ pub mod regs {
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct CgenCfg2(pub u32);
     impl CgenCfg2 {
+        ///Bluetooth / BLE2 baseband AHB clock gate (GLB_CGEN_S3_BT_BLE2).
+        #[inline(always)]
+        pub const fn bt_ble2(&self) -> bool {
+            let val = (self.0 >> 10usize) & 0x01;
+            val != 0
+        }
+        ///Bluetooth / BLE2 baseband AHB clock gate (GLB_CGEN_S3_BT_BLE2).
+        #[inline(always)]
+        pub fn set_bt_ble2(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 10usize)) | (((val as u32) & 0x01) << 10usize);
+        }
         ///USB 2.0 controller AHB clock gate (GLB_CGEN_S1_EXT_USB).
         #[inline(always)]
         pub const fn usb(&self) -> bool {
@@ -726,6 +737,17 @@ pub mod regs {
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub struct SwrstCfg0(pub u32);
     impl SwrstCfg0 {
+        ///Bluetooth / BLE dual-mode (BTDM) software reset (GLB_AHB_MCU_SW_BTDM = 8).
+        #[inline(always)]
+        pub const fn btdm(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        ///Bluetooth / BLE dual-mode (BTDM) software reset (GLB_AHB_MCU_SW_BTDM = 8).
+        #[inline(always)]
+        pub fn set_btdm(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
         ///IEEE 802.15.4 MAC (M154) software reset (GLB_AHB_MCU_SW_M154 = 9).
         #[inline(always)]
         pub const fn m154(&self) -> bool {
@@ -736,6 +758,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_m154(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+        ///BLE2 baseband software reset (GLB_AHB_MCU_SW_BLE2 = 10).
+        #[inline(always)]
+        pub const fn ble2(&self) -> bool {
+            let val = (self.0 >> 10usize) & 0x01;
+            val != 0
+        }
+        ///BLE2 baseband software reset (GLB_AHB_MCU_SW_BLE2 = 10).
+        #[inline(always)]
+        pub fn set_ble2(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 10usize)) | (((val as u32) & 0x01) << 10usize);
         }
     }
     impl Default for SwrstCfg0 {

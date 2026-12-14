@@ -198,9 +198,17 @@ fieldset/ParamCfg0:
 fieldset/SwrstCfg0:
   description: AHB MCU software reset configuration 0.
   fields:
+    - name: btdm
+      description: Bluetooth / BLE dual-mode (BTDM) software reset (GLB_AHB_MCU_SW_BTDM = 8).
+      bit_offset: 8
+      bit_size: 1
     - name: m154
       description: IEEE 802.15.4 MAC (M154) software reset (GLB_AHB_MCU_SW_M154 = 9).
       bit_offset: 9
+      bit_size: 1
+    - name: ble2
+      description: BLE2 baseband software reset (GLB_AHB_MCU_SW_BLE2 = 10).
+      bit_offset: 10
       bit_size: 1
 
 fieldset/CgenCfg1:
@@ -248,6 +256,10 @@ fieldset/CgenCfg1:
 fieldset/CgenCfg2:
   description: Clock generation gate 2.
   fields:
+    - name: bt_ble2
+      description: Bluetooth / BLE2 baseband AHB clock gate (GLB_CGEN_S3_BT_BLE2).
+      bit_offset: 10
+      bit_size: 1
     - name: usb
       description: USB 2.0 controller AHB clock gate (GLB_CGEN_S1_EXT_USB).
       bit_offset: 19

@@ -517,5 +517,22 @@ pub const METADATA: Metadata = Metadata {
                 },
             ],
         },
+        Peripheral {
+            name: "BLE",
+            address: 0x28000000,
+            kind: "ble",
+            version: "v2",
+            block: "Ble",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "DM",
+                    interrupt: "DM",
+                },
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "BLE",
+                },
+            ],
+        },
     ],
 };

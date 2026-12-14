@@ -150,3 +150,13 @@ peripherals:
     interrupts:
       - signal: GLOBAL
         interrupt: WIFI
+  - name: BLE
+    address: 0x28000000
+    kind: ble
+    version: v2
+    block: Ble
+    interrupts:
+      - signal: DM
+        interrupt: DM
+      - signal: GLOBAL
+        interrupt: BLE

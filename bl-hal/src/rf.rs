@@ -11,6 +11,7 @@ use crate::efuse::Package;
 
 const CLIENT_WIFI: u8 = 1 << 0;
 const CLIENT_M154: u8 = 1 << 1;
+const CLIENT_BLE: u8 = 1 << 2;
 
 static ACTIVE_CLIENTS: AtomicU8 = AtomicU8::new(0);
 static RF_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -41,6 +42,7 @@ pub enum RfError {
 pub enum RadioClient {
     Wifi,
     M154,
+    Ble,
 }
 
 /// RAII lease representing an active user of the shared 2.4 GHz RF front-end and coex arbiter.
@@ -73,6 +75,7 @@ pub(crate) fn acquire(client: RadioClient, pkg: Package) -> Result<RadioLease, R
     let bit = match client {
         RadioClient::Wifi => CLIENT_WIFI,
         RadioClient::M154 => CLIENT_M154,
+        RadioClient::Ble => CLIENT_BLE,
     };
 
     // Serialize one-time RF initialization across callers so concurrent acquires never race on
@@ -142,7 +145,7 @@ fn apply_coex_policy(clients: u8) {
             mmio_write(0x2492_0028, 0x0000_000A);
             mmio_write(0x2492_0004, 0x5010_001F);
         }
-        CLIENT_M154 => {
+        c if c & CLIENT_WIFI == 0 => {
             mmio_rmw(0x2000_0540, !0x0000_0F00, 0);
             mmio_write(0x2492_0028, 0x0000_0002);
             mmio_write(0x2492_0004, 0x5000_0013);
@@ -153,6 +156,14 @@ fn apply_coex_policy(clients: u8) {
             mmio_write(0x2492_0004, 0x5010_001F);
         }
     }
+}
+
+/// Apply the BZ/PHY modem register tuning required by the RW-BLE baseband (`rf_reset`).
+pub(crate) fn apply_ble_modem_tuning() {
+    mmio_write(0x2000_2C84, 0x1208_102B);
+    mmio_rmw(0x2000_288C, 0xFF80_3FFF, 0x0001_4000);
+    mmio_write(0x2000_2808, 0x0842_001A);
+    mmio_write(0x2000_28A8, 0x0000_0000);
 }
 
 struct WifiPwrSlot {

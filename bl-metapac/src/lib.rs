@@ -3,6 +3,7 @@
 #![allow(unused)]
 pub mod common;
 pub mod registers {
+    pub mod ble_v2;
     pub mod dma_v2;
     pub mod ef_data_v2;
     pub mod glb_v2;
