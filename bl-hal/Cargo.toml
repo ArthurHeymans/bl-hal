@@ -8,6 +8,7 @@ license.workspace = true
 aes = { version = "0.8", default-features = false, optional = true }
 bl-metapac = { path = "../bl-metapac" }
 ccm = { version = "0.5", default-features = false, optional = true }
+cmac = { version = "0.7", default-features = false, optional = true }
 critical-section = "1.2"
 embassy-futures = "0.1"
 embassy-hal-internal = "0.5"
@@ -23,10 +24,12 @@ embedded-io-async = "0.7"
 embedded-storage = "0.3"
 hmac = { version = "0.12", default-features = false, optional = true }
 openthread-driver = { version = "0.1", optional = true }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"], optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 rand_core = { version = "0.6", default-features = false }
-riscv = "0.16"
+riscv = { version = "0.16" }
 sha1 = { version = "0.10", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false, optional = true }
 xuantie-riscv = { git = "https://github.com/rustsbi/xuantie", rev = "b0837ce0dd373481f70deab30fb139da7f8cae06" }
 
@@ -44,6 +47,7 @@ memory-x = ["bl-metapac/memory-x"]
 openthread = ["dep:openthread-driver"]
 wifi-he = ["wifi-ht"]
 wifi-ht = ["wifi-net", "embassy"]
+wifi-wpa3 = ["wifi-net", "dep:p256", "dep:sha2", "dep:cmac"]
 wifi-net = [
     "dep:embassy-net-driver",
     "dep:aes",

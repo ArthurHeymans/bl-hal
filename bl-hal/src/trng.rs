@@ -30,9 +30,7 @@ impl<'d> Trng<'d> {
         critical_section::with(|_| {
             pac::GLB.cgen_cfg1().modify(|w| w.set_sec_eng(true));
         });
-        pac::SEC_ENG
-            .se_trng_0_ctrl_0()
-            .modify(|w| w.set_en(true));
+        pac::SEC_ENG.se_trng_0_ctrl_0().modify(|w| w.set_en(true));
         Self {
             _marker: core::marker::PhantomData,
         }

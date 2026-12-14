@@ -59,8 +59,8 @@ impl RadioLease {
 impl Drop for RadioLease {
     fn drop(&mut self) {
         critical_section::with(|_| {
-            let remaining = ACTIVE_CLIENTS.fetch_and(!self.client_bit, Ordering::AcqRel)
-                & !self.client_bit;
+            let remaining =
+                ACTIVE_CLIENTS.fetch_and(!self.client_bit, Ordering::AcqRel) & !self.client_bit;
             if remaining != 0 {
                 apply_coex_policy(remaining);
             }
@@ -169,19 +169,136 @@ struct WifiPwrSlot {
 /// 13-slot Wi-Fi TX power table (`rf_pri_pwr_table_w2reg` from `rf_pri.o`:
 /// `tx_pwr_table[tx_pwr_table_idx[0..13]]`, 24 dBm down to -12 dBm in 3 dB steps).
 const WIFI_PWR_SLOTS: [WifiPwrSlot; 13] = [
-    WifiPwrSlot { pwr_dbm: 24, boost: 1, tbb: 7, tmx: 23, r0: 0, pa: 7, bias: 0, dig: -1 },
-    WifiPwrSlot { pwr_dbm: 21, boost: 1, tbb: 7, tmx: 25, r0: 0, pa: 7, bias: 0, dig: 0 },
-    WifiPwrSlot { pwr_dbm: 18, boost: 1, tbb: 7, tmx: 17, r0: 0, pa: 7, bias: 0, dig: 0 },
-    WifiPwrSlot { pwr_dbm: 15, boost: 1, tbb: 7, tmx: 12, r0: 0, pa: 7, bias: 0, dig: -1 },
-    WifiPwrSlot { pwr_dbm: 12, boost: 1, tbb: 7, tmx: 8,  r0: 0, pa: 7, bias: 0, dig: -1 },
-    WifiPwrSlot { pwr_dbm: 9,  boost: 1, tbb: 5, tmx: 8,  r0: 0, pa: 7, bias: 0, dig: -2 },
-    WifiPwrSlot { pwr_dbm: 6,  boost: 1, tbb: 4, tmx: 6,  r0: 0, pa: 7, bias: 0, dig: 0 },
-    WifiPwrSlot { pwr_dbm: 3,  boost: 1, tbb: 7, tmx: 12, r0: 3, pa: 7, bias: 1, dig: 1 },
-    WifiPwrSlot { pwr_dbm: 0,  boost: 1, tbb: 7, tmx: 9,  r0: 3, pa: 7, bias: 1, dig: -2 },
-    WifiPwrSlot { pwr_dbm: -3, boost: 1, tbb: 6, tmx: 7,  r0: 3, pa: 7, bias: 1, dig: -1 },
-    WifiPwrSlot { pwr_dbm: -6, boost: 1, tbb: 4, tmx: 7,  r0: 3, pa: 7, bias: 1, dig: -1 },
-    WifiPwrSlot { pwr_dbm: -9, boost: 1, tbb: 3, tmx: 6,  r0: 3, pa: 7, bias: 1, dig: -1 },
-    WifiPwrSlot { pwr_dbm: -12, boost: 1, tbb: 1, tmx: 9, r0: 3, pa: 7, bias: 1, dig: -1 },
+    WifiPwrSlot {
+        pwr_dbm: 24,
+        boost: 1,
+        tbb: 7,
+        tmx: 23,
+        r0: 0,
+        pa: 7,
+        bias: 0,
+        dig: -1,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 21,
+        boost: 1,
+        tbb: 7,
+        tmx: 25,
+        r0: 0,
+        pa: 7,
+        bias: 0,
+        dig: 0,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 18,
+        boost: 1,
+        tbb: 7,
+        tmx: 17,
+        r0: 0,
+        pa: 7,
+        bias: 0,
+        dig: 0,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 15,
+        boost: 1,
+        tbb: 7,
+        tmx: 12,
+        r0: 0,
+        pa: 7,
+        bias: 0,
+        dig: -1,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 12,
+        boost: 1,
+        tbb: 7,
+        tmx: 8,
+        r0: 0,
+        pa: 7,
+        bias: 0,
+        dig: -1,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 9,
+        boost: 1,
+        tbb: 5,
+        tmx: 8,
+        r0: 0,
+        pa: 7,
+        bias: 0,
+        dig: -2,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 6,
+        boost: 1,
+        tbb: 4,
+        tmx: 6,
+        r0: 0,
+        pa: 7,
+        bias: 0,
+        dig: 0,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 3,
+        boost: 1,
+        tbb: 7,
+        tmx: 12,
+        r0: 3,
+        pa: 7,
+        bias: 1,
+        dig: 1,
+    },
+    WifiPwrSlot {
+        pwr_dbm: 0,
+        boost: 1,
+        tbb: 7,
+        tmx: 9,
+        r0: 3,
+        pa: 7,
+        bias: 1,
+        dig: -2,
+    },
+    WifiPwrSlot {
+        pwr_dbm: -3,
+        boost: 1,
+        tbb: 6,
+        tmx: 7,
+        r0: 3,
+        pa: 7,
+        bias: 1,
+        dig: -1,
+    },
+    WifiPwrSlot {
+        pwr_dbm: -6,
+        boost: 1,
+        tbb: 4,
+        tmx: 7,
+        r0: 3,
+        pa: 7,
+        bias: 1,
+        dig: -1,
+    },
+    WifiPwrSlot {
+        pwr_dbm: -9,
+        boost: 1,
+        tbb: 3,
+        tmx: 6,
+        r0: 3,
+        pa: 7,
+        bias: 1,
+        dig: -1,
+    },
+    WifiPwrSlot {
+        pwr_dbm: -12,
+        boost: 1,
+        tbb: 1,
+        tmx: 9,
+        r0: 3,
+        pa: 7,
+        bias: 1,
+        dig: -1,
+    },
 ];
 
 fn write_wifi_pwr_table() {
@@ -228,14 +345,32 @@ const FCAL_CNT_HI: u16 = 42720;
 const FCAL_CNT_MAX: u16 = 44256;
 
 const CHANNEL_CNT_40M: [u16; 21] = [
-    42731, 42802, 42873, 42944, 43016, 43087, 43158, 43229, 43300, 43371, 43442, 43513,
-    43584, 43655, 43727, 43798, 43869, 43940, 44011, 44082, 44153,
+    42731, 42802, 42873, 42944, 43016, 43087, 43158, 43229, 43300, 43371, 43442, 43513, 43584,
+    43655, 43727, 43798, 43869, 43940, 44011, 44082, 44153,
 ];
 
 const CHANNEL_DIV_40M: [u32; 21] = [
-    0x1408_8889, 0x1411_1111, 0x1419_999A, 0x1422_2222, 0x142A_AAAB, 0x1433_3333, 0x143B_BBBC,
-    0x1444_4444, 0x144C_CCCD, 0x1455_5555, 0x145D_DDDE, 0x1466_6666, 0x146E_EEEF, 0x1477_7777,
-    0x1480_0000, 0x1488_8889, 0x1491_1111, 0x1499_999A, 0x14A2_2222, 0x14AA_AAAB, 0x14B3_3333,
+    0x1408_8889,
+    0x1411_1111,
+    0x1419_999A,
+    0x1422_2222,
+    0x142A_AAAB,
+    0x1433_3333,
+    0x143B_BBBC,
+    0x1444_4444,
+    0x144C_CCCD,
+    0x1455_5555,
+    0x145D_DDDE,
+    0x1466_6666,
+    0x146E_EEEF,
+    0x1477_7777,
+    0x1480_0000,
+    0x1488_8889,
+    0x1491_1111,
+    0x1499_999A,
+    0x14A2_2222,
+    0x14AA_AAAB,
+    0x14B3_3333,
 ];
 
 // Fixed RF register setup (rf_pri_fixed_val_regs, lpfw_enable=0, qfn40m=1).
@@ -291,9 +426,8 @@ const FIXED_VAL_REGS: &[(usize, u32, u32)] = &[
 
 // Registers saved/restored around LO calibration (rf_pri_save_state_before_cal).
 const CAL_SAVE_OFFSETS: &[usize] = &[
-    0x004, 0x02C, 0x01C, 0x030, 0x0B8, 0x0C0, 0x0C4, 0x088, 0x090, 0x600, 0x60C, 0x618,
-    0x61C, 0x048, 0x20C, 0x214, 0x218, 0x23C, 0x240, 0x244, 0x0F0, 0x064, 0x058, 0x220,
-    0x074, 0x0A4,
+    0x004, 0x02C, 0x01C, 0x030, 0x0B8, 0x0C0, 0x0C4, 0x088, 0x090, 0x600, 0x60C, 0x618, 0x61C,
+    0x048, 0x20C, 0x214, 0x218, 0x23C, 0x240, 0x244, 0x0F0, 0x064, 0x058, 0x220, 0x074, 0x0A4,
 ];
 
 struct BzPwrSlot {
@@ -309,10 +443,46 @@ struct BzPwrSlot {
 
 // Default BZ TX power rows [1, 2, 3, 6] from bz_tx_pwr_table (20, 15, 10, 5 dBm).
 const BZ_PWR_SLOTS: &[BzPwrSlot] = &[
-    BzPwrSlot { r0: 0, boost: 1, pa: 7, tmx: 15, tbb: 5, bias: 0, dig: 2, pwr_dbm: 20 },
-    BzPwrSlot { r0: 0, boost: 1, pa: 7, tmx: 9, tbb: 5, bias: 0, dig: -2, pwr_dbm: 15 },
-    BzPwrSlot { r0: 0, boost: 1, pa: 5, tmx: 7, tbb: 5, bias: 0, dig: -4, pwr_dbm: 10 },
-    BzPwrSlot { r0: 0, boost: 1, pa: 7, tmx: 10, tbb: 5, bias: 1, dig: 0, pwr_dbm: 5 },
+    BzPwrSlot {
+        r0: 0,
+        boost: 1,
+        pa: 7,
+        tmx: 15,
+        tbb: 5,
+        bias: 0,
+        dig: 2,
+        pwr_dbm: 20,
+    },
+    BzPwrSlot {
+        r0: 0,
+        boost: 1,
+        pa: 7,
+        tmx: 9,
+        tbb: 5,
+        bias: 0,
+        dig: -2,
+        pwr_dbm: 15,
+    },
+    BzPwrSlot {
+        r0: 0,
+        boost: 1,
+        pa: 5,
+        tmx: 7,
+        tbb: 5,
+        bias: 0,
+        dig: -4,
+        pwr_dbm: 10,
+    },
+    BzPwrSlot {
+        r0: 0,
+        boost: 1,
+        pa: 7,
+        tmx: 10,
+        tbb: 5,
+        bias: 1,
+        dig: 0,
+        pwr_dbm: 5,
+    },
 ];
 
 #[inline(always)]

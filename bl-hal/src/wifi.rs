@@ -247,6 +247,12 @@ pub struct ApInfo {
     pub rsn_group_cipher: Option<[u8; 4]>,
     /// The AP requires protected A-MSDU signaling, which we do not negotiate.
     pub spp_amsdu_required: bool,
+    /// The AP advertises WPA3-SAE (AKM `00-0F-AC-08`) in its RSN IE.
+    pub sae_supported: bool,
+    /// The AP advertises Management Frame Protection Capable (MFPC, RSN Cap bit 7).
+    pub mfpc: bool,
+    /// The AP requires Management Frame Protection (MFPR, RSN Cap bit 6).
+    pub mfpr: bool,
 }
 
 impl Default for ApInfo {
@@ -265,6 +271,9 @@ impl ApInfo {
         rssi_dbm: -127,
         rsn_group_cipher: None,
         spp_amsdu_required: false,
+        sae_supported: false,
+        mfpc: false,
+        mfpr: false,
     };
 
     /// SSID as a UTF-8 string slice (if valid UTF-8).
@@ -827,6 +836,10 @@ pub struct Wifi<'d> {
     irqs: Irqs,
     #[cfg(feature = "wifi-net")]
     ccmp: Option<crate::wifi_wpa2::CcmpSession>,
+    #[cfg(feature = "wifi-wpa3")]
+    igtk: Option<crate::wifi_wpa3::IgtkSession>,
+    #[cfg(feature = "wifi-wpa3")]
+    pmf: bool,
     #[cfg(feature = "wifi-net")]
     hw_aes: Option<crate::crypto::Aes<'d>>,
 }
@@ -940,6 +953,10 @@ impl<'d> Wifi<'d> {
             irqs: Irqs::Disabled,
             #[cfg(feature = "wifi-net")]
             ccmp: None,
+            #[cfg(feature = "wifi-wpa3")]
+            igtk: None,
+            #[cfg(feature = "wifi-wpa3")]
+            pmf: false,
             #[cfg(feature = "wifi-net")]
             hw_aes: None,
         };
@@ -1061,6 +1078,11 @@ impl<'d> Wifi<'d> {
         #[cfg(feature = "wifi-net")]
         {
             self.ccmp = None;
+        }
+        #[cfg(feature = "wifi-wpa3")]
+        {
+            self.igtk = None;
+            self.pmf = false;
         }
         self.associated = false;
     }
@@ -1514,6 +1536,17 @@ impl<'d> Wifi<'d> {
         }
 
         // 2. Association Request
+        self.assoc_with_rsn(ap, rsn_ie, timeout_ms)
+    }
+
+    fn assoc_with_rsn(
+        &mut self,
+        ap: &ApInfo,
+        rsn_ie: Option<&[u8]>,
+        timeout_ms: u32,
+    ) -> Result<u16, Error> {
+        let mut rx_buf = [0u8; 2352];
+        let dur_us = u64::from(timeout_ms).saturating_mul(1000);
         let ssid_len = usize::from(ap.ssid_len).min(32);
         let mut assoc = [0u8; 192];
         assoc[0] = 0x00; // Assoc Req
@@ -1800,6 +1833,299 @@ impl<'d> Wifi<'d> {
         Ok(aid)
     }
 
+    /// Connect to a WPA3-SAE (Group 19 NIST P-256 + PMF / BIP-CMAC-128) access point:
+    /// SAE Commit/Confirm, Association with WPA3 RSN IE (AKM 8, MFPC+MFPR), AKM 8 4-way
+    /// EAPOL-Key handshake (`KDF-SHA256-384`, HMAC-SHA256-128 MIC, GTK + IGTK unwrap),
+    /// and CCMP + PMF session installation.
+    ///
+    /// Pass fresh 32-byte random values from [`crate::trng::Trng`] for `rand_seed`,
+    /// `mask_seed`, and `snonce`.
+    #[cfg(feature = "wifi-wpa3")]
+    pub fn connect_wpa3(
+        &mut self,
+        ap: &ApInfo,
+        passphrase: &[u8],
+        rand_seed: [u8; 32],
+        mask_seed: [u8; 32],
+        snonce: [u8; 32],
+        timeout_ms: u32,
+    ) -> Result<u16, Error> {
+        let result = self.join_wpa3(ap, passphrase, rand_seed, mask_seed, snonce, timeout_ms);
+        if result.is_err() {
+            self.reset_link();
+        }
+        result
+    }
+
+    #[cfg(feature = "wifi-wpa3")]
+    fn join_wpa3(
+        &mut self,
+        ap: &ApInfo,
+        passphrase: &[u8],
+        rand_seed: [u8; 32],
+        mask_seed: [u8; 32],
+        snonce: [u8; 32],
+        timeout_ms: u32,
+    ) -> Result<u16, Error> {
+        use crate::wifi_wpa2::{CIPHER_CCMP, CcmpSession, Pairwise, aes_key_unwrap, parse_gtk_kde};
+        use crate::wifi_wpa3::{
+            IgtkSession, SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_ptk_sha256,
+            derive_pwe_hnp, eapol_key_mic_sha256, verify_eapol_key_mic_sha256,
+        };
+
+        self.reset_link();
+        if ap.spp_amsdu_required {
+            return Err(Error::ConnectFailed);
+        }
+
+        // Precompute PWE + SAE Commit before switching radio into active STA mode.
+        let pwe = derive_pwe_hnp(passphrase, &self.mac, &ap.bssid).ok_or(Error::ConnectFailed)?;
+        let mut sae = SaeSession::new(pwe, rand_seed, mask_seed).ok_or(Error::ConnectFailed)?;
+
+        self.set_channel(ap.channel)?;
+        self.set_bssid(ap.bssid);
+        self.set_sta_mode();
+
+        let dur_us = u64::from(timeout_ms).saturating_mul(1000);
+        let mut rx_buf = [0u8; 2352];
+
+        // 1. SAE Authentication Commit (algo=3, seq=1, status=0)
+        let mut commit_frame = [0u8; 30 + 98];
+        commit_frame[0] = 0xB0;
+        commit_frame[4..10].copy_from_slice(&ap.bssid);
+        commit_frame[10..16].copy_from_slice(&self.mac);
+        commit_frame[16..22].copy_from_slice(&ap.bssid);
+        commit_frame[22..24].copy_from_slice(&self.next_seq_ctrl());
+        commit_frame[24..26].copy_from_slice(&3u16.to_le_bytes()); // SAE
+        commit_frame[26..28].copy_from_slice(&1u16.to_le_bytes()); // Commit
+        commit_frame[28..30].copy_from_slice(&0u16.to_le_bytes()); // Status 0
+        commit_frame[30..128].copy_from_slice(&sae.own_commit().to_bytes());
+        if !self.send_raw_80211(&commit_frame, RATE_1M_DSSS)? {
+            return Err(Error::ConnectFailed);
+        }
+
+        let start_us = mtime_now_us();
+        let mut peer_commit = None;
+        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+            if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
+                if copied >= 30 + 98 + 4
+                    && rx_buf[0] == 0xB0
+                    && rx_buf[4..10] == self.mac
+                    && rx_buf[10..16] == ap.bssid
+                    && rx_buf[16..22] == ap.bssid
+                {
+                    let algo = u16::from_le_bytes([rx_buf[24], rx_buf[25]]);
+                    let seq = u16::from_le_bytes([rx_buf[26], rx_buf[27]]);
+                    let status = u16::from_le_bytes([rx_buf[28], rx_buf[29]]);
+                    if algo == 3 && seq == 1 && status == 0 {
+                        peer_commit = SaeCommit::from_bytes(&rx_buf[30..copied - 4]);
+                        break;
+                    }
+                    return Err(Error::ConnectFailed);
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        let peer_commit = peer_commit.ok_or(Error::ConnectFailed)?;
+        let sae_keys = sae
+            .process_peer_commit(&peer_commit)
+            .ok_or(Error::ConnectFailed)?;
+
+        // 2. SAE Authentication Confirm (algo=3, seq=2, status=0)
+        let own_confirm = sae.build_confirm(&sae_keys.kck, &peer_commit);
+        let mut confirm_frame = [0u8; 30 + 34];
+        confirm_frame[0] = 0xB0;
+        confirm_frame[4..10].copy_from_slice(&ap.bssid);
+        confirm_frame[10..16].copy_from_slice(&self.mac);
+        confirm_frame[16..22].copy_from_slice(&ap.bssid);
+        confirm_frame[22..24].copy_from_slice(&self.next_seq_ctrl());
+        confirm_frame[24..26].copy_from_slice(&3u16.to_le_bytes()); // SAE
+        confirm_frame[26..28].copy_from_slice(&2u16.to_le_bytes()); // Confirm
+        confirm_frame[28..30].copy_from_slice(&0u16.to_le_bytes()); // Status 0
+        confirm_frame[30..64].copy_from_slice(&own_confirm);
+        if !self.send_raw_80211(&confirm_frame, RATE_1M_DSSS)? {
+            return Err(Error::ConnectFailed);
+        }
+
+        let start_us = mtime_now_us();
+        let mut confirmed = false;
+        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+            if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
+                if copied >= 30 + 34 + 4
+                    && rx_buf[0] == 0xB0
+                    && rx_buf[4..10] == self.mac
+                    && rx_buf[10..16] == ap.bssid
+                    && rx_buf[16..22] == ap.bssid
+                {
+                    let algo = u16::from_le_bytes([rx_buf[24], rx_buf[25]]);
+                    let seq = u16::from_le_bytes([rx_buf[26], rx_buf[27]]);
+                    let status = u16::from_le_bytes([rx_buf[28], rx_buf[29]]);
+                    if algo == 3
+                        && seq == 2
+                        && status == 0
+                        && sae.verify_peer_confirm(
+                            &sae_keys.kck,
+                            &peer_commit,
+                            &rx_buf[30..copied - 4],
+                        )
+                    {
+                        confirmed = true;
+                        break;
+                    }
+                    return Err(Error::ConnectFailed);
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        if !confirmed {
+            return Err(Error::ConnectFailed);
+        }
+
+        // 3. Association Request with WPA3-SAE RSN IE (AKM 8, MFPC+MFPR, BIP-CMAC-128)
+        let group_cipher = ap.rsn_group_cipher.unwrap_or(CIPHER_CCMP);
+        let rsn_ie = build_wpa3_rsn_ie(group_cipher);
+        let aid = self.assoc_with_rsn(ap, Some(&rsn_ie), timeout_ms)?;
+
+        // 4. AKM 8 4-way EAPOL-Key handshake (KDF-SHA256-384, HMAC-SHA256-128 MIC, Version 0)
+        let mut eth_buf = [0u8; 512];
+        let start_us = mtime_now_us();
+        let mut msg1_replay = [0u8; 8];
+        let mut anonce = [0u8; 32];
+        let mut got_msg1 = false;
+        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
+                if n >= 14 + 99
+                    && eth_buf[12] == 0x88
+                    && eth_buf[13] == 0x8E
+                    && eth_buf[14 + 1] == 3
+                    && eth_buf[14 + 4] == 2
+                {
+                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
+                    if (key_info & 0x0188) == 0x0088 {
+                        msg1_replay.copy_from_slice(&eth_buf[14 + 9..14 + 17]);
+                        anonce.copy_from_slice(&eth_buf[14 + 17..14 + 49]);
+                        got_msg1 = true;
+                        break;
+                    }
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        if !got_msg1 {
+            return Err(Error::ConnectFailed);
+        }
+
+        let ptk = derive_ptk_sha256(&sae_keys.pmk, &ap.bssid, &self.mac, &anonce, &snonce);
+
+        // EAPOL-Key Message 2 (Key Info = 0x0108: Version=0 for AKM 8, Pairwise, MIC)
+        let eapol_body_len = 95 + rsn_ie.len();
+        let mut m2 = [0u8; 14 + 4 + 95 + 28];
+        m2[0..6].copy_from_slice(&ap.bssid);
+        m2[6..12].copy_from_slice(&self.mac);
+        m2[12..14].copy_from_slice(&0x888Eu16.to_be_bytes());
+        let ep = &mut m2[14..];
+        ep[0] = 2; // 802.1X-2004
+        ep[1] = 3; // EAPOL-Key
+        ep[2..4].copy_from_slice(&(eapol_body_len as u16).to_be_bytes());
+        ep[4] = 2; // RSN Key Descriptor
+        ep[5..7].copy_from_slice(&0x0108u16.to_be_bytes());
+        ep[7..9].copy_from_slice(&16u16.to_be_bytes());
+        ep[9..17].copy_from_slice(&msg1_replay);
+        ep[17..49].copy_from_slice(&snonce);
+        ep[97..99].copy_from_slice(&(rsn_ie.len() as u16).to_be_bytes());
+        ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
+        let mic2 = eapol_key_mic_sha256(&ptk.kck, ep);
+        ep[81..97].copy_from_slice(&mic2);
+        if !self.send_ethernet(&m2)? {
+            return Err(Error::ConnectFailed);
+        }
+
+        let mut msg3_replay = [0u8; 8];
+        let mut gtk = None;
+        let mut igtk = None;
+        let mut got_msg3 = false;
+        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
+                if n >= 14 + 99
+                    && eth_buf[12] == 0x88
+                    && eth_buf[13] == 0x8E
+                    && eth_buf[14 + 1] == 3
+                    && eth_buf[14 + 4] == 2
+                {
+                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
+                    if (key_info & 0x0188) == 0x0188 {
+                        let body_len =
+                            u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
+                        let eapol_len = (4 + body_len).min(n - 14);
+                        let eapol = &eth_buf[14..14 + eapol_len];
+                        if !verify_eapol_key_mic_sha256(&ptk.kck, eapol) {
+                            continue;
+                        }
+                        msg3_replay.copy_from_slice(&eapol[9..17]);
+                        let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
+                        if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
+                            let mut unwrapped = [0u8; 256];
+                            if let Some(ulen) =
+                                aes_key_unwrap(&ptk.kek, &eapol[99..99 + kd_len], &mut unwrapped)
+                            {
+                                gtk = parse_gtk_kde(&unwrapped[..ulen]);
+                                igtk = IgtkSession::parse_igtk_kde(&unwrapped[..ulen]);
+                            }
+                        }
+                        got_msg3 = true;
+                        break;
+                    }
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        if !got_msg3 {
+            return Err(Error::ConnectFailed);
+        }
+
+        // EAPOL-Key Message 4 (Key Info = 0x0308: Version=0, Pairwise, MIC, Secure)
+        let mut m4 = [0u8; 14 + 4 + 95];
+        m4[0..6].copy_from_slice(&ap.bssid);
+        m4[6..12].copy_from_slice(&self.mac);
+        m4[12..14].copy_from_slice(&0x888Eu16.to_be_bytes());
+        let ep4 = &mut m4[14..];
+        ep4[0] = 2;
+        ep4[1] = 3;
+        ep4[2..4].copy_from_slice(&95u16.to_be_bytes());
+        ep4[4] = 2;
+        ep4[5..7].copy_from_slice(&0x0308u16.to_be_bytes());
+        ep4[9..17].copy_from_slice(&msg3_replay);
+        let mic4 = eapol_key_mic_sha256(&ptk.kck, ep4);
+        ep4[81..97].copy_from_slice(&mic4);
+        if !self.send_ethernet(&m4)? {
+            return Err(Error::ConnectFailed);
+        }
+
+        let pairwise = Pairwise::Host(ptk.tk);
+        #[cfg(feature = "wifi-ht")]
+        let pairwise = if self.mode != Mode::Legacy {
+            Self::program_peer(Some(self.bssid), Some(&ptk.tk))?;
+            Pairwise::Nxmac
+        } else {
+            pairwise
+        };
+        self.ccmp = Some(CcmpSession::new(pairwise, gtk));
+        self.igtk = igtk;
+        self.pmf = true;
+        self.associated = true;
+        self.last_rx_us = mtime_now_us();
+        #[cfg(feature = "wifi-ht")]
+        {
+            self.finish_rx_setup();
+            self.request_tx_ba();
+        }
+        Ok(aid)
+    }
+
     fn tx_rate(&self) -> u32 {
         #[cfg(feature = "wifi-ht")]
         if self.ccmp.is_some() {
@@ -1988,10 +2314,46 @@ impl<'d> Wifi<'d> {
             return None;
         }
 
-        // Track AP Deauth (0xC0) or Disassoc (0xA0) addressed to us.
-        if (fc0 == 0xC0 || fc0 == 0xA0) && mpdu[4..10] == self.mac && mpdu[10..16] == self.bssid {
-            self.reset_link();
-            return None;
+        // Track AP Deauth (0xC0) or Disassoc (0xA0) addressed to us (or broadcast under PMF).
+        if (fc0 == 0xC0 || fc0 == 0xA0) && mpdu[10..16] == self.bssid {
+            let da_unicast = mpdu[4..10] == self.mac;
+            let da_group = (mpdu[4] & 1) != 0;
+            #[cfg(feature = "wifi-wpa3")]
+            if self.pmf {
+                if da_unicast {
+                    // Reject unprotected unicast Deauth/Disassoc when PMF is active.
+                    if (fc1 & 0x40) != 0
+                        && let Some(ccmp) = self.ccmp.as_mut()
+                    {
+                        let (hdr, body) = mpdu[..mpdu_len].split_at_mut(24);
+                        if ccmp
+                            .decrypt_data_mpdu(
+                                hdr,
+                                body,
+                                #[cfg(feature = "wifi-ht")]
+                                status,
+                                self.hw_aes.as_mut(),
+                            )
+                            .is_some()
+                        {
+                            self.reset_link();
+                        }
+                    }
+                    return None;
+                }
+                if da_group
+                    && let Some(igtk) = self.igtk.as_mut()
+                    && igtk.verify_mmie(&mpdu[..mpdu_len])
+                {
+                    self.reset_link();
+                }
+                return None;
+            }
+            if da_unicast {
+                self.reset_link();
+                return None;
+            }
+            let _ = da_group;
         }
 
         if mpdu_len < 32 {
@@ -2213,6 +2575,9 @@ impl<'d> Wifi<'d> {
                         if let Some(cipher) = ap.rsn_group_cipher {
                             existing.rsn_group_cipher = Some(cipher);
                             existing.spp_amsdu_required |= ap.spp_amsdu_required;
+                            existing.sae_supported |= ap.sae_supported;
+                            existing.mfpc |= ap.mfpc;
+                            existing.mfpr |= ap.mfpr;
                         }
                         if existing.ssid_len == 0 && ap.ssid_len > 0 {
                             existing.ssid = ap.ssid;
@@ -2765,6 +3130,9 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
     let mut channel = fallback_channel;
     let mut rsn_group_cipher = None;
     let mut spp_amsdu_required = false;
+    let mut sae_supported = false;
+    let mut mfpc = false;
+    let mut mfpr = false;
     let mut idx = 36usize;
     while idx + 2 <= frame.len() {
         let id = frame[idx];
@@ -2789,15 +3157,25 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
                 let mut gc = [0u8; 4];
                 gc.copy_from_slice(&frame[idx + 4..idx + 8]);
                 rsn_group_cipher = Some(gc);
-                // RSN capabilities follow two variable-length suite lists.
+                // RSN capabilities follow pairwise cipher and AKM suite lists.
                 let mut rest = &frame[idx + 8..idx + 2 + len];
-                for _ in 0..2 {
+                for list_idx in 0..2 {
                     if rest.is_empty() {
                         break;
                     }
                     let count = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
-                    rest = rest.get(2 + 4 * usize::from(count)..)?;
+                    let list_bytes = 4 * usize::from(count);
+                    let suites = rest.get(2..2 + list_bytes)?;
+                    if list_idx == 1 {
+                        sae_supported |= suites
+                            .as_chunks::<4>()
+                            .0
+                            .contains(&[0x00, 0x0F, 0xAC, 0x08]);
+                    }
+                    rest = rest.get(2 + list_bytes..)?;
                 }
+                mfpr |= rest.first().is_some_and(|b| b & 0x40 != 0);
+                mfpc |= rest.first().is_some_and(|b| b & 0x80 != 0);
                 spp_amsdu_required |= rest.get(1).is_some_and(|b| b & 8 != 0);
             }
             _ => {}
@@ -2813,6 +3191,9 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
         rssi_dbm,
         rsn_group_cipher,
         spp_amsdu_required,
+        sae_supported,
+        mfpc,
+        mfpr,
     })
 }
 

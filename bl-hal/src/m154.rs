@@ -15,12 +15,12 @@ use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::Peri;
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
 use crate::peripherals::M154;
 use crate::rf::{self, RadioClient, RadioLease};
-use crate::Peri;
 
 pub use crate::rf::CalSummary;
 
@@ -556,7 +556,9 @@ impl<'d, M: Mode> Radio<'d, M> {
     /// Tune the radio to an IEEE 802.15.4 channel (`11..=26`).
     pub fn set_channel(&mut self, channel: Channel) {
         self.channel = channel;
-        pac::M154.ctrl().modify(|w| w.set_freq_mhz(channel.freq_mhz()));
+        pac::M154
+            .ctrl()
+            .modify(|w| w.set_freq_mhz(channel.freq_mhz()));
     }
 
     /// Set the 16-bit PAN ID used by hardware frame filtering (mirrors slot 2 when `rx_filter` bit 12 is clear).
@@ -666,7 +668,8 @@ fn m154_init_hw(config: Config) {
     m.rx_ctrl().modify(|v| *v &= !0x0100);
     m.mac_cfg1().modify(|v| *v |= 1);
     m.rx_cfg().modify(|v| *v &= !0x20);
-    m.tx_ctrl().modify(|v| *v = (*v & 0xFFFF_00FF) | 0x0000_4000);
+    m.tx_ctrl()
+        .modify(|v| *v = (*v & 0xFFFF_00FF) | 0x0000_4000);
     m.rx_filter().modify(|v| *v |= 0x0100);
 
     // Enable BZ/RF hardware arbiter (coex arbiter 0x2492_xxxx is owned by crate::rf).
@@ -685,7 +688,8 @@ fn m154_init_hw(config: Config) {
     m.int_en().write_value(mask);
 
     // Apply user config (M154 hardware tunes the RF LO automatically from ctrl.freq_mhz).
-    m.ctrl().modify(|w| w.set_freq_mhz(config.channel.freq_mhz()));
+    m.ctrl()
+        .modify(|w| w.set_freq_mhz(config.channel.freq_mhz()));
     m.pan_short().modify(|w| {
         w.set_pan_id(config.pan_id);
         w.set_short_addr(config.short_addr);
@@ -839,9 +843,8 @@ mod openthread_impl {
     use core::task::Poll;
 
     use openthread_driver::radio::{
-        Capabilities, Config as OtConfig, PsduRxInfo, PsduTxInfo, RSSI_INVALID,
-        Radio as OtRadio, RadioCaps, RadioClock, RadioError, RadioErrorKind, RadioEvent,
-        SrcMatchConfig,
+        Capabilities, Config as OtConfig, PsduRxInfo, PsduTxInfo, RSSI_INVALID, Radio as OtRadio,
+        RadioCaps, RadioClock, RadioError, RadioErrorKind, RadioEvent, SrcMatchConfig,
     };
 
     use super::{

@@ -8,9 +8,7 @@ use core::task::Poll;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
-use crate::interrupt::typelevel::{
-    Binding, Handler, Interrupt as _, TIMER0_CH0, TIMER0_CH1,
-};
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _, TIMER0_CH0, TIMER0_CH1};
 use crate::pac;
 use crate::pac::timer::vals::ClkSrc;
 use crate::peripherals::TIMER0;

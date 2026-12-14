@@ -371,7 +371,9 @@ impl Aes<'_> {
         input: &[u8],
         mut output: AesOutput<'_>,
     ) -> Result<(), Error> {
-        if matches!(&output, AesOutput::All(buf) if input.len() != buf.len()) || !input.len().is_multiple_of(16) {
+        if matches!(&output, AesOutput::All(buf) if input.len() != buf.len())
+            || !input.len().is_multiple_of(16)
+        {
             return Err(Error::InvalidLength);
         }
         if input.is_empty() {
@@ -402,8 +404,7 @@ impl Aes<'_> {
             AesKey::Aes256(k) => k,
         };
         for (i, chunk) in key_bytes.as_chunks::<4>().0.iter().enumerate() {
-            regs.se_aes_0_key(i)
-                .write_value(u32::from_le_bytes(*chunk));
+            regs.se_aes_0_key(i).write_value(u32::from_le_bytes(*chunk));
         }
 
         let in_dma = uncached_addr(AES_IN.0.get().cast::<u8>());
@@ -421,7 +422,12 @@ impl Aes<'_> {
             // be unaligned. Use word accesses only on the uncached DMA side.
             let (words, _) = input[offset..offset + chunk_len].as_chunks::<4>();
             for (i, word) in words.iter().enumerate() {
-                unsafe { in_dma.cast::<u32>().add(i).write_volatile(u32::from_ne_bytes(*word)) };
+                unsafe {
+                    in_dma
+                        .cast::<u32>()
+                        .add(i)
+                        .write_volatile(u32::from_ne_bytes(*word))
+                };
             }
             fence_before_dma();
 
@@ -456,11 +462,14 @@ impl Aes<'_> {
             let end = offset + chunk_len;
             let (start, dst): (usize, &mut [u8]) = match &mut output {
                 AesOutput::All(buf) => (0, &mut buf[offset..end]),
-                AesOutput::FinalBlock(block) if end == input.len() => (chunk_len - 16, &mut block[..]),
+                AesOutput::FinalBlock(block) if end == input.len() => {
+                    (chunk_len - 16, &mut block[..])
+                }
                 AesOutput::FinalBlock(_) => (0, &mut []),
             };
             for (i, word) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *word = unsafe { out_dma.cast::<u32>().add(start / 4 + i).read_volatile() }.to_ne_bytes();
+                *word = unsafe { out_dma.cast::<u32>().add(start / 4 + i).read_volatile() }
+                    .to_ne_bytes();
             }
 
             offset += chunk_len;
@@ -552,7 +561,14 @@ impl Aes<'_> {
         let mut mac = [0u8; 16];
         let mut absorb = |bytes: &[u8]| {
             let iv = mac;
-            self.run(2, false, AesKey::Aes128(key), Some(&iv), bytes, AesOutput::FinalBlock(&mut mac))
+            self.run(
+                2,
+                false,
+                AesKey::Aes128(key),
+                Some(&iv),
+                bytes,
+                AesOutput::FinalBlock(&mut mac),
+            )
         };
         let header_len = (18 + aad.len()).next_multiple_of(16);
         absorb(&hdr_blks[..header_len])?;
@@ -561,7 +577,7 @@ impl Aes<'_> {
             absorb(blocks.as_flattened())?;
         }
         if !tail.is_empty() {
-            let mut last = [0;16];
+            let mut last = [0; 16];
             last[..tail.len()].copy_from_slice(tail);
             absorb(&last)?;
         }

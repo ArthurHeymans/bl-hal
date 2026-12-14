@@ -160,7 +160,11 @@ impl ReadNorFlash for Flash<'_> {
                 0,
             )
         });
-        if rc == 0 { Ok(()) } else { Err(Error::RomError) }
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::RomError)
+        }
     }
 
     fn capacity(&self) -> usize {
@@ -221,6 +225,10 @@ impl NorFlash for Flash<'_> {
                 0,
             )
         });
-        if rc == 0 { Ok(()) } else { Err(Error::RomError) }
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::RomError)
+        }
     }
 }

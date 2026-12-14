@@ -33,6 +33,8 @@ pub mod wifi;
 mod wifi_agcmem;
 #[cfg(feature = "wifi-net")]
 mod wifi_wpa2;
+#[cfg(feature = "wifi-wpa3")]
+pub mod wifi_wpa3;
 
 /// Operating modes for peripherals (blocking vs. interrupt-driven async).
 pub mod mode {
