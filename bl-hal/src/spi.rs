@@ -240,8 +240,7 @@ where
 /// SPI master bus driver, parameterized by [`Blocking`] or [`Async`] mode.
 pub struct Spi<'d, T: Instance, M: Mode = Blocking> {
     _peri: Peri<'d, T>,
-    tx_dma: Option<DmaChannel<'d, M>>,
-    rx_dma: Option<DmaChannel<'d, M>>,
+    dma: Option<(DmaChannel<'d, M>, DmaChannel<'d, M>)>,
     _mode: PhantomData<M>,
 }
 
@@ -273,14 +272,13 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         Ok(spi)
     }
 
-    /// Attach owned TX and RX DMA channels to this async SPI bus.
+    /// Attach owned TX and RX DMA channels as a duplex pair to this async SPI bus.
     pub fn with_dma(
         mut self,
         tx_dma: DmaChannel<'d, Async>,
         rx_dma: DmaChannel<'d, Async>,
     ) -> Self {
-        self.tx_dma = Some(tx_dma);
-        self.rx_dma = Some(rx_dma);
+        self.dma = Some((tx_dma, rx_dma));
         self
     }
 
@@ -346,7 +344,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         if words.is_empty() {
             return Ok(());
         }
-        if let (Some(tx_dma), Some(rx_dma)) = (self.tx_dma.as_mut(), self.rx_dma.as_mut()) {
+        if let Some((tx_dma, rx_dma)) = self.dma.as_mut() {
             let regs = T::regs();
             regs.fifo_config_0().modify(|w| {
                 w.set_tx_fifo_clr(true);
@@ -356,7 +354,6 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
             });
             let _guard = SpiDmaGuard { regs };
             let len = words.len();
-            let dummy: u8 = 0xFF;
             let rx_fut = unsafe {
                 rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), words)
             };
@@ -364,7 +361,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 tx_dma.write_repeat_to_periph(
                     T::tx_dma_request(),
                     regs.fifo_wdata().as_ptr(),
-                    &dummy,
+                    0xFFu8,
                     len,
                 )
             };
@@ -380,7 +377,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         if words.is_empty() {
             return Ok(());
         }
-        if let (Some(tx_dma), Some(rx_dma)) = (self.tx_dma.as_mut(), self.rx_dma.as_mut()) {
+        if let Some((tx_dma, rx_dma)) = self.dma.as_mut() {
             let regs = T::regs();
             regs.fifo_config_0().modify(|w| {
                 w.set_tx_fifo_clr(true);
@@ -389,12 +386,10 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 w.set_dma_rx_en(true);
             });
             let _guard = SpiDmaGuard { regs };
-            let mut sink: u8 = 0;
             let rx_fut = unsafe {
-                rx_dma.read_discard_from_periph(
+                rx_dma.read_discard_from_periph::<u8>(
                     T::rx_dma_request(),
                     regs.fifo_rdata().as_ptr(),
-                    &mut sink,
                     words.len(),
                 )
             };
@@ -414,7 +409,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
             return Ok(());
         }
         if read.len() == write.len()
-            && let (Some(tx_dma), Some(rx_dma)) = (self.tx_dma.as_mut(), self.rx_dma.as_mut())
+            && let Some((tx_dma, rx_dma)) = self.dma.as_mut()
         {
             let regs = T::regs();
             regs.fifo_config_0().modify(|w| {
@@ -574,8 +569,7 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
 
         Ok(Self {
             _peri: peri,
-            tx_dma: None,
-            rx_dma: None,
+            dma: None,
             _mode: PhantomData,
         })
     }
