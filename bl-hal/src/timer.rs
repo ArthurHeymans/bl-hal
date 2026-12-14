@@ -8,7 +8,9 @@ use core::task::Poll;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
-use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _, TIMER0_CH0, TIMER0_CH1};
+use crate::interrupt::typelevel::{
+    Binding, Handler, Interrupt as _, TIMER0_CH0, TIMER0_CH1, TIMER0_WDT,
+};
 use crate::pac;
 use crate::pac::timer::vals::ClkSrc;
 use crate::peripherals::TIMER0;
@@ -18,8 +20,10 @@ const WDT_KEY2: u16 = 0xEB10;
 
 static CH0_WAKER: AtomicWaker = AtomicWaker::new();
 static CH1_WAKER: AtomicWaker = AtomicWaker::new();
+static WDT_WAKER: AtomicWaker = AtomicWaker::new();
 static CH0_FIRED: AtomicBool = AtomicBool::new(false);
 static CH1_FIRED: AtomicBool = AtomicBool::new(false);
+static WDT_FIRED: AtomicBool = AtomicBool::new(false);
 
 /// Interrupt handler for `TIMER0` channel 0 (`TIMER0_CH0`, IRQ 52).
 pub struct Ch0InterruptHandler;
@@ -47,14 +51,59 @@ impl Handler<TIMER0_CH1> for Ch1InterruptHandler {
     }
 }
 
-/// Watchdog expiration action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WdtMode {
-    /// Generate a `TIMER0_WDT` interrupt on match.
-    Interrupt,
-    /// Trigger a full chip reset on match.
-    Reset,
+/// Interrupt handler for `TIMER0` watchdog (`TIMER0_WDT`, IRQ 54).
+pub struct WdtInterruptHandler;
+
+impl Handler<TIMER0_WDT> for WdtInterruptHandler {
+    unsafe fn on_interrupt() {
+        let regs = pac::TIMER0;
+        regs.wfar().write(|w| w.set_key(WDT_KEY1));
+        regs.wsar().write(|w| w.set_key(WDT_KEY2));
+        regs.wicr().write(|w| w.set_wiclr(true));
+        WDT_FIRED.store(true, Ordering::Release);
+        WDT_WAKER.wake();
+    }
 }
+
+/// Sealed typestate markers for [`Watchdog`].
+pub mod wdt_state {
+    pub(crate) trait SealedState {}
+    pub(crate) trait SealedInactive: SealedState {}
+    pub(crate) trait SealedRunning: SealedState {}
+
+    /// Watchdog state before software has configured or stopped it.
+    pub struct Unconfigured;
+    /// Watchdog explicitly stopped by software.
+    pub struct Stopped;
+    /// Watchdog running in chip-reset mode.
+    pub struct Reset;
+    /// Watchdog running in interrupt mode (`TIMER0_WDT` bound).
+    pub struct Interrupt;
+
+    impl SealedState for Unconfigured {}
+    impl SealedInactive for Unconfigured {}
+    impl SealedState for Stopped {}
+    impl SealedInactive for Stopped {}
+    impl SealedState for Reset {}
+    impl SealedRunning for Reset {}
+    impl SealedState for Interrupt {}
+    impl SealedRunning for Interrupt {}
+}
+
+/// Marker trait for all [`Watchdog`] typestates.
+#[allow(private_bounds)]
+pub trait WdtState: wdt_state::SealedState {}
+impl<T: wdt_state::SealedState> WdtState for T {}
+
+/// Marker trait for inactive/configurable [`Watchdog`] states (`Unconfigured`, `Stopped`).
+#[allow(private_bounds)]
+pub trait WdtInactive: wdt_state::SealedInactive {}
+impl<T: wdt_state::SealedInactive> WdtInactive for T {}
+
+/// Marker trait for running [`Watchdog`] states (`Reset`, `Interrupt`).
+#[allow(private_bounds)]
+pub trait WdtRunning: wdt_state::SealedRunning {}
+impl<T: wdt_state::SealedRunning> WdtRunning for T {}
 
 /// Timer/Watchdog clock source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +130,7 @@ impl ClockSource {
 pub struct TimerParts<'d> {
     pub ch0: HardwareTimer<'d, 0>,
     pub ch1: HardwareTimer<'d, 1>,
-    pub wdt: Watchdog<'d>,
+    pub wdt: Watchdog<'d, wdt_state::Unconfigured>,
 }
 
 /// Split `TIMER0` into its two independent 32-bit timers and the watchdog.
@@ -98,6 +147,7 @@ pub fn split<'d>(_peri: Peri<'d, TIMER0>) -> TimerParts<'d> {
         },
         wdt: Watchdog {
             _marker: PhantomData,
+            _state: PhantomData,
         },
     }
 }
@@ -306,15 +356,16 @@ impl<const CH: u8> Drop for HardwareTimer<'_, CH> {
     }
 }
 
-/// 16-bit hardware Watchdog (`TIMER0` WDT).
+/// 16-bit hardware Watchdog (`TIMER0` WDT) with typestate mode enforcement.
 ///
-/// Dropping `Watchdog` intentionally does **not** disable a running watchdog; call
-/// [`Watchdog::stop`] explicitly to disarm it.
-pub struct Watchdog<'d> {
+/// Dropping a running `Watchdog` intentionally does **not** disable the hardware watchdog;
+/// call [`Watchdog::stop`] explicitly to disarm it.
+pub struct Watchdog<'d, S: WdtState = wdt_state::Unconfigured> {
     _marker: PhantomData<&'d mut TIMER0>,
+    _state: PhantomData<S>,
 }
 
-impl Watchdog<'_> {
+impl<S: WdtState> Watchdog<'_, S> {
     #[inline]
     fn unlock() {
         let regs = pac::TIMER0;
@@ -322,15 +373,21 @@ impl Watchdog<'_> {
         regs.wsar().write(|w| w.set_key(WDT_KEY2));
     }
 
-    /// Configure and start the watchdog with `clock`, `divider` (divides by `divider + 1`),
-    /// `compare` match count (`0..=65535`), and `mode`.
-    pub fn start(&mut self, clock: ClockSource, divider: u8, compare: u16, mode: WdtMode) {
+    /// Returns `true` if the previous chip reset was caused by the watchdog.
+    #[inline]
+    pub fn was_reset(&self) -> bool {
+        pac::TIMER0.wsr().read().wts()
+    }
+}
+
+impl<'d, S: WdtInactive> Watchdog<'d, S> {
+    fn configure_and_start(clock: ClockSource, divider: u8, compare: u16, reset_on_match: bool) {
         let regs = pac::TIMER0;
         critical_section::with(|_| {
             Self::unlock();
             regs.wmer().modify(|w| {
                 w.set_we(false);
-                w.set_wrie(mode == WdtMode::Reset);
+                w.set_wrie(reset_on_match);
             });
 
             regs.tccr().modify(|w| w.set_cs_wdt(clock.to_pac()));
@@ -347,27 +404,58 @@ impl Watchdog<'_> {
         });
     }
 
+    /// Configure and start the watchdog in chip-reset mode.
+    pub fn start_reset(
+        self,
+        clock: ClockSource,
+        divider: u8,
+        compare: u16,
+    ) -> Watchdog<'d, wdt_state::Reset> {
+        Self::configure_and_start(clock, divider, compare, true);
+        Watchdog {
+            _marker: PhantomData,
+            _state: PhantomData,
+        }
+    }
+
+    /// Configure and start the watchdog in interrupt mode (`TIMER0_WDT` IRQ 54 bound).
+    pub fn start_interrupt(
+        self,
+        clock: ClockSource,
+        divider: u8,
+        compare: u16,
+        _irq: impl Binding<TIMER0_WDT, WdtInterruptHandler>,
+    ) -> Watchdog<'d, wdt_state::Interrupt> {
+        WDT_FIRED.store(false, Ordering::Release);
+        crate::rt::enable_irq(TIMER0_WDT::IRQ);
+        Self::configure_and_start(clock, divider, compare, false);
+        Watchdog {
+            _marker: PhantomData,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl<'d> Watchdog<'d, wdt_state::Unconfigured> {
+    /// Explicitly stop the watchdog (e.g. if a bootloader left it running).
+    pub fn stop(self) -> Watchdog<'d, wdt_state::Stopped> {
+        critical_section::with(|_| {
+            Self::unlock();
+            pac::TIMER0.wmer().modify(|w| w.set_we(false));
+        });
+        Watchdog {
+            _marker: PhantomData,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl<'d, S: WdtRunning> Watchdog<'d, S> {
     /// Reset (feed/pet) the watchdog counter back to 0.
     pub fn feed(&mut self) {
         critical_section::with(|_| {
             Self::unlock();
             pac::TIMER0.wcr().write(|w| w.set_wcr(true));
-        });
-    }
-
-    /// Clear a pending watchdog interrupt (`WICR`).
-    pub fn clear_interrupt(&mut self) {
-        critical_section::with(|_| {
-            Self::unlock();
-            pac::TIMER0.wicr().write(|w| w.set_wiclr(true));
-        });
-    }
-
-    /// Stop and disable the watchdog.
-    pub fn stop(&mut self) {
-        critical_section::with(|_| {
-            Self::unlock();
-            pac::TIMER0.wmer().modify(|w| w.set_we(false));
         });
     }
 
@@ -377,9 +465,40 @@ impl Watchdog<'_> {
         pac::TIMER0.wvr().read().cnt()
     }
 
-    /// Returns `true` if the previous chip reset was caused by the watchdog.
-    #[inline]
-    pub fn was_reset(&self) -> bool {
-        pac::TIMER0.wsr().read().wts()
+    /// Stop and disable the watchdog, transitioning to [`wdt_state::Stopped`].
+    pub fn stop(self) -> Watchdog<'d, wdt_state::Stopped> {
+        critical_section::with(|_| {
+            Self::unlock();
+            pac::TIMER0.wmer().modify(|w| w.set_we(false));
+            crate::rt::disable_irq(TIMER0_WDT::IRQ);
+        });
+        Watchdog {
+            _marker: PhantomData,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl Watchdog<'_, wdt_state::Interrupt> {
+    /// Clear a pending watchdog interrupt (`WICR`).
+    pub fn clear_interrupt(&mut self) {
+        critical_section::with(|_| {
+            Self::unlock();
+            pac::TIMER0.wicr().write(|w| w.set_wiclr(true));
+        });
+        WDT_FIRED.store(false, Ordering::Release);
+    }
+
+    /// Asynchronously wait for the watchdog match interrupt (`TIMER0_WDT`).
+    pub async fn wait_interrupt(&mut self) {
+        poll_fn(|cx| {
+            WDT_WAKER.register(cx.waker());
+            if WDT_FIRED.swap(false, Ordering::AcqRel) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }

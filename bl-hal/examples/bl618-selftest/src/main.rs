@@ -30,6 +30,7 @@ bind_interrupts!(struct Irqs {
     DMA0_ALL => dma::InterruptHandler;
     GPADC_DMA => adc::InterruptHandler;
     TIMER0_CH0 => bl_hal::timer::Ch0InterruptHandler;
+    TIMER0_WDT => bl_hal::timer::WdtInterruptHandler;
     M154_INT => bl_hal::m154::InterruptHandler;
     PDS_WAKEUP => bl_hal::pm::PdsWakeupHandler;
     HBN_OUT0 => bl_hal::pm::HbnOut0Handler;
@@ -313,14 +314,13 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         t.ch0.stop();
 
         // Watchdog on 1 kHz clock, div=0, compare=5000 (5s, Interrupt mode so safe)
-        t.wdt
-            .start(bl_hal::timer::ClockSource::Clk1k, 0, 5000, bl_hal::timer::WdtMode::Interrupt);
+        let mut wdt = t.wdt.start_interrupt(bl_hal::timer::ClockSource::Clk1k, 0, 5000, Irqs);
         Timer::after_millis(20).await;
-        let w_before = t.wdt.counter();
-        t.wdt.feed();
+        let w_before = wdt.counter();
+        wdt.feed();
         Timer::after_millis(2).await;
-        let w_after = t.wdt.counter();
-        t.wdt.stop();
+        let w_after = wdt.counter();
+        let _wdt = wdt.stop();
 
         let timer_pass = (9_500..=11_500).contains(&dt_us) && w_before >= 10 && w_after < w_before;
         line.clear();
