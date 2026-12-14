@@ -1928,9 +1928,10 @@ impl<'d> Wifi<'d> {
         Ok(acked)
     }
 
-    /// Poll for an incoming 802.11 Data frame (FromDS=1, LLC/SNAP, non-A-MSDU) from our
-    /// associated BSSID addressed to `self.mac` or broadcast/multicast, transparently decrypting
-    /// CCMP when a WPA2 session is active, and decapsulate it into an Ethernet II frame in `out`.
+    /// Poll for an incoming 802.11 Data frame (FromDS=1, LLC/SNAP, or A-MSDU under `wifi-ht`)
+    /// from our associated BSSID addressed to `self.mac` or broadcast/multicast, transparently
+    /// decrypting CCMP when a WPA2 session is active, and decapsulate it into an Ethernet II
+    /// frame in `out`.
     pub fn poll_rx_ethernet(&mut self, out: &mut [u8]) -> Option<usize> {
         #[cfg(feature = "wifi-ht")]
         if let Some(session) = self.ccmp.as_mut()
@@ -1938,7 +1939,15 @@ impl<'d> Wifi<'d> {
         {
             return Some(n);
         }
-        let mut storage = AlignedFrame([0u8; 1600]);
+        #[cfg(feature = "wifi-net")]
+        if !self.ingress_pending() {
+            return None;
+        }
+        #[cfg(feature = "wifi-ht")]
+        const RX_MPDU_LEN: usize = amsdu::RX_MPDU;
+        #[cfg(not(feature = "wifi-ht"))]
+        const RX_MPDU_LEN: usize = 1600;
+        let mut storage = AlignedFrame([0u8; RX_MPDU_LEN]);
         let mpdu = &mut storage.0;
         let (copied, frmlen, _, _format, status) = self.poll_mpdu(mpdu)?;
         #[cfg(not(feature = "wifi-ht"))]
@@ -1997,8 +2006,9 @@ impl<'d> Wifi<'d> {
         if mpdu_len < hdr_len + 8 {
             return None;
         }
-        // Reject A-MSDU subframes (QoS Control bit 7)
-        if is_qos && (mpdu[24] & 0x80) != 0 {
+        let is_amsdu = is_qos && (mpdu[24] & 0x80) != 0;
+        #[cfg(not(feature = "wifi-ht"))]
+        if is_amsdu {
             return None;
         }
         // addr1 = DA, addr2 = BSSID, addr3 = SA
@@ -2049,6 +2059,20 @@ impl<'d> Wifi<'d> {
 
         // A rejected or unauthenticated frame must not keep the link alive.
         self.last_rx_us = mtime_now_us();
+        #[cfg(feature = "wifi-ht")]
+        if is_amsdu {
+            let pn = authenticated?;
+            if da != self.mac {
+                return None;
+            }
+            #[cfg(feature = "wifi-he")]
+            if matches!(_format, 5..=7) {
+                ba::HE_RX.fetch_add(1, Ordering::Relaxed);
+            }
+            let tid = hdr[24] & 15;
+            let seq = u16::from_le_bytes([hdr[22], hdr[23]]) >> 4;
+            return self.handle_rx_amsdu(tid, seq, pn, llc_slice, out);
+        }
         if llc_slice.len() < 8 || llc_slice[0..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
             return None;
         }
@@ -2084,6 +2108,75 @@ impl<'d> Wifi<'d> {
             session.release(pn)?;
         }
         Some(eth_len)
+    }
+
+    #[cfg(feature = "wifi-ht")]
+    #[inline(never)]
+    fn handle_rx_amsdu(
+        &mut self,
+        tid: u8,
+        seq: u16,
+        pn: crate::wifi_wpa2::RxPn,
+        llc_slice: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let mut count = 0usize;
+        let mut off = 0usize;
+        let mut scratch = [0u8; 1536];
+        while off < llc_slice.len() {
+            let (eth_len, next) =
+                amsdu::parse_subframe(&llc_slice[off..], &self.mac, &mut scratch)?;
+            if eth_len != 0 {
+                if count == 0 && eth_len > out.len() {
+                    return None;
+                }
+                count += 1;
+            }
+            off += next;
+        }
+        let session = self.ccmp.as_mut()?;
+        let w = self.ba.active(tid)?;
+        if count == 0 {
+            if w.take_head(seq) {
+                session.release(pn)?;
+            }
+            return None;
+        }
+        let at_head = w.is_head(seq);
+        let needed = if at_head { count - 1 } else { count };
+        if needed != 0 && !w.has_free_slots(needed) {
+            ba::FULL.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let mut first_len = None;
+        let mut sub = 0u8;
+        off = 0;
+        while off < llc_slice.len() {
+            let (eth_len, next) =
+                amsdu::parse_subframe(&llc_slice[off..], &self.mac, &mut scratch)?;
+            off += next;
+            if eth_len == 0 {
+                continue;
+            }
+            let is_last = usize::from(sub) + 1 == count;
+            if at_head && sub == 0 {
+                out[..eth_len].copy_from_slice(&scratch[..eth_len]);
+                if is_last {
+                    w.take_head(seq);
+                    session.release(pn)?;
+                }
+                ba::RELEASED.fetch_add(1, Ordering::Relaxed);
+                first_len = Some(eth_len);
+            } else {
+                w.insert_subframe(seq, sub, is_last, pn, &scratch[..eth_len]);
+            }
+            sub = sub.saturating_add(1);
+        }
+        if at_head {
+            first_len
+        } else {
+            self.ba.pop(session, out)
+        }
     }
 
     /// Passively listen on `channel` (`1..=13`) for `duration_ms` and collect unique AP beacons /

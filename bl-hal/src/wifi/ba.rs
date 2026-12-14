@@ -69,6 +69,8 @@ struct Packet {
     arrived: u64,
     seq: u16,
     len: u16,
+    sub: u8,
+    last: bool,
 }
 type Payload = [u8; MAX_FRAME];
 
@@ -143,6 +145,7 @@ impl Default for RxStorage {
 struct Agreement {
     tid: u8,
     token: u8,
+    amsdu: bool,
     size: u16,
     requested_at: u64,
     head: u16,
@@ -226,14 +229,41 @@ impl Window {
         true
     }
 
+    pub(super) fn has_free_slots(&self, count: usize) -> bool {
+        self.slots[..self.data.len()]
+            .iter()
+            .filter(|s| s.is_none())
+            .count()
+            >= count
+    }
+
+    pub(super) fn is_head(&self, seq: u16) -> bool {
+        matches!(&self.state, State::Active(a) if a.head == seq && a.advance == 0)
+    }
+
     pub(super) fn insert(&mut self, seq: u16, pn: RxPn, frame: &[u8]) {
+        self.insert_subframe(seq, 0, true, pn, frame);
+    }
+
+    pub(super) fn insert_subframe(
+        &mut self,
+        seq: u16,
+        sub: u8,
+        last: bool,
+        pn: RxPn,
+        frame: &[u8],
+    ) {
         let State::Active(a) = &mut self.state else {
             return;
         };
         let distance = seq.wrapping_sub(a.head) & MASK;
         if distance >= HALF
             || frame.len() > MAX_FRAME
-            || self.slots.iter().flatten().any(|p| p.seq == seq)
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .any(|p| p.seq == seq && p.sub == sub)
         {
             return;
         }
@@ -254,6 +284,8 @@ impl Window {
             arrived,
             seq,
             len: frame.len() as u16,
+            sub,
+            last,
         });
         if distance != 0 {
             BUFFERED.fetch_add(1, Relaxed);
@@ -270,26 +302,27 @@ impl Window {
         let now = embassy_time_driver::now();
         loop {
             let mut first = None;
-            let mut gap = HALF;
+            let mut gap = (HALF, u8::MAX);
             for (index, slot) in self.slots[..self.data.len()].iter().enumerate() {
                 if let Some(p) = slot {
                     let d = p.seq.wrapping_sub(a.head) & MASK;
                     if draining || now.wrapping_sub(p.arrived) >= GAP_TICKS {
                         a.advance = a.advance.max(d);
                     }
-                    if d < gap {
-                        gap = d;
+                    let key = (d, p.sub);
+                    if key < gap {
+                        gap = key;
                         first = Some(index);
                     }
                 }
             }
-            let skip = gap.min(a.advance);
+            let skip = gap.0.min(a.advance);
             if skip != 0 {
                 SKIPPED.fetch_add(u32::from(skip), Relaxed);
             }
             a.head = (a.head + skip) & MASK;
             a.advance -= skip;
-            if gap > skip {
+            if gap.0 > skip {
                 return None;
             }
             let index = first?;
@@ -297,12 +330,15 @@ impl Window {
             if self.oldest == Some(p.arrived) {
                 self.oldest = self.slots.iter().flatten().map(|p| p.arrived).min();
             }
-            a.head = (a.head + 1) & MASK;
-            a.advance = a.advance.saturating_sub(1);
+            if p.last {
+                a.head = (a.head + 1) & MASK;
+                a.advance = a.advance.saturating_sub(1);
+            }
             // An undersized caller buffer drops this MSDU, as for non-BA
             // traffic. Keep draining before taking another RX descriptor.
             let len = usize::from(p.len);
-            let delivered = len <= out.len() && session.release(p.pn).is_some();
+            let pn_ok = !p.last || session.release(p.pn).is_some();
+            let delivered = len <= out.len() && pn_ok;
             if delivered {
                 out[..len].copy_from_slice(&self.data[index][..len]);
                 RELEASED.fetch_add(1, Relaxed);
@@ -697,6 +733,7 @@ impl Wifi<'_> {
         let proposal = Agreement {
             tid,
             token,
+            amsdu: params & 1 != 0,
             size,
             requested_at: mtime_now_us(),
             head,
@@ -711,7 +748,7 @@ impl Wifi<'_> {
             w.state = State::AwaitingKey(proposal);
             return;
         }
-        self.answer_addba(proposal, params & 62, frame[1] & 8 != 0);
+        self.answer_addba(proposal, params & 63, frame[1] & 8 != 0);
     }
 
     pub(super) fn finish_rx_setup(&mut self) {
@@ -727,7 +764,7 @@ impl Wifi<'_> {
                     EXPIRED.fetch_add(1, Relaxed);
                     continue;
                 }
-                let params = (u16::from(proposal.tid) << 2) | 2;
+                let params = (u16::from(proposal.tid) << 2) | 2 | u16::from(proposal.amsdu);
                 self.answer_addba(proposal, params, false);
             }
         }
@@ -749,8 +786,8 @@ impl Wifi<'_> {
         rsp[16..22].copy_from_slice(&self.bssid);
         rsp[22..24].copy_from_slice(&self.next_seq_ctrl());
         rsp[24..29].copy_from_slice(&[3, 1, token, if accept { 0 } else { 37 }, 0]);
-        // Immediate BA only. Do not advertise A-MSDU support or inactivity timeout.
-        rsp[29..31].copy_from_slice(&((size << 6) | (params & 62)).to_le_bytes());
+        // Immediate BA with A-MSDU support (bit 0) when requested by the AP.
+        rsp[29..31].copy_from_slice(&((size << 6) | (params & 63)).to_le_bytes());
         // The AP can start transmitting even if its ACK to our response is
         // lost. Install before sending, but never rewind on a retry.
         if accept
