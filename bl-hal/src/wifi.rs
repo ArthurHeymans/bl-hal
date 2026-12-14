@@ -5,16 +5,16 @@
 //! scanning with zero C blobs.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
 
 use embassy_sync::waitqueue::AtomicWaker;
 
-use crate::Peri;
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::pac;
-use crate::peripherals::WIFI;
-use crate::rf::{self, RadioClient, RadioLease};
+use crate::peripherals::WB;
+use crate::rf::{self, CalSummary};
 use crate::wifi_agcmem::AGCMEM;
 
 #[cfg(feature = "wifi-ht")]
@@ -803,11 +803,11 @@ impl RxRing {
 
 /// Pure-Rust BL616/BL618 2.4 GHz Wi-Fi driver (passive scan + active TX/STA/Ethernet bridge).
 ///
-/// Shares the 2.4 GHz RF front-end and coexistence arbiter with [`crate::m154::Radio`] via
-/// [`crate::rf::RadioLease`].
+/// Created via [`crate::wb::Wb::into_wifi`] or [`crate::wb::Wb::into_wifi_ble`].
 pub struct Wifi<'d> {
-    _peri: Peri<'d, WIFI>,
-    _rf_lease: RadioLease,
+    cal: CalSummary,
+    ble_coex: bool,
+    _marker: PhantomData<&'d mut WB>,
     rx1: RxRing,
     rx2: RxRing,
     #[cfg(feature = "wifi-ht")]
@@ -855,12 +855,10 @@ enum StationPower {
 }
 
 impl<'d> Wifi<'d> {
-    /// Power on the 2.4 GHz RF front-end, run VCO calibration, load Wi-Fi PHY + AGC microcode,
-    /// and initialize the NXMAC controller in passive monitor mode on channel 1.
+    /// Load Wi-Fi PHY + AGC microcode and initialize NXMAC in passive monitor mode on channel 1.
     ///
-    /// Requires the linker script to place `.wifi_ram` inside BL616 WRAM (`> WRAM`).
-    /// Keep the GLB exchange memory partition fixed for the lifetime of this driver.
-    pub fn new(peri: Peri<'d, WIFI>) -> Result<Self, Error> {
+    /// Called by [`crate::wb::Wb`] after RF front-end calibration and PTA policy setup.
+    pub(crate) fn new_from_wb(cal: CalSummary, ble_coex: bool) -> Result<Self, Error> {
         let base = dma_base()?;
         let rx1_start = base + offset_of!(WifiDmaMem, rx_buf1) as u32;
         let rx1_end = rx1_start + RX_BUF1_LEN as u32;
@@ -870,11 +868,7 @@ impl<'d> Wifi<'d> {
         let tx_pol_addr = base + offset_of!(WifiDmaMem, tx_pol) as u32;
         let tx_buf_addr = base + offset_of!(WifiDmaMem, tx_buf) as u32;
 
-        // 1. Acquire shared 40 MHz RF front-end lease before touching Wi-Fi clocks/resets.
-        let rf_lease = rf::acquire(RadioClient::Wifi, crate::efuse::read_package())
-            .map_err(|_| Error::CalibrationFailed)?;
-
-        // 2. Ungate Wi-Fi AHB clock (GLB_CGEN_CFG2 bit 4) and release Wi-Fi reset (GLB_SWRST_CFG0 bit 4).
+        // 1. Ungate Wi-Fi AHB clock (GLB_CGEN_CFG2 bit 4) and release Wi-Fi reset (GLB_SWRST_CFG0 bit 4).
         rf::mmio_rmw(0x2000_0588, !0x10, 0x10);
         rf::mmio_rmw(0x2000_0540, !0x10, 0x10);
         rf::delay_us(5);
@@ -891,7 +885,7 @@ impl<'d> Wifi<'d> {
             rf::mmio_rmw(addr, pres, set);
         }
 
-        // 3. Zero WRAM RX rings and initialize RivieraWaves NXMAC (before phy_init so dma_sw_rst
+        // 2. Zero WRAM RX rings and initialize RivieraWaves NXMAC (before phy_init so dma_sw_rst
         //    does not wipe 0x24B0_0700 / 0x24B0_0310 written by phy_init/bba_init).
         unsafe {
             core::ptr::write_bytes(
@@ -908,21 +902,14 @@ impl<'d> Wifi<'d> {
 
         machw_init_monitor(rx1_start, rx1_end, rx2_start, rx2_end)?;
 
-        // 4. Wi-Fi PHY + AGC microcode init (after NXMAC reset, matching macsw startup order).
+        // 3. Wi-Fi PHY + AGC microcode init (after NXMAC reset, matching macsw startup order).
         phy_init();
-
-        // Preserve RW-BLE BZ modem tuning and balanced PTA weights if BLE was initialized first.
-        if rf::ble_active() {
-            rf::apply_ble_modem_tuning();
-            rf::mmio_write(0x24B0_0400, 0x0000_0048);
-            rf::mmio_write(0x24B0_0404, 0x0024_6637);
-            rf::mmio_write(0x24B0_0400, 0x0000_0049);
-        }
 
         let default_mac = [0x02, 0xB1, 0x61, 0x60, 0x00, 0x01];
         let mut wifi = Self {
-            _peri: peri,
-            _rf_lease: rf_lease,
+            cal,
+            ble_coex,
+            _marker: PhantomData,
             rx1: RxRing {
                 start: rx1_start,
                 end: rx1_end,
@@ -1169,6 +1156,12 @@ impl<'d> Wifi<'d> {
         });
     }
 
+    /// RF calibration summary from `Wb::initialize`.
+    #[inline]
+    pub fn cal_summary(&self) -> CalSummary {
+        self.cal
+    }
+
     /// Tune the Wi-Fi PHY and RF LO to a 2.4 GHz 20 MHz channel (`1..=13`), discarding any
     /// frames buffered in the RX rings from the previous channel.
     pub fn set_channel(&mut self, ch: u8) -> Result<(), Error> {
@@ -1184,7 +1177,7 @@ impl<'d> Wifi<'d> {
         self.rx1.drain();
         self.rx2.drain();
         phy_hw_set_channel_20m(freq_mhz);
-        if rf::ble_active() {
+        if self.ble_coex {
             rf::apply_ble_modem_tuning();
         }
         machw_set_state(3)?; // ACTIVE

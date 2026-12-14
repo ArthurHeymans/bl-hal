@@ -65,7 +65,10 @@ fn main() {
             for ch in 0..4u8 {
                 singletons.push(format!("{}_CH{ch}", p.name));
             }
-        } else if !matches!(p.kind, "glb" | "hbn" | "mcu_misc" | "gpip" | "pds") {
+        } else if !matches!(
+            p.kind,
+            "glb" | "hbn" | "mcu_misc" | "gpip" | "pds" | "wifi" | "ble" | "m154"
+        ) {
             singletons.push(p.name.to_string());
         }
     }
@@ -77,6 +80,7 @@ fn main() {
     }
     singletons.push("FLASH".to_string());
     singletons.push("RTC".to_string());
+    singletons.push("WB".to_string());
 
     let singleton_idents: Vec<_> = singletons.iter().map(|s| format_ident!("{s}")).collect();
     let mux_count = METADATA.core.uart_mux_count;

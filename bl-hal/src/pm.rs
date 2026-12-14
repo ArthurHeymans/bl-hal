@@ -1,20 +1,21 @@
 //! Power management (`PDS` Power-Down Sleep and `HBN` Hibernation) for BL616/BL618.
 //!
 //! Supports:
-//! - **PDS1 retained sleep** ([`sleep_pds1_ticks`], [`sleep_pds1_ms`]): powers down the wireless
-//!   (`WB`) domain and gates clocks while retaining CPU state, OCRAM, and WRAM, waking cleanly
-//!   right after `wfi` via the `PDS_WAKEUP` interrupt (CLIC IRQ 66) from the 32 kHz PDS timer
-//!   or an `HBN_OUT0` RTC alarm.
-//! - **HBN deep hibernation** ([`enter_hbn`]): powers down the core and RAM domains (`HBN0`/`HBN1`/`HBN2`)
-//!   and wakes via cold/warm reset on RTC alarm or AON GPIO trigger.
+//! - **PDS1 retained sleep** ([`sleep_pds1`]): consumes an idle [`Wb`](crate::wb::Wb) handle
+//!   (proving at compile time that no 2.4 GHz radio is active), powers down the wireless (`WB`)
+//!   domain while retaining CPU/OCRAM/WRAM, wakes cleanly after `wfi` via `PDS_WAKEUP` (CLIC IRQ 66),
+//!   and returns `Wb` in [`state::Cold`](crate::wb::state::Cold) so RF re-calibration is enforced
+//!   before reusing any radio.
+//! - **HBN deep hibernation** ([`enter_hbn`]): infallible enum [`Hibernation`] encoding valid
+//!   `(level, rtc_ticks)` combinations (`HBN2` cannot accept an RTC wakeup).
 //! - **Always-on HBN retention scratchpad** ([`read_scratch`], [`write_scratch`]) backed by
 //!   `HBN_RSV0..3` (`0x2000_F100..0x2000_F10C`), plus `PDS_STAT` reset-cause inspection.
 
-use core::convert::Infallible;
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 use crate::pac;
-use crate::rf;
+use crate::wb::{EmLayout, Wb, WbState, state};
 
 /// Minimum PDS sleep duration in 32.768 kHz ticks (matches `PDS_WARMUP_LATENCY_CNT = 32`).
 pub const PDS_MIN_SLEEP_TICKS: u32 = 32;
@@ -25,24 +26,68 @@ pub const SLEEP_TICK_HZ: u32 = 32_768;
 /// Power management errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// Requested sleep duration is zero or shorter than hardware warmup latency (`<= 32` ticks).
-    DurationTooShort,
     /// Scratchpad register index is out of range (`0..=3`).
     InvalidScratchIndex,
-    /// Cannot power down the wireless (`WB`) domain in PDS1 while Wi-Fi, BLE, or M154 is active.
-    RadioActive,
-    /// Requested wakeup source is incompatible with the chosen hibernation level (e.g. RTC in HBN2).
-    InvalidWakeupConfig,
+    /// `PdsWakeup::External` was passed an empty [`WakeupSources`] mask.
+    EmptyWakeupSources,
 }
 
-/// HBN deep hibernation levels (wakes via chip reset).
+/// Validated PDS1 sleep duration (`> PDS_MIN_SLEEP_TICKS` 32.768 kHz ticks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HbnLevel {
+pub struct PdsTicks(u32);
+
+impl PdsTicks {
+    /// Construct from 32.768 kHz ticks; returns `None` if `ticks <= PDS_MIN_SLEEP_TICKS`.
+    #[inline]
+    pub const fn new(ticks: u32) -> Option<Self> {
+        if ticks > PDS_MIN_SLEEP_TICKS {
+            Some(Self(ticks))
+        } else {
+            None
+        }
+    }
+
+    /// Construct from milliseconds (`>= 2` ms); returns `None` if `<= PDS_MIN_SLEEP_TICKS`.
+    #[inline]
+    pub const fn from_ms(ms: u32) -> Option<Self> {
+        let ticks = (ms as u64).saturating_mul(SLEEP_TICK_HZ as u64) / 1_000;
+        let clamped = if ticks > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            ticks as u32
+        };
+        Self::new(clamped)
+    }
+
+    /// Raw 32.768 kHz tick count.
+    #[inline]
+    pub const fn ticks(self) -> u32 {
+        self.0
+    }
+}
+
+/// Validated PDS1 wakeup plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdsWakeup {
+    /// Sleep for `ticks` on `PDS_TIME1`, optionally also waking early on `extra` sources.
+    Timed {
+        ticks: PdsTicks,
+        extra: WakeupSources,
+    },
+    /// Sleep indefinitely until one of the non-empty external `sources` fires.
+    External(WakeupSources),
+}
+
+/// HBN deep hibernation mode (wakes via chip reset).
+///
+/// `Hbn2` powers down the RTC domain and therefore cannot accept an RTC wakeup timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hibernation {
     /// `HBN0`: AON + HBN RTC + HBN core powered; main core/RAM off.
-    Hbn0,
+    Hbn0 { rtc_ticks: Option<NonZeroU64> },
     /// `HBN1`: AON + HBN RTC powered; HBN core and main core/RAM off.
-    Hbn1,
-    /// `HBN2`: AON only; HBN RTC, HBN core, and main core/RAM off (GPIO wakeup only).
+    Hbn1 { rtc_ticks: Option<NonZeroU64> },
+    /// `HBN2`: AON only; HBN RTC, HBN core, and main core/RAM off (AON GPIO wakeup only).
     Hbn2,
 }
 
@@ -63,9 +108,9 @@ impl WakeupEvents {
         (self.0 & (1 << 1)) != 0
     }
 
-    /// Woke due to `HBN_OUT1` (BOR / ACOMP, event bit 2).
+    /// Woke due to GLB GPIO interrupt (event bit 2).
     #[inline]
-    pub const fn hbn_out1(self) -> bool {
+    pub const fn glb_gpio(self) -> bool {
         (self.0 & (1 << 2)) != 0
     }
 
@@ -89,13 +134,13 @@ pub struct WakeupSources(u16);
 impl WakeupSources {
     /// No additional wakeup sources.
     pub const NONE: Self = Self(0);
-    /// Wake on `PDS_TIME1` timer expiration.
+    /// Wake on `PDS_TIME1` timer expiration (bit 0).
     pub const PDS_TIMER: Self = Self(1 << 0);
-    /// Wake on `HBN_OUT0` (RTC alarm or AON GPIO).
+    /// Wake on `HBN_OUT0` (RTC alarm or AON GPIO, bit 1).
     pub const HBN_OUT0: Self = Self(1 << 1);
-    /// Wake on `HBN_OUT1` (BOR / ACOMP).
-    pub const HBN_OUT1: Self = Self(1 << 2);
-    /// Wake on PDS GPIO interrupt.
+    /// Wake on GLB GPIO interrupt (bit 2).
+    pub const GLB_GPIO: Self = Self(1 << 2);
+    /// Wake on PDS GPIO interrupt (bit 3).
     pub const PDS_GPIO: Self = Self(1 << 3);
 
     /// Combine two wakeup source bitmasks.
@@ -147,8 +192,10 @@ impl crate::interrupt::typelevel::Handler<crate::interrupt::typelevel::HBN_OUT0>
     unsafe fn on_interrupt() {
         let hbn = pac::HBN;
         let stat = hbn.irq_stat().read();
-        // Disable RTC compare BEFORE clearing `irq_clr` so a level-triggered alarm cannot re-latch.
-        hbn.ctl().modify(|w| w.set_rtc_ctl(0));
+        // Only disable RTC compare when the RTC alarm bit (bit 16) fired, before clearing `irq_clr`.
+        if (stat & (1 << 16)) != 0 {
+            hbn.ctl().modify(|w| w.set_rtc_ctl(0));
+        }
         hbn.irq_clr().write_value(stat);
         hbn.irq_clr().write_value(0);
         LAST_HBN_STAT.fetch_or(stat, Ordering::AcqRel);
@@ -206,14 +253,14 @@ pub fn wait_rtc_alarm_blocking(
     use crate::interrupt::typelevel::Interrupt as _;
 
     LAST_HBN_STAT.store(0, Ordering::Release);
-    // Check status and enter WFI with MIE masked so the ISR cannot consume the alarm between
-    // the check and `wfi`. On RISC-V, `wfi` still wakes on an enabled pending CLIC interrupt.
     let stat = critical_section::with(|_| {
         crate::rt::enable_irq(crate::interrupt::typelevel::HBN_OUT0::IRQ);
         loop {
             let hw_stat = pac::HBN.irq_stat().read();
             if hw_stat != 0 {
-                pac::HBN.ctl().modify(|w| w.set_rtc_ctl(0));
+                if (hw_stat & (1 << 16)) != 0 {
+                    pac::HBN.ctl().modify(|w| w.set_rtc_ctl(0));
+                }
                 pac::HBN.irq_clr().write_value(hw_stat);
                 pac::HBN.irq_clr().write_value(0);
                 break hw_stat;
@@ -247,8 +294,6 @@ impl Drop for HbnIrqGuard {
 
 /// Asynchronously await an `HBN_OUT0` RTC alarm (CLIC IRQ 67) previously armed with
 /// [`crate::rtc::Rtc::set_alarm_ticks`].
-///
-/// Only one caller may await `wait_rtc_alarm` at a time.
 #[cfg(feature = "embassy")]
 pub async fn wait_rtc_alarm(
     _irq: impl crate::interrupt::typelevel::Binding<
@@ -276,46 +321,40 @@ pub async fn wait_rtc_alarm(
     .await
 }
 
-/// Enter **PDS1** retained sleep for `sleep_ticks_32k` 32.768 kHz ticks (or indefinitely if
-/// `sleep_ticks_32k == 0`, waking on `extra_sources`), returning the hardware [`WakeupEvents`].
+/// Result returned by [`sleep_pds1`], returning `Wb` in [`state::Cold`] on wake or unchanged on error.
+pub type PdsResult<L, S> = Result<(Wb<L, state::Cold>, WakeupEvents), (Wb<L, S>, Error)>;
+
+/// Enter **PDS1** retained sleep, powering down the wireless (`WB`) domain while retaining
+/// CPU state, OCRAM, WRAM, and active clocks.
 ///
-/// In PDS1, the CPU core, OCRAM, WRAM, and active clocks (XTAL/PLL) remain retained so execution
-/// resumes cleanly right after `wfi` without a reset or flash re-initialization, while the
-/// wireless (`WB`) domain is isolated and powered down.
-///
-/// Returns [`Error::RadioActive`] if Wi-Fi, BLE, or IEEE 802.15.4 currently holds a radio lease.
-pub fn sleep_pds1_ticks(
-    sleep_ticks_32k: u32,
-    extra_sources: WakeupSources,
+/// Consumes the idle [`Wb`] handle — proving at compile time that Wi-Fi, BLE, and M154 are
+/// quiescent — and returns `Wb` in [`state::Cold`] (requiring re-calibration before radio use)
+/// alongside the hardware [`WakeupEvents`].
+pub fn sleep_pds1<L: EmLayout, S: WbState>(
+    wb: Wb<L, S>,
+    wakeup: PdsWakeup,
     _irq: impl crate::interrupt::typelevel::Binding<
         crate::interrupt::typelevel::PDS_WAKEUP,
         PdsWakeupHandler,
     >,
-) -> Result<WakeupEvents, Error> {
+) -> PdsResult<L, S> {
     use crate::interrupt::typelevel::Interrupt as _;
 
-    if rf::wifi_active() || rf::ble_active() || rf::m154_active() {
-        return Err(Error::RadioActive);
-    }
-    if sleep_ticks_32k != 0 && sleep_ticks_32k <= PDS_MIN_SLEEP_TICKS {
-        return Err(Error::DurationTooShort);
-    }
-
-    let sources = if sleep_ticks_32k != 0 {
-        extra_sources.union(WakeupSources::PDS_TIMER)
-    } else {
-        extra_sources
+    let (sleep_ticks_32k, sources) = match wakeup {
+        PdsWakeup::Timed { ticks, extra } => (ticks.ticks(), extra.union(WakeupSources::PDS_TIMER)),
+        PdsWakeup::External(src) => {
+            if src.bits() == 0 {
+                return Err((wb, Error::EmptyWakeupSources));
+            }
+            (0, src)
+        }
     };
-    if sources.bits() == 0 {
-        return Err(Error::InvalidWakeupConfig);
-    }
 
-    // Run arm -> WFI -> wake-event capture inside a critical section (MIE = 0) so `PdsWakeupHandler`
-    // cannot consume the wakeup before `wfi` executes. On RISC-V, `wfi` wakes on any enabled
-    // pending CLIC interrupt even when `mstatus.MIE == 0`.
     let events = critical_section::with(|_| {
         let pds = pac::PDS;
 
+        let saved_ctl = pds.ctl().read();
+        let saved_int = pds.int().read();
         let saved_ctl2 = pds.ctl2().read();
         let saved_ctl3 = pds.ctl3().read();
         let saved_ctl4 = pds.ctl4().read();
@@ -338,8 +377,7 @@ pub fn sleep_pds1_ticks(
                 .write_value(sleep_ticks_32k - PDS_MIN_SLEEP_TICKS);
         }
 
-        // 3. Configure PDS1 domain controls (`pdsCfgLevel1` from `bl616_pm.c`, keeping XTAL/PLL/CPU
-        //    alive for instant RAM-retained resume while isolating & powering down WB).
+        // 3. Configure PDS1 domain controls (`pdsCfgLevel1` from `bl616_pm.c`).
         pds.ctl2().write_value(0);
         // PDS_CTL3: wbIsoEn = 1 (bit 27)
         pds.ctl3().write_value(1 << 27);
@@ -349,8 +387,9 @@ pub fn sleep_pds1_ticks(
         pds.ctl5().write_value(0);
         pds.ram1().write_value(saved_ram1 | (1 << 31));
 
-        // PDS_CTL: clkOff(8) | memStby(9) | isolation(11) | pdsPwrOff(13) | sleepForever(1 if 0)
-        let mut ctl: u32 = (1 << 8) | (1 << 9) | (1 << 11) | (1 << 13);
+        // Preserve upper LDO/RF control fields in `PDS_CTL` (bits 31:19) while setting PDS1 sleep bits:
+        // clkOff(8) | memStby(9) | isolation(11) | pdsPwrOff(13) | sleepForever(1 if external-only).
+        let mut ctl: u32 = (saved_ctl & 0xFFF8_0000) | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 13);
         if sleep_ticks_32k == 0 {
             ctl |= 1 << 1;
         }
@@ -374,10 +413,11 @@ pub fn sleep_pds1_ticks(
             break 0;
         };
 
-        // Clear `pdsStart`, pulse `int_clr`, and restore saved PDS control registers.
-        pds.ctl().write_value(ctl & !1);
+        // Clear `pdsStart`, pulse `int_clr`, and restore all saved PDS control registers.
+        pds.ctl().write_value(saved_ctl & !1);
         pds.int().modify(|w| w.set_int_clr(true));
         pds.int().modify(|w| w.set_int_clr(false));
+        pds.int().write_value(saved_int);
         pds.ctl2().write_value(saved_ctl2);
         pds.ctl3().write_value(saved_ctl3);
         pds.ctl4().write_value(saved_ctl4);
@@ -385,49 +425,25 @@ pub fn sleep_pds1_ticks(
         pds.ram1().write_value(saved_ram1);
         crate::rt::disable_irq(crate::interrupt::typelevel::PDS_WAKEUP::IRQ);
 
-        // If `HBN_OUT0` woke PDS1, disable RTC compare and clear HBN IRQ so it does not re-trigger.
+        // If `HBN_OUT0` woke PDS1, disable RTC compare (if fired) and clear HBN IRQ.
         if (captured & WakeupSources::HBN_OUT0.bits()) != 0 {
-            pac::HBN.ctl().modify(|w| w.set_rtc_ctl(0));
+            if (pac::HBN.irq_stat().read() & (1 << 16)) != 0 {
+                pac::HBN.ctl().modify(|w| w.set_rtc_ctl(0));
+            }
             clear_hbn_irqs();
         }
 
         captured
     });
 
-    Ok(WakeupEvents(events))
+    Ok((wb.into_cold(), WakeupEvents(events)))
 }
 
-/// Convenience wrapper for [`sleep_pds1_ticks`] taking a duration in milliseconds (`>= 2` ms).
-pub fn sleep_pds1_ms(
-    ms: u32,
-    extra_sources: WakeupSources,
-    irq: impl crate::interrupt::typelevel::Binding<
-        crate::interrupt::typelevel::PDS_WAKEUP,
-        PdsWakeupHandler,
-    >,
-) -> Result<WakeupEvents, Error> {
-    if ms == 0 {
-        return Err(Error::DurationTooShort);
-    }
-    let ticks = ((u64::from(ms) * u64::from(SLEEP_TICK_HZ)) / 1_000).min(u64::from(u32::MAX)) as u32;
-    sleep_pds1_ticks(ticks, extra_sources, irq)
-}
-
-/// Enter **HBN** deep hibernation (`HBN0`, `HBN1`, or `HBN2`).
+/// Enter **HBN** deep hibernation (`Hbn0`, `Hbn1`, or `Hbn2`).
 ///
 /// The chip powers down the core and RAM domains and wakes via hardware reset when the
-/// programmed RTC alarm (in `HBN0`/`HBN1`) or AON GPIO wakeup triggers.
-///
-/// Returns [`Error::InvalidWakeupConfig`] if `HbnLevel::Hbn2` is paired with an RTC alarm
-/// (since `HBN2` powers down the RTC domain), or [`Error::DurationTooShort`] if `Some(0)` is passed.
-pub fn enter_hbn(level: HbnLevel, rtc_sleep_ticks: Option<u64>) -> Result<Infallible, Error> {
-    if matches!(level, HbnLevel::Hbn2) && rtc_sleep_ticks.is_some() {
-        return Err(Error::InvalidWakeupConfig);
-    }
-    if matches!(rtc_sleep_ticks, Some(0)) {
-        return Err(Error::DurationTooShort);
-    }
-
+/// programmed RTC alarm (in `Hbn0`/`Hbn1`) or AON GPIO wakeup triggers.
+pub fn enter_hbn(mode: Hibernation) -> ! {
     // Mask global interrupts before programming hibernation wakeup and power-down bits.
     #[cfg(target_arch = "riscv32")]
     unsafe {
@@ -435,15 +451,20 @@ pub fn enter_hbn(level: HbnLevel, rtc_sleep_ticks: Option<u64>) -> Result<Infall
     }
 
     let hbn = pac::HBN;
-    // Always disable any stale RTC compare before clearing HBN IRQ flags.
     hbn.ctl().modify(|w| w.set_rtc_ctl(0));
     clear_hbn_irqs();
 
-    if let Some(delta) = rtc_sleep_ticks {
+    let (pwrdn_core, pwrdn_rtc, rtc_ticks) = match mode {
+        Hibernation::Hbn0 { rtc_ticks } => (false, false, rtc_ticks),
+        Hibernation::Hbn1 { rtc_ticks } => (true, false, rtc_ticks),
+        Hibernation::Hbn2 => (true, true, None),
+    };
+
+    if let Some(delta) = rtc_ticks {
         hbn.rtc_time_h().modify(|w| w.set_latch(true));
         hbn.rtc_time_h().modify(|w| w.set_latch(false));
         let now = (u64::from(hbn.rtc_time_h().read().val()) << 32) | u64::from(hbn.rtc_time_l().read());
-        let target = now.wrapping_add(delta) & 0x00FF_FFFF_FFFF;
+        let target = now.wrapping_add(delta.get()) & 0x00FF_FFFF_FFFF;
         hbn.time_l().write_value(target as u32);
         hbn.time_h().write_value((target >> 32) as u32);
     }
@@ -451,25 +472,13 @@ pub fn enter_hbn(level: HbnLevel, rtc_sleep_ticks: Option<u64>) -> Result<Infall
     // Program RTC compare enable (if armed), power-down domain bits, and `hbn_mode` in one write
     // so an RTC alarm cannot fire between arming compare and entering HBN.
     hbn.ctl().modify(|w| {
-        if rtc_sleep_ticks.is_some() {
+        if rtc_ticks.is_some() {
             w.set_rtc_dly_option(true);
             w.set_rtc_ctl(1);
             w.set_rtc_en(true);
         }
-        match level {
-            HbnLevel::Hbn0 => {
-                w.set_pwrdn_hbn_core(false);
-                w.set_pwrdn_hbn_rtc(false);
-            }
-            HbnLevel::Hbn1 => {
-                w.set_pwrdn_hbn_core(true);
-                w.set_pwrdn_hbn_rtc(false);
-            }
-            HbnLevel::Hbn2 => {
-                w.set_pwrdn_hbn_core(true);
-                w.set_pwrdn_hbn_rtc(true);
-            }
-        }
+        w.set_pwrdn_hbn_core(pwrdn_core);
+        w.set_pwrdn_hbn_rtc(pwrdn_rtc);
         w.set_hbn_mode(true);
     });
 
@@ -495,7 +504,12 @@ mod tests {
         let ev = WakeupEvents(0x0005);
         assert!(ev.pds_timer());
         assert!(!ev.hbn_out0());
-        assert!(ev.hbn_out1());
+        assert!(ev.glb_gpio());
         assert!(!ev.pds_gpio());
+
+        assert!(PdsTicks::new(32).is_none());
+        assert!(PdsTicks::new(33).is_some());
+        assert!(PdsTicks::from_ms(1).is_none());
+        assert!(PdsTicks::from_ms(2).is_some());
     }
 }

@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 
-use bl_hal::ble::{AddrType, AdvChannels, AdvPacket, BdAddr, Ble, LLID_START};
+use bl_hal::ble::{AddrType, AdvChannels, AdvPacket, BdAddr, LLID_START};
 use bl_hal::bind_interrupts;
 use bl_hal::efuse;
 use bl_hal::peripherals;
@@ -152,7 +152,11 @@ async fn ble_demo_task(p: bl_hal::Peripherals) {
     let bd_addr = BdAddr::from_be_mac(mac);
     let pkg = efuse.device_info().package;
 
-    let mut ble = Ble::new(p.BLE, pkg, bd_addr).expect("BLE init failed");
+    let wb = bl_hal::wb::Wb::new(p.WB)
+        .em32()
+        .initialize(pkg)
+        .expect("WB init failed");
+    let (mut ble, _reunion) = wb.into_ble(bd_addr).expect("BLE init failed");
     let cal = ble.cal_summary();
     line.clear();
     let _ = writeln!(

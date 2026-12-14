@@ -4,13 +4,12 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use bl_hal::ble::{self, BdAddr, Ble};
+use bl_hal::ble::{self, BdAddr};
 use bl_hal::ble_hci::{self, HciState};
 use bl_hal::bind_interrupts;
 use bl_hal::efuse::Efuse;
 use bl_hal::peripherals;
 use bl_hal::uart::{self, Config as UartConfig, Uart};
-use bl_hal::wifi::Wifi;
 use embassy_executor::Executor;
 use embassy_futures::join::join4;
 use embassy_time::{Duration, Timer};
@@ -72,15 +71,17 @@ async fn coex_task(p: bl_hal::Peripherals) {
     let bd_addr = BdAddr::from_be_mac(mac);
     let pkg = efuse.device_info().package;
 
-    // 1. Reserve EM_32K, initialize Wi-Fi on channel 1, then initialize BLE on the shared RF/PTA.
-    ble::reserve_exchange_memory().expect("EM_32K reserve failed");
-    let mut wifi = Wifi::new(p.WIFI).expect("Wi-Fi init failed");
+    // 1. Initialize unified WB wireless domain in EM_32K layout and split into Wi-Fi + BLE coex.
+    let wb = bl_hal::wb::Wb::new(p.WB)
+        .em32()
+        .initialize(pkg)
+        .expect("WB init failed");
+    let (mut wifi, mut ble, _reunion) = wb.into_wifi_ble(bd_addr).expect("Wi-Fi+BLE coex failed");
     wifi.set_mac_address(mac);
     wifi.set_monitor_mode();
     let _ = wifi.set_channel(1);
 
     let crypto = bl_hal::crypto::split(p.SEC_ENG);
-    let mut ble = Ble::new(p.BLE, pkg, bd_addr).expect("BLE init failed");
     ble.enable_dm_irq(Irqs);
 
     let hci_state = HCI_STATE.init(HciState::new());

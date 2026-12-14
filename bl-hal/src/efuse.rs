@@ -51,19 +51,6 @@ pub struct Efuse<'d> {
     _peri: Peri<'d, EFUSE>,
 }
 
-/// Internal read-only helper for HAL drivers (e.g. `m154` RF package selection).
-pub(crate) fn read_package() -> Package {
-    critical_section::with(|_| {
-        pac::GLB.cgen_cfg1().modify(|w| w.set_ef_ctrl(true));
-    });
-    match pac::EFUSE.wifi_mac_high().read().package() {
-        0 => Package::Qfn40,
-        1 => Package::Qfn40M,
-        2 => Package::Qfn56,
-        v => Package::Unknown(v),
-    }
-}
-
 impl<'d> Efuse<'d> {
     /// Ungate the eFuse AHB clock for read-only shadow register access.
     pub fn new(peri: Peri<'d, EFUSE>) -> Self {

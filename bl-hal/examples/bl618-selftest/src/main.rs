@@ -387,7 +387,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     }
 
     // 1k. Read-only eFuse shadow reader (MAC + package/flash/PSRAM info)
-    let board_mac = {
+    let (board_mac, board_pkg) = {
         let efuse = bl_hal::efuse::Efuse::new(p.EFUSE);
         let mac = efuse.mac_address();
         let info = efuse.device_info();
@@ -414,11 +414,15 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         }
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
-        mac.unwrap_or([0x02, 0xB6, 0x16, 0x00, 0x00, 0x01])
+        (
+            mac.unwrap_or([0x02, 0xB6, 0x16, 0x00, 0x00, 0x01]),
+            info.package,
+        )
     };
 
     // 1l. Power management: HBN_RSV scratchpad, async HBN_OUT0 RTC alarm, and PDS1 sleep/wakeup
-    {
+    let wb = bl_hal::wb::Wb::new(p.WB);
+    let wb = {
         let orig = bl_hal::pm::read_scratch(3).unwrap_or(0);
         let _ = bl_hal::pm::write_scratch(3, 0xA55A_5AA5);
         let scratch_ok = bl_hal::pm::read_scratch(3) == Ok(0xA55A_5AA5);
@@ -431,7 +435,17 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let alarm_dt = rtc.now_ticks().saturating_sub(a0);
 
         let s0 = rtc.now_ticks();
-        let pds_res = bl_hal::pm::sleep_pds1_ms(50, bl_hal::pm::WakeupSources::PDS_TIMER, Irqs);
+        let (wb, pds_res) = match bl_hal::pm::sleep_pds1(
+            wb,
+            bl_hal::pm::PdsWakeup::Timed {
+                ticks: bl_hal::pm::PdsTicks::from_ms(50).unwrap(),
+                extra: bl_hal::pm::WakeupSources::NONE,
+            },
+            Irqs,
+        ) {
+            Ok((wb_cold, ev)) => (wb_cold, Ok(ev)),
+            Err((wb_cold, e)) => (wb_cold, Err(e)),
+        };
         let pds_dt = rtc.now_ticks().saturating_sub(s0);
 
         let pm_pass = scratch_ok
@@ -452,13 +466,14 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
-    }
+        wb
+    };
 
     // 1m. Wi-Fi 2.4 GHz passive scan + active 802.11 Probe Request TX test (pure Rust, zero C blobs)
-    {
-        let wifi_res = bl_hal::wifi::Wifi::new(p.WIFI);
-        match wifi_res {
-            Ok(mut wifi) => {
+    let wb = wb.initialize(board_pkg).expect("WB RF init failed");
+    let wb = {
+        match wb.into_wifi() {
+            Ok((mut wifi, wifi_reunion)) => {
                 wifi.set_mac_address(board_mac);
                 let mut aps = [bl_hal::wifi::ApInfo::EMPTY; 16];
                 let mut total_rx = 0u32;
@@ -545,17 +560,19 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
                     let _ = console.write_all(line.as_bytes()).await;
                     let _ = console.flush().await;
                 }
+                wifi_reunion.rejoin(wifi)
             }
-            Err(e) => {
+            Err((wb, e)) => {
                 line.clear();
                 let _ = writeln!(line, "[1m] WIFI init failed: {:?}\r", e);
                 let _ = console.write_all(line.as_bytes()).await;
                 let _ = console.flush().await;
+                wb
             }
         }
-    }
+    };
 
-    // 1l. IEEE 802.15.4 + openthread-driver::Radio end-to-end test on channel 25
+    // 1n. IEEE 802.15.4 + openthread-driver::Radio end-to-end test on channel 25
     {
         use openthread_driver::radio::{
             Config as OtConfig, PsduTxInfo, Radio as OtRadio, RadioEvent,
@@ -568,7 +585,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
             promiscuous: false,
             csma: true,
         };
-        let mut radio = bl_hal::m154::Radio::new(p.M154, Irqs, cfg).unwrap();
+        let (mut radio, _m154_reunion) = wb.into_m154_async(Irqs, cfg);
         let cal = radio.cal_summary();
 
         let caps = OtRadio::init(&mut radio).await.unwrap();

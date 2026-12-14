@@ -33,6 +33,7 @@ pub mod timer;
 pub mod trng;
 pub mod uart;
 pub mod usb;
+pub mod wb;
 pub mod wifi;
 mod wifi_agcmem;
 #[cfg(feature = "wifi-net")]

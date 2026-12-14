@@ -1,25 +1,9 @@
-//! Shared BL616/BL618 2.4 GHz RF front-end, LO calibration, TX power tables, and coex arbiter.
+//! Shared BL616/BL618 2.4 GHz RF front-end, LO calibration, TX power tables, and PTA helpers.
 //!
-//! Both [`crate::wifi::Wifi`] and [`crate::m154::Radio`] share the 2.4 GHz RF front-end, Wi-Fi
-//! PLL, GLB modem reset bits (`0x2000_0540`), and coexistence arbiter (`0x2492_0000`). This
-//! module coordinates ownership via [`RadioLease`] so neither driver clobbers the other's
-//! resets or power tables.
-
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+//! Ownership and coexistence mode selection live in [`crate::wb::Wb`]; this module provides the
+//! stateless RF calibration, power-table, PTA, and BZ-modem register sequences.
 
 use crate::efuse::Package;
-
-const CLIENT_WIFI: u8 = 1 << 0;
-const CLIENT_M154: u8 = 1 << 1;
-const CLIENT_BLE: u8 = 1 << 2;
-
-static ACTIVE_CLIENTS: AtomicU8 = AtomicU8::new(0);
-static RF_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static RF_INITIALIZING: AtomicBool = AtomicBool::new(false);
-static LAST_CAL_LO: AtomicU8 = AtomicU8::new(0);
-static LAST_CAL_HI: AtomicU8 = AtomicU8::new(0);
-static LAST_IDAC_LO: AtomicU8 = AtomicU8::new(0);
-static LAST_IDAC_HI: AtomicU8 = AtomicU8::new(0);
 
 /// Summary of the 2.4 GHz RF LO frequency and amplitude calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,148 +21,41 @@ pub enum RfError {
     CalibrationTimeout,
 }
 
-/// Which 2.4 GHz radio subsystem is acquiring the shared RF front-end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RadioClient {
-    Wifi,
-    M154,
-    Ble,
-}
-
-/// RAII lease representing an active user of the shared 2.4 GHz RF front-end and coex arbiter.
-pub struct RadioLease {
-    client_bit: u8,
-    cal: CalSummary,
-}
-
-impl RadioLease {
-    /// LO calibration summary from the most recent RF bring-up.
-    pub fn cal_summary(&self) -> CalSummary {
-        self.cal
-    }
-}
-
-impl Drop for RadioLease {
-    fn drop(&mut self) {
-        critical_section::with(|_| {
-            let remaining =
-                ACTIVE_CLIENTS.fetch_and(!self.client_bit, Ordering::AcqRel) & !self.client_bit;
-            if remaining != 0 {
-                apply_coex_policy(remaining);
-            }
-        });
-    }
-}
-
-/// Acquire a lease on the shared 2.4 GHz RF front-end for `client`.
-pub(crate) fn acquire(client: RadioClient, pkg: Package) -> Result<RadioLease, RfError> {
-    let bit = match client {
-        RadioClient::Wifi => CLIENT_WIFI,
-        RadioClient::M154 => CLIENT_M154,
-        RadioClient::Ble => CLIENT_BLE,
-    };
-
-    // Serialize one-time RF initialization across callers so concurrent acquires never race on
-    // calibration registers or observe a half-initialized front-end.
-    loop {
-        let state = critical_section::with(|_| {
-            if RF_INITIALIZED.load(Ordering::Acquire) {
-                ACTIVE_CLIENTS.fetch_or(bit, Ordering::AcqRel);
-                0u8 // already initialized
-            } else if !RF_INITIALIZING.swap(true, Ordering::AcqRel) {
-                1u8 // we own initialization
-            } else {
-                2u8 // another caller is initializing; retry
-            }
-        });
-        match state {
-            0 => break,
-            1 => {
-                let res = init_40mhz(pkg);
-                match res {
-                    Ok(c) => {
-                        LAST_CAL_LO.store(c.vco_freq_lo, Ordering::Relaxed);
-                        LAST_CAL_HI.store(c.vco_freq_hi, Ordering::Relaxed);
-                        LAST_IDAC_LO.store(c.vco_idac_lo, Ordering::Relaxed);
-                        LAST_IDAC_HI.store(c.vco_idac_hi, Ordering::Relaxed);
-                        critical_section::with(|_| {
-                            RF_INITIALIZED.store(true, Ordering::Release);
-                            RF_INITIALIZING.store(false, Ordering::Release);
-                            ACTIVE_CLIENTS.fetch_or(bit, Ordering::AcqRel);
-                        });
-                        break;
-                    }
-                    Err(e) => {
-                        RF_INITIALIZING.store(false, Ordering::Release);
-                        return Err(e);
-                    }
-                }
-            }
-            _ => core::hint::spin_loop(),
-        }
-    }
-
-    let cal = CalSummary {
-        vco_freq_lo: LAST_CAL_LO.load(Ordering::Relaxed),
-        vco_freq_hi: LAST_CAL_HI.load(Ordering::Relaxed),
-        vco_idac_lo: LAST_IDAC_LO.load(Ordering::Relaxed),
-        vco_idac_hi: LAST_IDAC_HI.load(Ordering::Relaxed),
-    };
-
+/// Program PTA for Wi-Fi-only operation (hold BT/BLE/M154 resets, grant Wi-Fi).
+pub(crate) fn apply_wifi_only_pta() {
     critical_section::with(|_| {
-        // Re-read current active mask under the lock so concurrent acquire/drop never leaves a
-        // stale coexistence policy applied.
-        let current = ACTIVE_CLIENTS.load(Ordering::Acquire);
-        apply_coex_policy(current);
+        mmio_rmw(0x2000_0540, !0x0000_0300, 0x0000_0C00);
+        mmio_write(0x2492_0028, 0x0000_000A);
+        mmio_write(0x2492_0004, 0x5010_001F);
     });
-
-    Ok(RadioLease {
-        client_bit: bit,
-        cal,
-    })
 }
 
-fn apply_coex_policy(clients: u8) {
-    match clients {
-        CLIENT_WIFI => {
-            mmio_rmw(0x2000_0540, !0x0000_0300, 0x0000_0C00);
-            mmio_write(0x2492_0028, 0x0000_000A);
-            mmio_write(0x2492_0004, 0x5010_001F);
-        }
-        c if c & CLIENT_WIFI == 0 => {
-            mmio_rmw(0x2000_0540, !0x0000_0F00, 0);
-            mmio_write(0x2492_0028, 0x0000_0002);
-            mmio_write(0x2492_0004, 0x5000_0013);
-        }
-        _ => {
-            // Concurrent Wi-Fi + BLE/M154 PTA arbitration (`hal_machw_coex_pta_switch(2)`):
-            // release BT/BLE/M154 resets, enable PTA grant for both radios (`0x5000_0013` / `0x02`),
-            // and lower NXMAC default PTI weight (`0x0024_6637`) if Wi-Fi is already clocked/unreset.
-            mmio_rmw(0x2000_0540, !0x0000_0F00, 0);
-            mmio_write(0x2492_0028, 0x0000_0002);
-            mmio_write(0x2492_0004, 0x5000_0013);
-            if (mmio_read(0x2000_0588) & 0x10) != 0 && (mmio_read(0x2000_0540) & 0x10) == 0 {
-                mmio_write(0x24B0_0400, 0x0000_0048);
-                mmio_write(0x24B0_0404, 0x0024_6637);
-                mmio_write(0x24B0_0400, 0x0000_0049);
-            }
-        }
-    }
+/// Program PTA for BZ-only operation (BLE or IEEE 802.15.4 without Wi-Fi).
+pub(crate) fn apply_bz_only_pta() {
+    critical_section::with(|_| {
+        mmio_rmw(0x2000_0540, !0x0000_0F00, 0);
+        mmio_write(0x2492_0028, 0x0000_0002);
+        mmio_write(0x2492_0004, 0x5000_0013);
+    });
 }
 
-/// Return whether Wi-Fi currently holds a [`RadioLease`].
-pub(crate) fn wifi_active() -> bool {
-    ACTIVE_CLIENTS.load(Ordering::Acquire) & CLIENT_WIFI != 0
+/// Program PTA for concurrent Wi-Fi + BLE/M154 arbitration (`hal_machw_coex_pta_switch(2)`).
+pub(crate) fn apply_coex_pta() {
+    critical_section::with(|_| {
+        mmio_rmw(0x2000_0540, !0x0000_0F00, 0);
+        mmio_write(0x2492_0028, 0x0000_0002);
+        mmio_write(0x2492_0004, 0x5000_0013);
+    });
 }
 
-/// Return whether IEEE 802.15.4 (`M154`) currently holds a [`RadioLease`].
-pub(crate) fn m154_active() -> bool {
-    ACTIVE_CLIENTS.load(Ordering::Acquire) & CLIENT_M154 != 0
-}
-
-/// Return whether BLE currently holds a [`RadioLease`].
-pub(crate) fn ble_active() -> bool {
-    ACTIVE_CLIENTS.load(Ordering::Acquire) & CLIENT_BLE != 0
+/// Lower NXMAC default PTI weight (`0x0024_6637`) so BLE/M154 events win PTA arbitration
+/// alongside active Wi-Fi traffic. Must be called after `Wifi` initializes NXMAC.
+pub(crate) fn apply_nxmac_coex_weight() {
+    critical_section::with(|_| {
+        mmio_write(0x24B0_0400, 0x0000_0048);
+        mmio_write(0x24B0_0404, 0x0024_6637);
+        mmio_write(0x24B0_0400, 0x0000_0049);
+    });
 }
 
 /// Apply the BZ/PHY modem register tuning required by the RW-BLE baseband (`rf_reset`).
@@ -756,7 +633,7 @@ pub(crate) fn config_channel(freq_mhz: u16) {
     mmio_rmw(RF_BASE + 0x228, !0x8, 0);
 }
 
-fn init_40mhz(pkg: Package) -> Result<CalSummary, RfError> {
+pub(crate) fn init_40mhz(pkg: Package) -> Result<CalSummary, RfError> {
     // 1. Power on RF wireless block (AON_SW_WB_EN_AON) and AON RF bias (rf_pri_efuse_init).
     mmio_rmw(AON_MISC, !0x2, 0x2);
     mmio_rmw(0x2000_F824, 0x9FFF_FFFF, 0x4000_0000);

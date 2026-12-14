@@ -521,12 +521,6 @@ extern "C" fn main() -> ! {
 async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
     let p = bl_hal::init(bl_hal::Config::default());
 
-    // Wi-Fi-only example: reclaim the 32 KiB radio exchange memory partition
-    // so all 160 KiB of WRAM are available for the RX reorder window and DMA.
-    bl_hal::pac::GLB
-        .sram_cfg3()
-        .modify(|w| w.set_em_sel(bl_hal::pac::glb::vals::ExchangeMemory::EM_0K));
-
     let mut console = Uart::new(
         p.UART0,
         p.P21,
@@ -605,7 +599,11 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
         let _ = console.flush().await;
     }
 
-    let mut wifi = Wifi::new(p.WIFI).expect("wifi init").with_hw_aes(parts.aes);
+    let wb = bl_hal::wb::Wb::new(p.WB)
+        .initialize(efuse.device_info().package)
+        .expect("wb init");
+    let (wifi, _wb_reunion) = wb.into_wifi().expect("wifi init");
+    let mut wifi = wifi.with_hw_aes(parts.aes);
     #[cfg(feature = "ht")]
     {
         use bl_hal::wifi::RxStorage;

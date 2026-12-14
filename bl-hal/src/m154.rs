@@ -15,12 +15,11 @@ use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 
-use crate::Peri;
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
-use crate::peripherals::M154;
-use crate::rf::{self, RadioClient, RadioLease};
+use crate::peripherals::WB;
+use crate::rf;
 
 pub use crate::rf::CalSummary;
 
@@ -330,9 +329,10 @@ impl Handler<crate::interrupt::typelevel::M154_INT> for InterruptHandler {
 /// IEEE 802.15.4 2.4 GHz radio driver.
 ///
 /// Requires a 40 MHz main crystal (`XCLK = 40 MHz`) for the built-in RF PLL and VCO LUT tables.
+/// Created via [`crate::wb::Wb::into_m154_blocking`], [`crate::wb::Wb::into_m154_async`], or
+/// [`crate::wb::Wb::into_wifi_m154_async`].
 pub struct Radio<'d, M: Mode> {
-    _peri: Peri<'d, M154>,
-    _rf_lease: RadioLease,
+    _marker: PhantomData<&'d mut WB>,
     channel: Channel,
     csma: bool,
     #[cfg(feature = "openthread")]
@@ -381,22 +381,19 @@ impl Drop for RxSession<'_, '_> {
 }
 
 impl<'d> Radio<'d, Blocking> {
-    /// Initialize the 2.4 GHz RF front-end, run VCO calibration, and configure M154 in blocking mode.
-    pub fn new_blocking(peri: Peri<'d, M154>, config: Config) -> Result<Self, Error> {
+    /// Configure M154 in blocking mode (called by [`crate::wb::Wb`] after RF calibration).
+    pub(crate) fn new_blocking_from_wb(cal: CalSummary, config: Config, wifi_coex: bool) -> Self {
         crate::rt::disable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
-        let lease = rf::acquire(RadioClient::M154, crate::efuse::read_package())?;
-        let cal = lease.cal_summary();
-        m154_init_hw(config);
-        Ok(Self {
-            _peri: peri,
-            _rf_lease: lease,
+        m154_init_hw(config, wifi_coex);
+        Self {
+            _marker: PhantomData,
             channel: config.channel,
             csma: config.csma,
             #[cfg(feature = "openthread")]
             in_rx: false,
             cal,
             _mode: PhantomData,
-        })
+        }
     }
 
     /// Transmit an IEEE 802.15.4 MPDU synchronously (hardware appends 2-byte CRC-16 FCS).
@@ -452,15 +449,14 @@ impl<'d> Radio<'d, Blocking> {
 }
 
 impl<'d> Radio<'d, Async> {
-    /// Initialize the 2.4 GHz RF front-end, run VCO calibration, and configure M154 in async IRQ mode.
-    pub fn new(
-        peri: Peri<'d, M154>,
+    /// Configure M154 in async IRQ mode (called by [`crate::wb::Wb`] after RF calibration).
+    pub(crate) fn new_async_from_wb(
+        cal: CalSummary,
         _irq: impl Binding<crate::interrupt::typelevel::M154_INT, InterruptHandler>,
         config: Config,
-    ) -> Result<Self, Error> {
-        let lease = rf::acquire(RadioClient::M154, crate::efuse::read_package())?;
-        let cal = lease.cal_summary();
-        m154_init_hw(config);
+        wifi_coex: bool,
+    ) -> Self {
+        m154_init_hw(config, wifi_coex);
 
         critical_section::with(|_| {
             RX_ACTIVE.store(false, Ordering::Relaxed);
@@ -470,16 +466,15 @@ impl<'d> Radio<'d, Async> {
 
         crate::rt::enable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
 
-        Ok(Self {
-            _peri: peri,
-            _rf_lease: lease,
+        Self {
+            _marker: PhantomData,
             channel: config.channel,
             csma: config.csma,
             #[cfg(feature = "openthread")]
             in_rx: false,
             cal,
             _mode: PhantomData,
-        })
+        }
     }
 
     /// Transmit an IEEE 802.15.4 MPDU asynchronously (hardware appends 2-byte CRC-16 FCS).
@@ -650,7 +645,7 @@ impl<'d, M: Mode> Drop for Radio<'d, M> {
     }
 }
 
-fn m154_init_hw(config: Config) {
+fn m154_init_hw(config: Config, wifi_coex: bool) {
     // Pulse GLB_AHB_MCU_SW_M154 (swrst_cfg0 bit 9)
     pac::GLB.swrst_cfg0().modify(|w| w.set_m154(false));
     core::hint::spin_loop();
@@ -672,10 +667,12 @@ fn m154_init_hw(config: Config) {
         .modify(|v| *v = (*v & 0xFFFF_00FF) | 0x0000_4000);
     m.rx_filter().modify(|v| *v |= 0x0100);
 
-    // Enable BZ/RF hardware arbiter (coex arbiter 0x2492_xxxx is owned by crate::rf).
+    // Enable BZ/RF hardware arbiter (coex arbiter 0x2492_xxxx is owned by crate::wb).
     m.coex_cfg()
         .modify(|v| *v = (*v & 0x3FFF_0000) | 0x0001_CB31);
-    rf::mmio_rmw(0x2000_1220, 0xF3FF_FFFF, 0x0000_0000);
+    if !wifi_coex {
+        rf::mmio_rmw(0x2000_1220, 0xF3FF_FFFF, 0x0000_0000);
+    }
 
     // Interrupt enables
     m.int_en().write_value(0);

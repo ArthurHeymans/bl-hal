@@ -1,8 +1,8 @@
 //! Pure-Rust Bluetooth Low Energy (BLE 5.x) baseband driver for BL616/BL618.
 //!
 //! Drives the on-chip RivieraWaves RW-DM (`0x2800_0000`), RW-BLE (`0x2800_0800`), and
-//! Exchange Memory (`0x2801_0000`, `EM_32K`) directly, sharing the 2.4 GHz RF front-end
-//! and coexistence arbiter with Wi-Fi and IEEE 802.15.4 via [`crate::rf::RadioLease`].
+//! Exchange Memory (`0x2801_0000`, `EM_32K`) directly. Constructed exclusively through
+//! [`crate::wb::Wb<crate::wb::layout::Em32, crate::wb::state::Ready>`].
 
 use core::marker::PhantomData;
 #[cfg(feature = "embassy")]
@@ -11,14 +11,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "embassy")]
 use embassy_sync::waitqueue::AtomicWaker;
 
-use crate::Peri;
-use crate::efuse::Package;
 #[cfg(feature = "embassy")]
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::pac;
-use crate::pac::glb::vals::ExchangeMemory;
-use crate::peripherals::BLE;
-use crate::rf::{self, CalSummary, RadioClient, RadioLease, RfError};
+use crate::peripherals::WB;
+use crate::rf::{self, CalSummary, RfError};
 
 #[cfg(feature = "embassy")]
 static DM_WAKER: AtomicWaker = AtomicWaker::new();
@@ -268,9 +265,6 @@ pub struct ConnEventStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BleError {
     Rf(RfError),
-    /// Wi-Fi is currently active with `EM_0K` (160 KiB WRAM); enabling `EM_32K` would corrupt
-    /// active Wi-Fi DMA rings. Initialize BLE first or configure `EM_32K` before `Wifi::new`.
-    ExchangeMemoryConflict,
     ResetTimeout,
     PayloadTooLong,
     EventTimeout,
@@ -284,29 +278,12 @@ impl From<RfError> for BleError {
     }
 }
 
-/// Reserve the 32 KiB BLE Exchange Memory window (`EM_32K`, shrinking Wi-Fi WRAM from
-/// 160 KiB to 128 KiB) before initializing [`crate::wifi::Wifi`] in concurrent Wi-Fi + BLE mode.
-///
-/// Must be called before `Wifi::new()` if you intend to initialize Wi-Fi before [`Ble::new()`].
-/// Returns [`BleError::ExchangeMemoryConflict`] if Wi-Fi is already active with `EM_0K`.
-pub fn reserve_exchange_memory() -> Result<(), BleError> {
-    critical_section::with(|_| {
-        if pac::GLB.sram_cfg3().read().em_sel() == ExchangeMemory::EM_0K {
-            if rf::wifi_active() {
-                return Err(BleError::ExchangeMemoryConflict);
-            }
-            pac::GLB
-                .sram_cfg3()
-                .modify(|w| w.set_em_sel(ExchangeMemory::EM_32K));
-        }
-        Ok(())
-    })
-}
-
 /// Pure-Rust BL616/BL618 BLE 5.x baseband controller.
+///
+/// Created via [`crate::wb::Wb::into_ble`] or [`crate::wb::Wb::into_wifi_ble`].
 pub struct Ble<'d> {
-    _peri: PhantomData<Peri<'d, BLE>>,
-    lease: RadioLease,
+    _marker: PhantomData<&'d mut WB>,
+    cal: CalSummary,
     bd_addr: BdAddr,
     tx_power_dbm: i8,
     et_idx: u8,
@@ -314,38 +291,20 @@ pub struct Ble<'d> {
 }
 
 impl<'d> Ble<'d> {
-    /// Initialize the shared 2.4 GHz RF front-end, `EM_32K` exchange memory, RW-DM, and RW-BLE.
-    pub fn new(_ble: Peri<'d, BLE>, pkg: Package, bd_addr: BdAddr) -> Result<Self, BleError> {
-        // Refuse to switch `EM_0K -> EM_32K` while Wi-Fi owns the full 160 KiB WRAM partition.
-        if rf::wifi_active() && pac::GLB.sram_cfg3().read().em_sel() == ExchangeMemory::EM_0K {
-            return Err(BleError::ExchangeMemoryConflict);
-        }
-
-        let lease = rf::acquire(RadioClient::Ble, pkg)?;
-
-        // Reserve 32 KiB exchange memory at the top of WRAM (mapped at 0x2801_0000),
-        // enable BT/BLE2 AHB clock gate, and pulse BLE2 (and BTDM if M154 is idle) resets.
-        let pulse_btdm = !rf::m154_active();
+    /// Initialize RW-DM, RW-BLE, and Exchange Memory (`EM_32K` already established by `Wb<Em32, Ready>`).
+    pub(crate) fn new_from_wb(cal: CalSummary, bd_addr: BdAddr) -> Result<Self, BleError> {
+        // Enable BT/BLE2 AHB clock gate and pulse BTDM + BLE2 resets (M154 cannot coexist with BLE).
         critical_section::with(|_| {
-            if pac::GLB.sram_cfg3().read().em_sel() == ExchangeMemory::EM_0K {
-                pac::GLB
-                    .sram_cfg3()
-                    .modify(|w| w.set_em_sel(ExchangeMemory::EM_32K));
-            }
             pac::GLB.cgen_cfg2().modify(|w| w.set_bt_ble2(true));
             pac::GLB.swrst_cfg0().modify(|w| {
-                if pulse_btdm {
-                    w.set_btdm(true);
-                }
+                w.set_btdm(true);
                 w.set_ble2(true);
             });
         });
         busy_delay_us(10);
         critical_section::with(|_| {
             pac::GLB.swrst_cfg0().modify(|w| {
-                if pulse_btdm {
-                    w.set_btdm(false);
-                }
+                w.set_btdm(false);
                 w.set_ble2(false);
             });
         });
@@ -426,8 +385,8 @@ impl<'d> Ble<'d> {
         pac::BLE.ble_cntl().modify(|w| w.set_rwble_en(true));
 
         Ok(Self {
-            _peri: PhantomData,
-            lease,
+            _marker: PhantomData,
+            cal,
             bd_addr,
             tx_power_dbm: 10,
             et_idx: 0,
@@ -435,9 +394,9 @@ impl<'d> Ble<'d> {
         })
     }
 
-    /// Return the RF LO calibration summary from [`RadioLease`].
+    /// Return the RF LO calibration summary from `Wb::initialize`.
     pub fn cal_summary(&self) -> CalSummary {
-        self.lease.cal_summary()
+        self.cal
     }
 
     /// Return the configured local BLE device address.
@@ -1130,9 +1089,7 @@ impl Drop for Ble<'_> {
         pac::BLE.dm_int_ack1().write_value(0xFFFF_FFFF);
         pac::BLE.ble_int_ack0().write_value(0xFFFF_FFFF);
         pac::BLE.ble_coex_if_cntl0().write_value(0);
-        if !rf::m154_active() {
-            rf::restore_bz_modem_defaults();
-        }
+        rf::restore_bz_modem_defaults();
     }
 }
 

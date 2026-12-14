@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 
-use bl_hal::ble::{self, BdAddr, Ble};
+use bl_hal::ble::{self, BdAddr};
 use bl_hal::ble_hci::{self, HciState};
 use bl_hal::bind_interrupts;
 use bl_hal::efuse::Efuse;
@@ -70,7 +70,11 @@ async fn trouble_task(p: bl_hal::Peripherals) {
     let pkg = efuse.device_info().package;
 
     let crypto = bl_hal::crypto::split(p.SEC_ENG);
-    let mut ble = Ble::new(p.BLE, pkg, bd_addr).expect("BLE init failed");
+    let wb = bl_hal::wb::Wb::new(p.WB)
+        .em32()
+        .initialize(pkg)
+        .expect("WB init failed");
+    let (mut ble, _reunion) = wb.into_ble(bd_addr).expect("BLE init failed");
     ble.enable_dm_irq(Irqs);
     let hci_state = HCI_STATE.init(HciState::new());
     let (controller, mut ble_runner) = ble_hci::new(ble, crypto.trng, crypto.aes, hci_state);
