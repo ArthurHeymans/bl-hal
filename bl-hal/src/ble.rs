@@ -131,6 +131,7 @@ const ADV_CRC_INIT_HI: u16 = 0x0055;
 const CS_FMT_SLV_CON: u16 = 0x03;
 const CS_FMT_ADV: u16 = 0x04;
 const CS_FMT_PASSIVE_SCAN: u16 = 0x08;
+const CS_FMT_ACTIVE_SCAN: u16 = 0x09;
 
 /// RX status error mask (`SYNC_ERR | RXTIME_ERR | LEN_ERR | CRC_ERR`).
 const RXSTAT_ERR_MASK: u16 = 0x002D;
@@ -402,6 +403,15 @@ impl AdvPacket {
     pub fn payload(&self) -> &[u8] {
         &self.data[..self.data_len as usize]
     }
+}
+
+/// BLE scanning mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanType {
+    /// Listen only (`ADV_*`), never transmit `SCAN_REQ`.
+    Passive,
+    /// Transmit `SCAN_REQ` on scannable advertisements to collect `SCAN_RSP` payloads.
+    Active,
 }
 
 /// Result summary for a single scheduled advertising event.
@@ -1086,14 +1096,30 @@ impl<'d> Ble<'d> {
         }
     }
 
-    fn start_scan_passive(&mut self, window_ms: u16) -> (u8, u32) {
+    fn start_scan(&mut self, scan_type: ScanType, addr_type: AddrType, window_ms: u16) -> (u8, u32) {
         let window_us = (window_ms.clamp(1, 500) as u32) * 1_000;
         let cs_idx: u16 = 1;
         let cs = EM_CS_BASE + (cs_idx as usize) * EM_CS_STRIDE;
         em::zero(cs, EM_CS_STRIDE);
 
-        em::write_u16(cs, CS_FMT_PASSIVE_SCAN);
-        em::write_u16(cs + 0x02, (cs_idx << 8) | 0x0020);
+        let fmt = match scan_type {
+            ScanType::Passive => CS_FMT_PASSIVE_SCAN,
+            ScanType::Active => {
+                // Prepare SCAN_REQ TX descriptor at EM_TXDESC_BASE; hardware populates AdvA
+                // from the received ADV_IND/ADV_SCAN_IND before transmitting at T_IFS.
+                let mut scan_req = [0u8; 12];
+                scan_req[0..6].copy_from_slice(&self.bd_addr.0);
+                em::write_bytes(EM_ADV_TXBUF_OFFSET as usize, &scan_req);
+                let txphadv = (12u16 << 8) | ((addr_type as u16) << 6) | (AdvPduType::ScanReq as u16);
+                em::write_u16(EM_TXDESC_BASE, 0x0000);
+                em::write_u16(EM_TXDESC_BASE + 0x02, txphadv);
+                em::write_u16(EM_TXDESC_BASE + 0x04, EM_ADV_TXBUF_OFFSET);
+                CS_FMT_ACTIVE_SCAN
+            }
+        };
+
+        em::write_u16(cs, fmt);
+        em::write_u16(cs + 0x02, (cs_idx << 8) | 0x0020 | (addr_type as u16));
         em::write_u16(cs + 0x06, 0x1000); // 1M PHY
         em::write_u16(cs + 0x08, u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]));
         em::write_u16(cs + 0x0A, u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]));
@@ -1104,6 +1130,10 @@ impl<'d> Ble<'d> {
         em::write_u16(cs + 0x14, ADV_CRC_INIT_HI);
         em::write_u16(cs + 0x16, 0x0000); // accept all advertisers
         em::write_u16(cs + 0x18, 0x8027); // FH_EN=1, CH_IDX=39 (primary adv channels)
+        if scan_type == ScanType::Active {
+            em::write_u16(cs + 0x1A, ((self.tx_power_dbm as u16) << 2) & 0x7F);
+            em::write_u16(cs + 0x24, EM_TXDESC_WORD_BASE);
+        }
         let rxwinsz = if window_us <= 0x3FFF {
             window_us as u16
         } else {
@@ -1122,9 +1152,30 @@ impl<'d> Ble<'d> {
     pub fn scan_passive(
         &mut self,
         window_ms: u16,
+        on_report: impl FnMut(&AdvPacket),
+    ) -> Result<ScanStats, BleError> {
+        self.scan(ScanType::Passive, AddrType::Public, window_ms, on_report)
+    }
+
+    /// Run an active BLE scan window (`window_ms`, clamped to `1..=500` ms), sending `SCAN_REQ`
+    /// on scannable advertisements and reporting both `ADV_*` and `SCAN_RSP` packets.
+    pub fn scan_active(
+        &mut self,
+        addr_type: AddrType,
+        window_ms: u16,
+        on_report: impl FnMut(&AdvPacket),
+    ) -> Result<ScanStats, BleError> {
+        self.scan(ScanType::Active, addr_type, window_ms, on_report)
+    }
+
+    fn scan(
+        &mut self,
+        scan_type: ScanType,
+        addr_type: AddrType,
+        window_ms: u16,
         mut on_report: impl FnMut(&AdvPacket),
     ) -> Result<ScanStats, BleError> {
-        let (et_idx, window_us) = self.start_scan_passive(window_ms);
+        let (et_idx, window_us) = self.start_scan(scan_type, addr_type, window_ms);
 
         let mut packets_ok = 0u32;
         let mut packets_err = 0u32;
@@ -1165,14 +1216,16 @@ impl<'d> Ble<'d> {
         })
     }
 
-    /// Async counterpart to [`Self::scan_passive`] using RW-DM IRQ wakeup when enabled.
+    /// Async counterpart to [`Self::scan_passive`] / [`Self::scan_active`] using RW-DM IRQ wakeup.
     #[cfg(feature = "ble-hci")]
-    pub(crate) async fn scan_passive_async(
+    pub(crate) async fn scan_async(
         &mut self,
+        scan_type: ScanType,
+        addr_type: AddrType,
         window_ms: u16,
         mut on_report: impl FnMut(&AdvPacket),
     ) -> Result<ScanStats, BleError> {
-        let (et_idx, window_us) = self.start_scan_passive(window_ms);
+        let (et_idx, window_us) = self.start_scan(scan_type, addr_type, window_ms);
 
         let mut packets_ok = 0u32;
         let mut packets_err = 0u32;

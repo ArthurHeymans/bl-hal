@@ -16,7 +16,7 @@ use embedded_io::{ErrorKind, ErrorType, Read, Write};
 use crate::ble::{
     AddrType, AdvChannels, AdvPacket, AdvPduType, BdAddr, Ble, BleConnection, BleCrypto, BleError,
     ConnectRequest, LLID_CONT_OR_EMPTY, LLID_START, MAX_ADV_DATA_LEN, MAX_DATA_PDU_LEN,
-    MAX_DATA_TIME_US, MAX_TX_DATA_OCTETS, OwnedBleCrypto, Secured, SharedBleCrypto,
+    MAX_DATA_TIME_US, MAX_TX_DATA_OCTETS, OwnedBleCrypto, ScanType, Secured, SharedBleCrypto,
 };
 use crate::crypto::{Aes, scrub_bytes};
 use crate::trng::Trng;
@@ -228,6 +228,7 @@ struct ControllerConfig {
     scan_rsp_len: usize,
     advertising: bool,
     scanning: bool,
+    scan_type: ScanType,
     scan_window_ms: u16,
     scan_interval_ms: u32,
 }
@@ -247,6 +248,7 @@ impl ControllerConfig {
             scan_rsp_len: 0,
             advertising: false,
             scanning: false,
+            scan_type: ScanType::Passive,
             scan_window_ms: 25,
             scan_interval_ms: 60,
         }
@@ -262,6 +264,7 @@ impl ControllerConfig {
     fn reset(&mut self) {
         self.advertising = false;
         self.scanning = false;
+        self.scan_type = ScanType::Passive;
         self.adv_data_len = 0;
         self.scan_rsp_len = 0;
         self.own_addr_type = AddrType::Public;
@@ -433,7 +436,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                 }
             }
 
-            // 2. Service passive scanning if due.
+            // 2. Service passive/active scanning if due.
             if self.cfg.scanning && Instant::now() >= next_scan {
                 self.ble.set_bd_addr(self.cfg.active_addr());
                 let mut reports = [const { HciFrame::empty(PacketKind::Event) }; 8];
@@ -441,7 +444,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                 let win_ms = self.cfg.scan_window_ms.clamp(5, 50);
                 let _ = self
                     .ble
-                    .scan_passive_async(win_ms, |pkt| {
+                    .scan_async(self.cfg.scan_type, self.cfg.own_addr_type, win_ms, |pkt| {
                         if report_count < reports.len() {
                             reports[report_count] = encode_le_adv_report(pkt);
                             report_count += 1;
@@ -893,9 +896,15 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
             }
             // LE_Set_Scan_Parameters
             0x200B if params.len() == 7 => {
+                let scan_type = params[0];
                 let interval = u16::from_le_bytes([params[1], params[2]]);
                 let window = u16::from_le_bytes([params[3], params[4]]);
                 let own_type = params[5];
+                cfg.scan_type = if scan_type == 0x01 {
+                    ScanType::Active
+                } else {
+                    ScanType::Passive
+                };
                 cfg.scan_interval_ms = ((u32::from(interval) * 5) / 8).clamp(20, 500);
                 cfg.scan_window_ms = ((u32::from(window) * 5) / 8).clamp(5, 50) as u16;
                 cfg.own_addr_type = if own_type == 0x01 {
@@ -1023,7 +1032,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     .to_host
                     .send(encode_cmd_complete(
                         opcode,
-                        &[0x00, 0x95, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        &[0x00, 0xB5, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
                     ))
                     .await;
             }
