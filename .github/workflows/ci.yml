@@ -34,12 +34,12 @@ jobs:
         run: |
           cargo clippy -p bl-hal --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
           cargo clippy -p bl-hal --features bl616 --target riscv32imac-unknown-none-elf -- -D warnings
-          cargo clippy -p bl-hal --features bl618,wifi-he,wifi-wpa3,ble-hci,openthread --target riscv32imac-unknown-none-elf -- -D warnings
+          cargo clippy -p bl-hal --features bl618,wifi-he,wifi-wpa3,ble-hci,openthread,embassy-crypto --target riscv32imac-unknown-none-elf -- -D warnings
           cargo clippy -p bl-hal --no-default-features --features bl618 --target riscv32imac-unknown-none-elf -- -D warnings
 
       - name: Build and clippy examples
         run: |
-          for ex in bl618-ble-demo bl618-ble-trouble bl618-embassy bl618-selftest bl618-soc-engines bl618-usb-cdc bl618-usb-boot bl618-wifi-ble-coex; do
+          for ex in bl618-ble-demo bl618-ble-trouble bl618-crypto-kat bl618-embassy bl618-selftest bl618-soc-engines bl618-usb-cdc bl618-usb-boot bl618-wifi-ble-coex; do
             (cd "bl-hal/examples/$ex" && cargo clippy --release -- -D warnings && cargo build --release)
           done
 
