@@ -131,6 +131,7 @@ pub struct InterruptHandler;
 impl Handler<DbiIrq> for InterruptHandler {
     unsafe fn on_interrupt() {
         pac::DBI.int_sts().modify(|w| {
+            // `end_clr` is W1C; keep it cleared so the async task observes `end_int`.
             w.set_end_clr(false);
             w.set_end_mask(true);
             w.set_txf_mask(true);
@@ -151,18 +152,6 @@ fn mask_and_clear_dbi_int(txf_en: bool) {
             w.set_fer_en(false);
             w.set_end_clr(true);
         });
-    });
-}
-
-fn configure_dbi_c_pad(pin: u8) {
-    pac::GLB.gpio_cfg(usize::from(pin)).modify(|w| {
-        w.set_ie(true);
-        w.set_oe(false);
-        w.set_pu(true);
-        w.set_pd(false);
-        w.set_smt(true);
-        w.set_drv(2);
-        w.set_func_sel(GpioFunc::DBI_C);
     });
 }
 
@@ -228,10 +217,15 @@ impl<'d> Dbi<'d, Blocking> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_4WIRE, config)?;
-        configure_dbi_c_pad(cs.pin());
-        configure_dbi_c_pad(scl.pin());
-        configure_dbi_c_pad(dc.pin());
-        configure_dbi_c_pad(sda.pin());
+        for pin in [cs.pin(), scl.pin(), dc.pin(), sda.pin()] {
+            crate::gpio::configure_pad_with_drive(
+                pin,
+                GpioFunc::DBI_C,
+                crate::gpio::Pull::Up,
+                crate::gpio::PadDirection::Alternate,
+                2,
+            );
+        }
         Ok(this)
     }
 
@@ -244,9 +238,15 @@ impl<'d> Dbi<'d, Blocking> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_3WIRE, config)?;
-        configure_dbi_c_pad(cs.pin());
-        configure_dbi_c_pad(scl.pin());
-        configure_dbi_c_pad(sda.pin());
+        for pin in [cs.pin(), scl.pin(), sda.pin()] {
+            crate::gpio::configure_pad_with_drive(
+                pin,
+                GpioFunc::DBI_C,
+                crate::gpio::Pull::Up,
+                crate::gpio::PadDirection::Alternate,
+                2,
+            );
+        }
         Ok(this)
     }
 }
@@ -263,10 +263,15 @@ impl<'d> Dbi<'d, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_4WIRE, config)?;
-        configure_dbi_c_pad(cs.pin());
-        configure_dbi_c_pad(scl.pin());
-        configure_dbi_c_pad(dc.pin());
-        configure_dbi_c_pad(sda.pin());
+        for pin in [cs.pin(), scl.pin(), dc.pin(), sda.pin()] {
+            crate::gpio::configure_pad_with_drive(
+                pin,
+                GpioFunc::DBI_C,
+                crate::gpio::Pull::Up,
+                crate::gpio::PadDirection::Alternate,
+                2,
+            );
+        }
         crate::rt::enable_irq(DbiIrq::IRQ);
         Ok(this)
     }
@@ -281,9 +286,15 @@ impl<'d> Dbi<'d, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_3WIRE, config)?;
-        configure_dbi_c_pad(cs.pin());
-        configure_dbi_c_pad(scl.pin());
-        configure_dbi_c_pad(sda.pin());
+        for pin in [cs.pin(), scl.pin(), sda.pin()] {
+            crate::gpio::configure_pad_with_drive(
+                pin,
+                GpioFunc::DBI_C,
+                crate::gpio::Pull::Up,
+                crate::gpio::PadDirection::Alternate,
+                2,
+            );
+        }
         crate::rt::enable_irq(DbiIrq::IRQ);
         Ok(this)
     }

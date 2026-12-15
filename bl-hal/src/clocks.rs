@@ -8,6 +8,8 @@ use crate::pac::hbn::vals::RootClkSel1;
 static XCLK_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
 static XCLK_IS_RC32M: AtomicBool = AtomicBool::new(false);
 static UART_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
+/// Packed AUPLL lease state: `(rate_code << 8) | refcount`.
+static AUPLL_STATE: AtomicU32 = AtomicU32::new(0);
 
 /// Hardware-bounded UART clock divider (1..=8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,11 +136,83 @@ pub(crate) enum AudioPllRate {
     Mhz451P58,
 }
 
-/// Configure and power on the BL616/BL618 Audio PLL (`AUPLL`) for `rate`, returning the
-/// output frequency in Hz (or `None` if `xclk_hz` is not a supported XTAL/RC32M rate).
+impl AudioPllRate {
+    #[inline]
+    const fn code(self) -> u8 {
+        match self {
+            Self::Mhz491P52 => 1,
+            Self::Mhz451P58 => 2,
+        }
+    }
+}
+
+/// Error returned when acquiring a shared Audio PLL (`AUPLL`) lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioPllError {
+    /// Active system `XCLK` is not supported by the Audio PLL table.
+    UnsupportedXclk,
+    /// Another active audio peripheral holds `AUPLL` at a different rate family.
+    Conflict,
+}
+
+/// Reference-counted lease on the shared `CCI` Audio PLL (`AUPLL`).
+///
+/// Multiple audio drivers (e.g. `I2s` and `Audac`) may share `AUPLL` concurrently when they
+/// use the same [`AudioPllRate`]. Requesting a different rate while any lease is alive fails
+/// with [`AudioPllError::Conflict`] instead of silently shifting active peripherals' clocks.
+pub(crate) struct AudioPllLease {
+    out_hz: u32,
+}
+
+impl AudioPllLease {
+    #[inline]
+    pub(crate) fn out_hz(&self) -> u32 {
+        self.out_hz
+    }
+}
+
+impl Drop for AudioPllLease {
+    fn drop(&mut self) {
+        let mut cur = AUPLL_STATE.load(Ordering::Acquire);
+        loop {
+            let users = (cur & 0xFF) as u8;
+            let next = if users <= 1 {
+                0
+            } else {
+                (cur & 0xFF00) | u32::from(users - 1)
+            };
+            match AUPLL_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+}
+
+fn claim_audio_pll_slot(rate: AudioPllRate, out_hz: u32) -> Result<AudioPllLease, AudioPllError> {
+    let code = u32::from(rate.code());
+    let mut cur = AUPLL_STATE.load(Ordering::Acquire);
+    loop {
+        let users = (cur & 0xFF) as u8;
+        let active_code = cur >> 8;
+        if users > 0 && active_code != code {
+            return Err(AudioPllError::Conflict);
+        }
+        let next_users = users.checked_add(1).ok_or(AudioPllError::Conflict)?;
+        let next = (code << 8) | u32::from(next_users);
+        match AUPLL_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(AudioPllLease { out_hz }),
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Acquire a shared lease on the BL616/BL618 Audio PLL (`AUPLL`) for `rate`, configuring and
+/// powering it on if needed.
 ///
 /// Ref: `GLB_Config_AUDIO_PLL` / `audioPllCfg_491P52M` / `audioPllCfg_451P58M` in `bl616_glb.c`.
-pub(crate) fn ensure_audio_pll(rate: AudioPllRate) -> Option<u32> {
+pub(crate) fn acquire_audio_pll(rate: AudioPllRate) -> Result<AudioPllLease, AudioPllError> {
     let xclk_hz = clocks().xclk_hz;
     let is_rc32m = XCLK_IS_RC32M.load(Ordering::Relaxed);
     let refclk_sel = if is_rc32m { 3u8 } else { 0u8 };
@@ -154,12 +228,13 @@ pub(crate) fn ensure_audio_pll(rate: AudioPllRate) -> Option<u32> {
         (AudioPllRate::Mhz451P58, 32_000_000, _) => (4u8, 0x1C394u32, 22_579_200u32),
         (AudioPllRate::Mhz451P58, 38_400_000, false) => (4u8, 0x17851u32, 22_579_200u32),
         (AudioPllRate::Mhz451P58, 40_000_000, false) => (4u8, 0x16943u32, 22_579_200u32),
-        _ => return None,
+        _ => return Err(AudioPllError::UnsupportedXclk),
     };
     const POSTDIV: u8 = 20;
 
     let mut need_settle = false;
-    critical_section::with(|_| {
+    let lease = critical_section::with(|_| {
+        let lease = claim_audio_pll_slot(rate, out_hz)?;
         let cci = pac::CCI;
         let cfg1 = cci.audio_pll_cfg1().read();
         let cfg8 = cci.audio_pll_cfg8().read();
@@ -174,7 +249,7 @@ pub(crate) fn ensure_audio_pll(rate: AudioPllRate) -> Option<u32> {
             && cfg8.en_div5()
             && cfg8.en_div6()
         {
-            return;
+            return Ok(lease);
         }
 
         cci.audio_pll_cfg0().modify(|w| {
@@ -231,11 +306,40 @@ pub(crate) fn ensure_audio_pll(rate: AudioPllRate) -> Option<u32> {
             w.set_en_div6(true);
         });
         need_settle = true;
-    });
+        Ok(lease)
+    })?;
 
     if need_settle {
         pll_delay_us(75);
     }
 
-    Some(out_hz)
+    Ok(lease)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_pll_lease_shares_same_rate_and_rejects_conflict() {
+        let a = claim_audio_pll_slot(AudioPllRate::Mhz491P52, 24_576_000).unwrap();
+        assert_eq!(a.out_hz(), 24_576_000);
+        let b = claim_audio_pll_slot(AudioPllRate::Mhz491P52, 24_576_000).unwrap();
+        assert!(matches!(
+            claim_audio_pll_slot(AudioPllRate::Mhz451P58, 22_579_200),
+            Err(AudioPllError::Conflict)
+        ));
+
+        drop(a);
+        assert!(matches!(
+            claim_audio_pll_slot(AudioPllRate::Mhz451P58, 22_579_200),
+            Err(AudioPllError::Conflict)
+        ));
+
+        drop(b);
+        let c = claim_audio_pll_slot(AudioPllRate::Mhz451P58, 22_579_200).unwrap();
+        assert_eq!(c.out_hz(), 22_579_200);
+        drop(c);
+        assert_eq!(AUPLL_STATE.load(Ordering::Acquire), 0);
+    }
 }

@@ -152,6 +152,8 @@ pub enum ConfigError {
     InvalidBclkFreq,
     /// Active system `XCLK` is not supported by the Audio PLL table.
     UnsupportedXclk,
+    /// Another active audio peripheral (e.g. `Audac` at 22.05/44.1 kHz) holds `AUPLL` at a different rate.
+    AudioPllConflict,
     /// 3/4/6-channel TDM requires DSP format and `frame_width == data_width`.
     InvalidChannelFormat,
     /// `data_width` exceeds `frame_width`.
@@ -202,18 +204,6 @@ impl Handler<I2sIrq> for InterruptHandler {
     }
 }
 
-fn configure_i2s_pad(pin: u8) {
-    pac::GLB.gpio_cfg(usize::from(pin)).modify(|w| {
-        w.set_ie(true);
-        w.set_oe(false);
-        w.set_smt(true);
-        w.set_pu(false);
-        w.set_pd(false);
-        w.set_drv(1);
-        w.set_func_sel(GpioFunc::I2S);
-    });
-}
-
 fn mask_all_i2s_ints() {
     critical_section::with(|_| {
         pac::I2S.int_sts().modify(|w| {
@@ -259,6 +249,7 @@ impl Drop for StreamDropGuard {
 /// Inter-IC Sound (I2S) driver.
 pub struct I2s<'d, M: Mode> {
     _peri: Peri<'d, I2S>,
+    _audio_pll: crate::clocks::AudioPllLease,
     role: Role,
     ref_clk_hz: u32,
     bclk_hz: Option<u32>,
@@ -461,10 +452,13 @@ impl<'d, M: Mode> I2s<'d, M> {
         };
 
         // Power on AUPLL at 24.576 MHz and divide by 2 -> 12.288 MHz I2S reference clock.
-        let aupll_hz = crate::clocks::ensure_audio_pll(crate::clocks::AudioPllRate::Mhz491P52)
-            .ok_or(ConfigError::UnsupportedXclk)?;
+        let audio_pll = crate::clocks::acquire_audio_pll(crate::clocks::AudioPllRate::Mhz491P52)
+            .map_err(|e| match e {
+                crate::clocks::AudioPllError::UnsupportedXclk => ConfigError::UnsupportedXclk,
+                crate::clocks::AudioPllError::Conflict => ConfigError::AudioPllConflict,
+            })?;
         const I2S_REF_DIV: u8 = 1; // /2 => 12.288 MHz
-        let ref_clk_hz = aupll_hz / (u32::from(I2S_REF_DIV) + 1);
+        let ref_clk_hz = audio_pll.out_hz() / (u32::from(I2S_REF_DIV) + 1);
         let (div_l, div_h, actual_bclk_hz) = match config.role {
             Role::Master { bclk_freq_hz } => {
                 let (l, h) = bclk_dividers(ref_clk_hz, bclk_freq_hz)?;
@@ -482,10 +476,15 @@ impl<'d, M: Mode> I2s<'d, M> {
             w.set_ref_clk_en(true);
         });
 
-        configure_i2s_pad(bclk);
-        configure_i2s_pad(fs);
-        configure_i2s_pad(dout);
-        configure_i2s_pad(din);
+        for pin in [bclk, fs, dout, din] {
+            crate::gpio::configure_pad_with_drive(
+                pin,
+                GpioFunc::I2S,
+                crate::gpio::Pull::None,
+                crate::gpio::PadDirection::Alternate,
+                1,
+            );
+        }
 
         let hw_fmt = match config.format {
             Format::Philips | Format::LeftJustified => I2sFormat::LEFT_JUSTIFIED,
@@ -552,6 +551,7 @@ impl<'d, M: Mode> I2s<'d, M> {
 
         Ok(Self {
             _peri: peri,
+            _audio_pll: audio_pll,
             role: config.role,
             ref_clk_hz,
             bclk_hz: actual_bclk_hz,

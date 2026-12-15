@@ -119,16 +119,13 @@ pub const fn raw_to_internal_mv(raw: u16) -> u16 {
     INTERNAL_VREF_MIN_MV + ((clamped * span + 2048) / 4096) as u16
 }
 
-fn configure_analog_pad(pin: usize) {
-    pac::GLB.gpio_cfg(pin).modify(|w| {
-        w.set_ie(false);
-        w.set_oe(false);
-        w.set_pu(false);
-        w.set_pd(false);
-        w.set_smt(true);
-        w.set_drv(0);
-        w.set_func_sel(GpioFunc::ANALOG);
-    });
+fn configure_analog_pad(pin: u8) {
+    crate::gpio::configure_pad(
+        pin,
+        GpioFunc::ANALOG,
+        crate::gpio::Pull::None,
+        crate::gpio::PadDirection::Analog,
+    );
 }
 
 #[inline(always)]

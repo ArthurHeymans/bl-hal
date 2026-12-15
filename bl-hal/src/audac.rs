@@ -98,6 +98,8 @@ impl Default for Config {
 pub enum ConfigError {
     /// Active system `XCLK` is not supported by the Audio PLL table.
     UnsupportedXclk,
+    /// Another active audio peripheral holds `AUPLL` at a different rate family.
+    AudioPllConflict,
     /// `fifo_threshold` exceeds the hardware safe range (`0..=7` for the 16-entry FIFO).
     InvalidFifoThreshold,
 }
@@ -136,18 +138,6 @@ enum OutputRoute {
     GpdacInternal,
 }
 
-fn configure_pwm_pad(pin: usize) {
-    pac::GLB.gpio_cfg(pin).modify(|w| {
-        w.set_ie(false);
-        w.set_oe(false);
-        w.set_pu(true);
-        w.set_pd(false);
-        w.set_smt(true);
-        w.set_drv(2);
-        w.set_func_sel(GpioFunc::AUDAC_PWM);
-    });
-}
-
 fn stop_audac_hw() {
     critical_section::with(|_| {
         pac::AUDAC.fifo_ctrl().modify(|w| {
@@ -184,6 +174,7 @@ impl Drop for PlayDropGuard {
 /// Audio DAC (AUDAC) driver.
 pub struct Audac<'d, M: Mode> {
     _peri: Peri<'d, AUDAC>,
+    _audio_pll: crate::clocks::AudioPllLease,
     route: OutputRoute,
     tx_ch_en: u8,
     sample_rate: SampleRate,
@@ -199,8 +190,15 @@ impl<'d> Audac<'d, Blocking> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, OutputRoute::Pwm, config)?;
-        configure_pwm_pad(14);
-        configure_pwm_pad(15);
+        for pin in [14u8, 15u8] {
+            crate::gpio::configure_pad_with_drive(
+                pin,
+                GpioFunc::AUDAC_PWM,
+                crate::gpio::Pull::Up,
+                crate::gpio::PadDirection::Alternate,
+                2,
+            );
+        }
         Ok(this)
     }
 
@@ -224,8 +222,15 @@ impl<'d> Audac<'d, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, OutputRoute::Pwm, config)?;
-        configure_pwm_pad(14);
-        configure_pwm_pad(15);
+        for pin in [14u8, 15u8] {
+            crate::gpio::configure_pad_with_drive(
+                pin,
+                GpioFunc::AUDAC_PWM,
+                crate::gpio::Pull::Up,
+                crate::gpio::PadDirection::Alternate,
+                2,
+            );
+        }
         crate::rt::enable_irq(AUDIO::IRQ);
         Ok(this)
     }
@@ -326,7 +331,10 @@ impl<'d, M: Mode> Audac<'d, M> {
             SampleRate::Hz22050 | SampleRate::Hz44100 => crate::clocks::AudioPllRate::Mhz451P58,
             _ => crate::clocks::AudioPllRate::Mhz491P52,
         };
-        let _ = crate::clocks::ensure_audio_pll(pll_rate).ok_or(ConfigError::UnsupportedXclk)?;
+        let audio_pll = crate::clocks::acquire_audio_pll(pll_rate).map_err(|e| match e {
+            crate::clocks::AudioPllError::UnsupportedXclk => ConfigError::UnsupportedXclk,
+            crate::clocks::AudioPllError::Conflict => ConfigError::AudioPllConflict,
+        })?;
         pac::GLB.cgen_cfg1().modify(|w| w.set_ausolo_top(true));
         pac::GLB.cgen_cfg2().modify(|w| w.set_audio(true));
         pac::GLB.audio_cfg0().modify(|w| w.set_auto_div_en(true));
@@ -406,6 +414,7 @@ impl<'d, M: Mode> Audac<'d, M> {
 
         Ok(Self {
             _peri: peri,
+            _audio_pll: audio_pll,
             route,
             tx_ch_en,
             sample_rate: config.sample_rate,

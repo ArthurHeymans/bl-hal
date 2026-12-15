@@ -53,6 +53,8 @@ pub(crate) enum PadDirection {
     Alternate,
     /// Alternate peripheral function requiring pad OE enabled (e.g. PWM), with IE enabled for readback.
     AlternateOutput,
+    /// Pure analog pad (`ie=false, oe=false, smt=false`).
+    Analog,
 }
 
 /// Trait implemented by every bonded GPIO pad singleton (`P0..P34`).
@@ -68,12 +70,24 @@ pub trait Pin: PeripheralType + SealedPin + Sized + 'static {
     }
 }
 
-/// Configure a pad for GPIO or a peripheral alternate function.
+/// Configure a pad for GPIO or a peripheral alternate function with default drive strength (`0`).
 pub(crate) fn configure_pad(pin: u8, func: GpioFunc, pull: Pull, dir: PadDirection) {
-    let (input, output) = match dir {
-        PadDirection::Input | PadDirection::Alternate => (true, false),
-        PadDirection::Output => (false, true),
-        PadDirection::AlternateOutput => (true, true),
+    configure_pad_with_drive(pin, func, pull, dir, 0);
+}
+
+/// Configure a pad for GPIO, analog, or a peripheral alternate function with explicit drive strength (`0..=3`).
+pub(crate) fn configure_pad_with_drive(
+    pin: u8,
+    func: GpioFunc,
+    pull: Pull,
+    dir: PadDirection,
+    drive: u8,
+) {
+    let (input, output, smt) = match dir {
+        PadDirection::Input | PadDirection::Alternate => (true, false, true),
+        PadDirection::Output => (false, true, true),
+        PadDirection::AlternateOutput => (true, true, true),
+        PadDirection::Analog => (false, false, false),
     };
     critical_section::with(|_| {
         pac::GLB.gpio_cfg(usize::from(pin)).modify(|w| {
@@ -82,8 +96,8 @@ pub(crate) fn configure_pad(pin: u8, func: GpioFunc, pull: Pull, dir: PadDirecti
             w.set_func_sel(func);
             w.set_ie(input);
             w.set_oe(output);
-            w.set_smt(true);
-            w.set_drv(0);
+            w.set_smt(smt);
+            w.set_drv(drive.min(3));
             w.set_pu(pull == Pull::Up);
             w.set_pd(pull == Pull::Down);
             w.set_mode(GpioMode::SET_CLEAR);
