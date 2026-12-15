@@ -8,6 +8,7 @@ use bl_hal::audac::{self, Audac};
 use bl_hal::bind_interrupts;
 use bl_hal::cks::{ByteOrder, Cks};
 use bl_hal::dac::{self, Channel as DacChannel, Dac};
+use bl_hal::dbi::{self, Dbi};
 use bl_hal::efuse::Efuse;
 use bl_hal::i2s::{self, I2s};
 use bl_hal::ir::{self, IrRx, NecFrame, SwmConfig};
@@ -28,6 +29,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
     AUDIO => audac::InterruptHandler;
+    DBI => dbi::InterruptHandler;
     GPADC_DMA => adc::InterruptHandler;
     I2S => i2s::InterruptHandler;
     IRRX => ir::InterruptHandler;
@@ -504,13 +506,15 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
 
     // 9. I2S Master full-duplex async transfer on P12(BCLK)/P13(FS)/P14(DI)/P15(DO)
     //    Verifies AUPLL 24.576 MHz -> 12.288 MHz -> 512 kHz BCLK timing & I2S IRQ 56 wakeup.
+    let mut p12 = p.P12;
+    let mut p13 = p.P13;
     let mut p14 = p.P14;
     let mut p15 = p.P15;
     {
         let mut i2s = I2s::new(
             p.I2S,
-            p.P12,
-            p.P13,
+            p12.reborrow(),
+            p13.reborrow(),
             p15.reborrow(),
             p14.reborrow(),
             Irqs,
@@ -547,8 +551,14 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
 
     // 10. AUDAC PWM async playback on P14/P15 (16 kHz, 160 samples = 10 ms nominal via AUDIO IRQ 20)
     {
-        let mut audac =
-            Audac::new_pwm(p.AUDAC, p14, p15, Irqs, audac::Config::default()).unwrap();
+        let mut audac = Audac::new_pwm(
+            p.AUDAC,
+            p14.reborrow(),
+            p15.reborrow(),
+            Irqs,
+            audac::Config::default(),
+        )
+        .unwrap();
         audac.set_volume_half_db(0);
         // 160 samples of a 1 kHz triangle wave at 16 kHz (~10 ms nominal playback).
         let mut pcm = [0i16; 160];
@@ -575,6 +585,48 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
             res,
             elapsed_us,
             if audac_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 11. MIPI DBI-C 4-wire async cmd+data and RGB565 pixel stream on P13(CS)/P12(SCL)/P15(DC)/P14(SDA)
+    {
+        let mut dbi = Dbi::new_4wire(p.DBI, p13, p12, p15, p14, Irqs, dbi::Config::default())
+            .unwrap();
+        let cmd_data = [0x01u8, 0x02, 0x03, 0x04, 0xAA, 0x55, 0xDE, 0xAD];
+        let t0 = embassy_time::Instant::now();
+        let cmd_res =
+            with_timeout(Duration::from_millis(50), dbi.write_cmd_data(0x2A, &cmd_data)).await;
+        let cmd_us = t0.elapsed().as_micros();
+
+        // 64 RGB565 pixels = 128 bytes + 1 cmd byte = 1032 bits @ 1 MHz ~ 1032 us.
+        let mut pixels = [0u16; 64];
+        for (i, px) in pixels.iter_mut().enumerate() {
+            *px = 0xF800u16 ^ ((i as u16) << 5);
+        }
+        let t1 = embassy_time::Instant::now();
+        let pix_res = with_timeout(
+            Duration::from_millis(50),
+            dbi.write_cmd_pixels_rgb565(0x2C, &pixels),
+        )
+        .await;
+        let pix_us = t1.elapsed().as_micros();
+
+        let dbi_pass = matches!(cmd_res, Ok(Ok(())))
+            && matches!(pix_res, Ok(Ok(())))
+            && (700..=2500).contains(&pix_us);
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[11] DBI-C 4-wire async (scl={}Hz cmd={:?}/{}us pix64={:?}/{}us): {}\r",
+            dbi.scl_hz(),
+            cmd_res,
+            cmd_us,
+            pix_res,
+            pix_us,
+            if dbi_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

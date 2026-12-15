@@ -61,6 +61,10 @@ block/Glb:
       description: PWM I/O single-ended vs differential selection.
       byte_offset: 0x1d0
       fieldset: PwmCfg0
+    - name: dbi_cfg0
+      description: DBI clock divider, source, and gate configuration.
+      byte_offset: 0x1f0
+      fieldset: DbiCfg0
     - name: dig_clk_cfg0
       description: Digital 32 kHz and 512 kHz clock divider and source configuration.
       byte_offset: 0x250
@@ -382,6 +386,20 @@ fieldset/PwmCfg0:
       bit_offset: 0
       bit_size: 1
 
+fieldset/DbiCfg0:
+  description: DBI clock divider, source, and gate (GLB 0x1F0).
+  fields:
+    - name: clk_div
+      bit_offset: 0
+      bit_size: 5
+    - name: clk_en
+      bit_offset: 8
+      bit_size: 1
+    - name: clk_sel
+      description: 0 = MUX_PLL_160M, 1 = XCLK.
+      bit_offset: 9
+      bit_size: 1
+
 fieldset/ParamCfg0:
   description: Peripheral parameter configuration.
   fields:
@@ -451,6 +469,10 @@ fieldset/CgenCfg1:
     - name: cks
       description: Hardware checksum (CKS) AHB clock gate.
       bit_offset: 23
+      bit_size: 1
+    - name: dbi
+      description: MIPI DBI AHB clock gate (GLB_CGEN_S1A_DBI).
+      bit_offset: 24
       bit_size: 1
     - name: i2c1
       bit_offset: 25

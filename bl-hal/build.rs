@@ -138,6 +138,30 @@ fn main() {
                     impl crate::i2s::I2sDoPin for peripherals::#ident {}
                 },
             };
+            // BL616/BL618 DBI-C mapping (P4..=P15, BL618 datasheet Table 3.1):
+            // 0=SCL, 1=CS, 2=SDA, 3=DC
+            let dbi_trait = if (4..=15).contains(&pin) {
+                match pin % 4 {
+                    0 => quote! {
+                        impl crate::dbi::SealedDbiSclPin for peripherals::#ident {}
+                        impl crate::dbi::DbiSclPin for peripherals::#ident {}
+                    },
+                    1 => quote! {
+                        impl crate::dbi::SealedDbiCsPin for peripherals::#ident {}
+                        impl crate::dbi::DbiCsPin for peripherals::#ident {}
+                    },
+                    2 => quote! {
+                        impl crate::dbi::SealedDbiSdaPin for peripherals::#ident {}
+                        impl crate::dbi::DbiSdaPin for peripherals::#ident {}
+                    },
+                    _ => quote! {
+                        impl crate::dbi::SealedDbiDcPin for peripherals::#ident {}
+                        impl crate::dbi::DbiDcPin for peripherals::#ident {}
+                    },
+                }
+            } else {
+                TokenStream::new()
+            };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {
@@ -152,6 +176,7 @@ fn main() {
                 #pwm_trait
                 #ir_rx_trait
                 #i2s_trait
+                #dbi_trait
             }
         })
         .collect();

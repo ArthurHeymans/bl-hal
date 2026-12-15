@@ -547,6 +547,19 @@ pub const METADATA: Metadata = Metadata {
             ],
         },
         Peripheral {
+            name: "DBI",
+            address: 0x2000a800,
+            kind: "dbi",
+            version: "v2",
+            block: "Dbi",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "DBI",
+                },
+            ],
+        },
+        Peripheral {
             name: "MJPEG",
             address: 0x20059000,
             kind: "mjpeg",

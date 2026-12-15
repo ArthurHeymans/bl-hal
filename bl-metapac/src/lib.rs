@@ -7,6 +7,7 @@ pub mod registers {
     pub mod ble_v2;
     pub mod cci_v2;
     pub mod cks_v2;
+    pub mod dbi_v2;
     pub mod dma_v2;
     pub mod ef_data_v2;
     pub mod glb_v2;

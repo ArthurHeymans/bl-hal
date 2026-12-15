@@ -168,6 +168,14 @@ peripherals:
     interrupts:
       - signal: GLOBAL
         interrupt: AUDIO
+  - name: DBI
+    address: 0x2000a800
+    kind: dbi
+    version: v2
+    block: Dbi
+    interrupts:
+      - signal: GLOBAL
+        interrupt: DBI
   - name: MJPEG
     address: 0x20059000
     kind: mjpeg

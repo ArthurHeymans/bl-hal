@@ -104,6 +104,11 @@ impl Glb {
     pub const fn pwm_cfg0(self) -> crate::common::Reg<regs::PwmCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01d0usize) as _) }
     }
+    ///DBI clock divider, source, and gate configuration.
+    #[inline(always)]
+    pub const fn dbi_cfg0(self) -> crate::common::Reg<regs::DbiCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01f0usize) as _) }
+    }
     ///Digital 32 kHz and 512 kHz clock divider and source configuration.
     #[inline(always)]
     pub const fn dig_clk_cfg0(
@@ -473,6 +478,17 @@ pub mod regs {
         pub fn set_cks(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 23usize)) | (((val as u32) & 0x01) << 23usize);
         }
+        ///MIPI DBI AHB clock gate (GLB_CGEN_S1A_DBI).
+        #[inline(always)]
+        pub const fn dbi(&self) -> bool {
+            let val = (self.0 >> 24usize) & 0x01;
+            val != 0
+        }
+        ///MIPI DBI AHB clock gate (GLB_CGEN_S1A_DBI).
+        #[inline(always)]
+        pub fn set_dbi(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 24usize)) | (((val as u32) & 0x01) << 24usize);
+        }
         #[inline(always)]
         pub const fn i2c1(&self) -> bool {
             let val = (self.0 >> 25usize) & 0x01;
@@ -779,6 +795,47 @@ pub mod regs {
         #[inline(always)]
         fn default() -> DacCfg3 {
             DacCfg3(0)
+        }
+    }
+    ///DBI clock divider, source, and gate (GLB 0x1F0).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct DbiCfg0(pub u32);
+    impl DbiCfg0 {
+        #[inline(always)]
+        pub const fn clk_div(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x1f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x1f << 0usize)) | (((val as u32) & 0x1f) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn clk_en(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+        ///0 = MUX_PLL_160M, 1 = XCLK.
+        #[inline(always)]
+        pub const fn clk_sel(&self) -> bool {
+            let val = (self.0 >> 9usize) & 0x01;
+            val != 0
+        }
+        ///0 = MUX_PLL_160M, 1 = XCLK.
+        #[inline(always)]
+        pub fn set_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 9usize)) | (((val as u32) & 0x01) << 9usize);
+        }
+    }
+    impl Default for DbiCfg0 {
+        #[inline(always)]
+        fn default() -> DbiCfg0 {
+            DbiCfg0(0)
         }
     }
     ///Digital 32 kHz / 512 kHz clock configuration (GLB 0x250).

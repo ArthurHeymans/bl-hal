@@ -1,0 +1,226 @@
+# BL616/BL618 MIPI DBI (Type-B / Type-C 3/4-wire / QSPI, 0x2000_A800).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/dbi_reg.h
+block/Dbi:
+  description: MIPI Display Bus Interface (DBI-B / DBI-C / QSPI, BL616/BL618).
+  items:
+    - name: config
+      description: DBI mode, command/data enable, byte count, clock polarity/phase, and busy status.
+      byte_offset: 0x00
+      fieldset: DbiConfig
+    - name: qspi_config
+      description: QSPI wire width and address byte count configuration.
+      byte_offset: 0x04
+      fieldset: DbiQspiConfig
+    - name: pix_cnt
+      description: Pixel count and RGB565/RGB888 output format.
+      byte_offset: 0x08
+      fieldset: DbiPixCnt
+    - name: prd
+      description: DBI start, idle, and data phase clock period dividers.
+      byte_offset: 0x0c
+      fieldset: DbiPrd
+    - name: cmd
+      description: 8-bit display command byte.
+      byte_offset: 0x10
+      fieldset: DbiCmd
+    - name: qspi_adr
+      description: QSPI 32-bit address value.
+      byte_offset: 0x14
+    - name: rdata_0
+      description: Read data word 0.
+      byte_offset: 0x18
+      access: Read
+    - name: rdata_1
+      description: Read data word 1.
+      byte_offset: 0x1c
+      access: Read
+    - name: int_sts
+      description: DBI transfer-complete, TX FIFO, and error interrupt status/mask/clear/enable.
+      byte_offset: 0x30
+      fieldset: DbiIntSts
+    - name: fifo_config_0
+      description: TX FIFO DMA enable, clear, overflow/underflow, and pixel input format.
+      byte_offset: 0x80
+      fieldset: DbiFifoConfig0
+    - name: fifo_config_1
+      description: TX FIFO available count and interrupt threshold.
+      byte_offset: 0x84
+      fieldset: DbiFifoConfig1
+    - name: fifo_wdata
+      description: TX FIFO 32-bit write data register.
+      byte_offset: 0x88
+      access: Write
+
+enum/DbiMode:
+  bit_size: 2
+  variants:
+    - name: TYPE_B
+      value: 0
+    - name: TYPE_C_4WIRE
+      value: 1
+    - name: TYPE_C_3WIRE
+      value: 2
+    - name: QSPI
+      value: 3
+
+fieldset/DbiConfig:
+  fields:
+    - name: en
+      bit_offset: 0
+      bit_size: 1
+    - name: sel
+      bit_offset: 1
+      bit_size: 2
+      enum: DbiMode
+    - name: cmd_en
+      bit_offset: 4
+      bit_size: 1
+    - name: dat_en
+      bit_offset: 5
+      bit_size: 1
+    - name: dat_wr
+      description: 1 = write, 0 = read.
+      bit_offset: 6
+      bit_size: 1
+    - name: dat_tp
+      description: 0 = normal data bytes, 1 = pixel stream.
+      bit_offset: 7
+      bit_size: 1
+    - name: dat_bc
+      description: Data byte count minus 1 (0..255 => 1..256 bytes).
+      bit_offset: 8
+      bit_size: 8
+    - name: scl_pol
+      bit_offset: 16
+      bit_size: 1
+    - name: scl_ph
+      bit_offset: 17
+      bit_size: 1
+    - name: cont_en
+      bit_offset: 18
+      bit_size: 1
+    - name: dmy_en
+      bit_offset: 19
+      bit_size: 1
+    - name: dmy_cnt
+      bit_offset: 20
+      bit_size: 4
+    - name: cs_stretch
+      bit_offset: 24
+      bit_size: 1
+    - name: bus_busy
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/DbiQspiConfig:
+  fields:
+    - name: cmd_4b
+      bit_offset: 0
+      bit_size: 1
+    - name: adr_4b
+      bit_offset: 1
+      bit_size: 1
+    - name: dat_4b
+      bit_offset: 2
+      bit_size: 1
+    - name: adr_bc
+      bit_offset: 4
+      bit_size: 2
+
+fieldset/DbiPixCnt:
+  fields:
+    - name: pix_cnt
+      description: Pixel count minus 1.
+      bit_offset: 0
+      bit_size: 24
+    - name: pix_format
+      description: 0 = RGB565 (16-bit), 1 = RGB888 (24-bit).
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/DbiPrd:
+  fields:
+    - name: prd_s
+      bit_offset: 0
+      bit_size: 8
+    - name: prd_i
+      bit_offset: 8
+      bit_size: 8
+    - name: prd_d_ph_0
+      bit_offset: 16
+      bit_size: 8
+    - name: prd_d_ph_1
+      bit_offset: 24
+      bit_size: 8
+
+fieldset/DbiCmd:
+  fields:
+    - name: cmd
+      bit_offset: 0
+      bit_size: 8
+
+fieldset/DbiIntSts:
+  fields:
+    - name: end_int
+      bit_offset: 0
+      bit_size: 1
+    - name: txf_int
+      bit_offset: 1
+      bit_size: 1
+    - name: fer_int
+      bit_offset: 2
+      bit_size: 1
+    - name: end_mask
+      bit_offset: 8
+      bit_size: 1
+    - name: txf_mask
+      bit_offset: 9
+      bit_size: 1
+    - name: fer_mask
+      bit_offset: 10
+      bit_size: 1
+    - name: end_clr
+      bit_offset: 16
+      bit_size: 1
+    - name: end_en
+      bit_offset: 24
+      bit_size: 1
+    - name: txf_en
+      bit_offset: 25
+      bit_size: 1
+    - name: fer_en
+      bit_offset: 26
+      bit_size: 1
+
+fieldset/DbiFifoConfig0:
+  fields:
+    - name: dma_tx_en
+      bit_offset: 0
+      bit_size: 1
+    - name: tx_fifo_clr
+      bit_offset: 2
+      bit_size: 1
+    - name: tx_fifo_overflow
+      bit_offset: 4
+      bit_size: 1
+    - name: tx_fifo_underflow
+      bit_offset: 5
+      bit_size: 1
+    - name: yuvitv_format
+      bit_offset: 24
+      bit_size: 2
+    - name: fifo_yuv_mode
+      bit_offset: 28
+      bit_size: 1
+    - name: fifo_format
+      bit_offset: 29
+      bit_size: 3
+
+fieldset/DbiFifoConfig1:
+  fields:
+    - name: tx_fifo_cnt
+      bit_offset: 0
+      bit_size: 4
+    - name: tx_fifo_th
+      bit_offset: 16
+      bit_size: 3
