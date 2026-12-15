@@ -86,6 +86,18 @@ block/SecEng:
       description: PKA instruction and data FIFO port.
       byte_offset: 0x340
 
+    # GMAC0 (0x500..0x50C)
+    - name: se_gmac_0_ctrl_0
+      description: GMAC control and status register.
+      byte_offset: 0x500
+      fieldset: SeGmacCtrl0
+    - name: se_gmac_0_lca
+      description: GMAC link control structure address.
+      byte_offset: 0x504
+    - name: se_gmac_0_status
+      description: GMAC status register.
+      byte_offset: 0x508
+
 fieldset/SeShaCtrl:
   fields:
     - name: busy
@@ -253,3 +265,33 @@ fieldset/SePkaCtrl0:
     - name: status
       bit_offset: 16
       bit_size: 16
+
+fieldset/SeGmacCtrl0:
+  fields:
+    - name: busy
+      bit_offset: 0
+      bit_size: 1
+    - name: trig_1t
+      bit_offset: 1
+      bit_size: 1
+    - name: en
+      bit_offset: 2
+      bit_size: 1
+    - name: int
+      bit_offset: 8
+      bit_size: 1
+    - name: int_clr_1t
+      bit_offset: 9
+      bit_size: 1
+    - name: int_mask
+      bit_offset: 11
+      bit_size: 1
+    - name: t_endian
+      bit_offset: 12
+      bit_size: 1
+    - name: h_endian
+      bit_offset: 13
+      bit_size: 1
+    - name: x_endian
+      bit_offset: 14
+      bit_size: 1
