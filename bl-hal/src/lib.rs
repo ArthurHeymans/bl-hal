@@ -24,6 +24,7 @@ pub mod exti;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
+pub mod ir;
 pub mod m154;
 pub mod mjpeg;
 pub mod pka;
@@ -49,7 +50,9 @@ pub mod wifi_wpa3;
 
 /// Operating modes for peripherals (blocking vs. interrupt-driven async).
 pub mod mode {
-    trait SealedMode {}
+    pub(crate) trait SealedMode {
+        const IS_ASYNC: bool;
+    }
 
     #[allow(private_bounds)]
     pub trait Mode: SealedMode {}
@@ -57,9 +60,13 @@ pub mod mode {
     pub struct Blocking;
     pub struct Async;
 
-    impl SealedMode for Blocking {}
+    impl SealedMode for Blocking {
+        const IS_ASYNC: bool = false;
+    }
     impl Mode for Blocking {}
-    impl SealedMode for Async {}
+    impl SealedMode for Async {
+        const IS_ASYNC: bool = true;
+    }
     impl Mode for Async {}
 }
 

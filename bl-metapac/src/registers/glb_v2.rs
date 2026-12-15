@@ -53,6 +53,16 @@ impl Glb {
     pub const fn dac_cfg3(self) -> crate::common::Reg<regs::DacCfg3, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x012cusize) as _) }
     }
+    ///IR clock divider and gate configuration.
+    #[inline(always)]
+    pub const fn ir_cfg0(self) -> crate::common::Reg<regs::IrCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0140usize) as _) }
+    }
+    ///IR receiver GPIO pad selection (GPIO9..GPIO23).
+    #[inline(always)]
+    pub const fn ir_cfg1(self) -> crate::common::Reg<regs::IrCfg1, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0144usize) as _) }
+    }
     ///UART clock divider and gate configuration.
     #[inline(always)]
     pub const fn uart_cfg0(
@@ -352,6 +362,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_timer(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
+        }
+        ///IR receiver (IRRX) AHB clock gate (GLB_CGEN_S1A_IR).
+        #[inline(always)]
+        pub const fn ir(&self) -> bool {
+            let val = (self.0 >> 22usize) & 0x01;
+            val != 0
+        }
+        ///IR receiver (IRRX) AHB clock gate (GLB_CGEN_S1A_IR).
+        #[inline(always)]
+        pub fn set_ir(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 22usize)) | (((val as u32) & 0x01) << 22usize);
         }
         ///Hardware checksum (CKS) AHB clock gate.
         #[inline(always)]
@@ -939,6 +960,57 @@ pub mod regs {
         #[inline(always)]
         fn default() -> I2cCfg0 {
             I2cCfg0(0)
+        }
+    }
+    ///IR clock divider and enable (GLB 0x140).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct IrCfg0(pub u32);
+    impl IrCfg0 {
+        #[inline(always)]
+        pub const fn ir_clk_div(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0x3f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ir_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x3f << 16usize)) | (((val as u32) & 0x3f) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn ir_clk_en(&self) -> bool {
+            let val = (self.0 >> 23usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ir_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 23usize)) | (((val as u32) & 0x01) << 23usize);
+        }
+    }
+    impl Default for IrCfg0 {
+        #[inline(always)]
+        fn default() -> IrCfg0 {
+            IrCfg0(0)
+        }
+    }
+    ///IRRX GPIO selection (GLB 0x144; 0=disabled, 1..15 = GPIO9..GPIO23).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct IrCfg1(pub u32);
+    impl IrCfg1 {
+        #[inline(always)]
+        pub const fn ir_rx_gpio_sel(&self) -> u8 {
+            let val = (self.0 >> 8usize) & 0x0f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ir_rx_gpio_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x0f << 8usize)) | (((val as u32) & 0x0f) << 8usize);
+        }
+    }
+    impl Default for IrCfg1 {
+        #[inline(always)]
+        fn default() -> IrCfg1 {
+            IrCfg1(0)
         }
     }
     #[repr(transparent)]

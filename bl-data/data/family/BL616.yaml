@@ -139,6 +139,14 @@ peripherals:
     kind: cks
     version: v2
     block: Cks
+  - name: IR
+    address: 0x2000a600
+    kind: ir
+    version: v2
+    block: Ir
+    interrupts:
+      - signal: RX
+        interrupt: IRRX
   - name: MJPEG
     address: 0x20059000
     kind: mjpeg

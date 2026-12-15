@@ -110,6 +110,14 @@ fn main() {
                 impl crate::pwm::SealedPwmPin<#pwm_ch> for peripherals::#ident {}
                 impl crate::pwm::PwmPin<#pwm_ch> for peripherals::#ident {}
             };
+            let ir_rx_trait = if (9..=23).contains(&pin) {
+                quote! {
+                    impl crate::ir::SealedIrRxPin for peripherals::#ident {}
+                    impl crate::ir::IrRxPin for peripherals::#ident {}
+                }
+            } else {
+                TokenStream::new()
+            };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {
@@ -122,6 +130,7 @@ fn main() {
                 #i2c_trait
                 #spi_trait
                 #pwm_trait
+                #ir_rx_trait
             }
         })
         .collect();

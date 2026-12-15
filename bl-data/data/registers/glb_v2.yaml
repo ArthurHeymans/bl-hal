@@ -25,6 +25,14 @@ block/Glb:
       description: GPDAC 12-bit register data for channels A and B.
       byte_offset: 0x12c
       fieldset: DacCfg3
+    - name: ir_cfg0
+      description: IR clock divider and gate configuration.
+      byte_offset: 0x140
+      fieldset: IrCfg0
+    - name: ir_cfg1
+      description: IR receiver GPIO pad selection (GPIO9..GPIO23).
+      byte_offset: 0x144
+      fieldset: IrCfg1
     - name: uart_cfg0
       description: UART clock divider and gate configuration.
       byte_offset: 0x150
@@ -232,6 +240,23 @@ fieldset/DacCfg3:
       bit_offset: 16
       bit_size: 12
 
+fieldset/IrCfg0:
+  description: IR clock divider and enable (GLB 0x140).
+  fields:
+    - name: ir_clk_div
+      bit_offset: 16
+      bit_size: 6
+    - name: ir_clk_en
+      bit_offset: 23
+      bit_size: 1
+
+fieldset/IrCfg1:
+  description: IRRX GPIO selection (GLB 0x144; 0=disabled, 1..15 = GPIO9..GPIO23).
+  fields:
+    - name: ir_rx_gpio_sel
+      bit_offset: 8
+      bit_size: 4
+
 fieldset/DigClkCfg0:
   description: Digital 32 kHz / 512 kHz clock configuration (GLB 0x250).
   fields:
@@ -365,6 +390,10 @@ fieldset/CgenCfg1:
     - name: timer
       description: Timer0 / Watchdog AHB clock gate.
       bit_offset: 21
+      bit_size: 1
+    - name: ir
+      description: IR receiver (IRRX) AHB clock gate (GLB_CGEN_S1A_IR).
+      bit_offset: 22
       bit_size: 1
     - name: cks
       description: Hardware checksum (CKS) AHB clock gate.

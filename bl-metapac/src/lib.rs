@@ -12,6 +12,7 @@ pub mod registers {
     pub mod gpip_v2;
     pub mod hbn_v2;
     pub mod i2c_v2;
+    pub mod ir_v2;
     pub mod m154_v2;
     pub mod mcu_misc_v2;
     pub mod mjpeg_v2;

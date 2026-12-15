@@ -1,0 +1,153 @@
+# BL616/BL618 Infrared Receiver (IRRX v2, 0x2000_A600).
+# Note: BL616/BL618 implement IRRX only (no IRTX hardware).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/ir_reg.h
+block/Ir:
+  description: Infrared receiver peripheral (IRRX, BL616/BL618).
+  items:
+    - name: irrx_config
+      description: IRRX mode, polarity inversion, deglitch, and enable control.
+      byte_offset: 0x40
+      fieldset: IrrxConfig
+    - name: irrx_int_sts
+      description: IRRX interrupt status, mask, clear, and enable register.
+      byte_offset: 0x44
+      fieldset: IrrxIntSts
+    - name: irrx_pw_config
+      description: IRRX data bit and end-of-frame pulse width thresholds.
+      byte_offset: 0x48
+      fieldset: IrrxPwConfig
+    - name: irrx_data_count
+      description: Received bit (NEC/RC5) or pulse (SWM) count.
+      byte_offset: 0x50
+      access: Read
+      fieldset: IrrxDataCount
+    - name: irrx_data_word0
+      description: Decoded data bits [31:0] (NEC/RC5).
+      byte_offset: 0x54
+      access: Read
+    - name: irrx_data_word1
+      description: Decoded data bits [63:32] (NEC/RC5).
+      byte_offset: 0x58
+      access: Read
+    - name: ir_fifo_config_0
+      description: IRRX SWM FIFO clear and overflow/underflow flags.
+      byte_offset: 0x80
+      fieldset: IrFifoConfig0
+    - name: ir_fifo_config_1
+      description: IRRX SWM FIFO count and interrupt threshold.
+      byte_offset: 0x84
+      fieldset: IrFifoConfig1
+    - name: ir_fifo_rdata
+      description: IRRX SWM pulse-width FIFO read data (16-bit).
+      byte_offset: 0x8c
+      access: Read
+      fieldset: IrFifoRdata
+
+enum/IrrxMode:
+  bit_size: 2
+  variants:
+    - name: NEC
+      value: 0
+    - name: RC5
+      value: 1
+    - name: SWM
+      value: 2
+
+fieldset/IrrxConfig:
+  fields:
+    - name: en
+      bit_offset: 0
+      bit_size: 1
+    - name: in_inv
+      description: Invert input polarity (1 = active-low IR receiver module).
+      bit_offset: 1
+      bit_size: 1
+    - name: mode
+      bit_offset: 2
+      bit_size: 2
+      enum: IrrxMode
+    - name: deg_en
+      description: Enable input deglitch filter.
+      bit_offset: 4
+      bit_size: 1
+    - name: deg_cnt
+      description: Deglitch filter count (0..15).
+      bit_offset: 8
+      bit_size: 4
+
+fieldset/IrrxIntSts:
+  fields:
+    - name: end_int
+      bit_offset: 0
+      bit_size: 1
+    - name: frdy_int
+      bit_offset: 1
+      bit_size: 1
+    - name: fer_int
+      bit_offset: 2
+      bit_size: 1
+    - name: end_mask
+      bit_offset: 8
+      bit_size: 1
+    - name: frdy_mask
+      bit_offset: 9
+      bit_size: 1
+    - name: fer_mask
+      bit_offset: 10
+      bit_size: 1
+    - name: end_clr
+      bit_offset: 16
+      bit_size: 1
+    - name: end_en
+      bit_offset: 24
+      bit_size: 1
+    - name: frdy_en
+      bit_offset: 25
+      bit_size: 1
+    - name: fer_en
+      bit_offset: 26
+      bit_size: 1
+
+fieldset/IrrxPwConfig:
+  fields:
+    - name: data_th
+      description: Logic 0/1 pulse-width decision threshold in IR clock cycles.
+      bit_offset: 0
+      bit_size: 16
+    - name: end_th
+      description: End-of-frame idle threshold in IR clock cycles.
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/IrrxDataCount:
+  fields:
+    - name: data_cnt
+      bit_offset: 0
+      bit_size: 7
+
+fieldset/IrFifoConfig0:
+  fields:
+    - name: rx_fifo_clr
+      bit_offset: 3
+      bit_size: 1
+    - name: rx_fifo_overflow
+      bit_offset: 6
+      bit_size: 1
+    - name: rx_fifo_underflow
+      bit_offset: 7
+      bit_size: 1
+
+fieldset/IrFifoConfig1:
+  fields:
+    - name: rx_fifo_cnt
+      bit_offset: 8
+      bit_size: 7
+    - name: rx_fifo_th
+      bit_offset: 24
+      bit_size: 6
+
+fieldset/IrFifoRdata:
+  fields:
+    - name: rdata
+      bit_offset: 0
+      bit_size: 16

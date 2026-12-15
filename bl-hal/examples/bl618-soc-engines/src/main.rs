@@ -8,12 +8,16 @@ use bl_hal::bind_interrupts;
 use bl_hal::cks::{ByteOrder, Cks};
 use bl_hal::dac::{self, Channel as DacChannel, Dac};
 use bl_hal::efuse::Efuse;
+use bl_hal::ir::{self, IrRx, NecFrame, SwmConfig};
 use bl_hal::mjpeg::{self, FrameSize, Mjpeg, MjpegBuffer, PixelFormat, Quality};
+use bl_hal::pac;
 use bl_hal::peripherals;
 use bl_hal::pm::{self, BodMode, BodThreshold};
 use bl_hal::uart::{self, Config as UartConfig, Uart};
-use embassy_executor::Executor;
-use embassy_time::Timer;
+use embassy_executor::{Executor, Spawner};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::Write as _;
 use heapless::String;
 use panic_halt as _;
@@ -22,10 +26,65 @@ use static_cell::{ConstStaticCell, StaticCell};
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
     GPADC_DMA => adc::InterruptHandler;
+    IRRX => ir::InterruptHandler;
     MJPEG => mjpeg::InterruptHandler;
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
+
+enum IrTxCmd {
+    Nec(u32),
+    SwmPulses,
+}
+
+static IR_TX_SIG: Signal<CriticalSectionRawMutex, IrTxCmd> = Signal::new();
+
+/// Drives P10 from an independent Embassy task so `IrRx::receive().await` in the main task
+/// can only wake via the real hardware IRRX CLIC interrupt (IRQ 36).
+#[embassy_executor::task]
+async fn ir_p10_driver_task() {
+    let set_low = || pac::GLB.gpio_cfg(10).modify(|w| w.set_o(false));
+    let set_high = || pac::GLB.gpio_cfg(10).modify(|w| w.set_o(true));
+
+    loop {
+        match IR_TX_SIG.wait().await {
+            IrTxCmd::Nec(word) => {
+                Timer::after_millis(2).await;
+                // 9 ms mark (LOW) + 4.5 ms space (HIGH)
+                set_low();
+                Timer::after_micros(9_000).await;
+                set_high();
+                Timer::after_micros(4_500).await;
+
+                // 32 bits LSB-first: 562 us mark + (562 us for 0, 1687 us for 1) space
+                for bit in 0..32u32 {
+                    set_low();
+                    Timer::after_micros(562).await;
+                    set_high();
+                    if (word >> bit) & 1 != 0 {
+                        Timer::after_micros(1_687).await;
+                    } else {
+                        Timer::after_micros(562).await;
+                    }
+                }
+                // Trailing 562 us stop pulse, then idle HIGH for > end_th (4.5 ms)
+                set_low();
+                Timer::after_micros(562).await;
+                set_high();
+            }
+            IrTxCmd::SwmPulses => {
+                Timer::after_millis(2).await;
+                // 4 pulses: 500 us LOW, 1000 us HIGH (1000 / 2000 ticks at 2 MHz)
+                for _ in 0..4 {
+                    set_low();
+                    Timer::after_micros(500).await;
+                    set_high();
+                    Timer::after_micros(1_000).await;
+                }
+            }
+        }
+    }
+}
 
 static YUYV_IN: ConstStaticCell<MjpegBuffer<2048>> = ConstStaticCell::new(MjpegBuffer::new());
 static GRAY_IN: ConstStaticCell<MjpegBuffer<256>> = ConstStaticCell::new(MjpegBuffer::new());
@@ -54,7 +113,8 @@ fn check_jpeg_markers<const N: usize>(buf: &MjpegBuffer<N>, len: usize) -> bool 
 }
 
 #[embassy_executor::task]
-async fn soc_engines_task(p: bl_hal::Peripherals) {
+async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
+    spawner.spawn(ir_p10_driver_task().unwrap());
     let mut console = Uart::new(
         p.UART0,
         p.P21,
@@ -320,20 +380,21 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
         let _ = console.flush().await;
     }
 
-    // 7. GPDAC -> GPADC internal loopback (Channel A & Channel B across 400/1000/1600 mV)
+    // 7. GPDAC -> GPADC internal loopback (distinct targets on Ch A & Ch B)
     {
         let mut dac = Dac::new(p.GPDAC, dac::Config::default());
         dac.enable_channel_internal(DacChannel::A);
         dac.enable_channel_internal(DacChannel::B);
 
-        let targets = [400u16, 1000, 1600];
+        let targets_a = [400u16, 1000, 1600];
+        let targets_b = [1500u16, 900, 500];
         let mut a_mv = [0u16; 3];
         let mut b_mv = [0u16; 3];
         let mut dac_ok = true;
 
-        for (i, &mv) in targets.iter().enumerate() {
-            dac.set_internal_mv(DacChannel::A, mv);
-            dac.set_internal_mv(DacChannel::B, mv);
+        for i in 0..3 {
+            dac.set_internal_mv(DacChannel::A, targets_a[i]);
+            dac.set_internal_mv(DacChannel::B, targets_b[i]);
             Timer::after_millis(2).await;
             match (
                 adc0.read_mv(adc::Channel::DacA).await,
@@ -342,7 +403,7 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
                 (Ok(va), Ok(vb)) => {
                     a_mv[i] = va;
                     b_mv[i] = vb;
-                    if va.abs_diff(mv) > 80 || vb.abs_diff(mv) > 80 {
+                    if va.abs_diff(targets_a[i]) > 80 || vb.abs_diff(targets_b[i]) > 80 {
                         dac_ok = false;
                     }
                 }
@@ -351,17 +412,87 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
                 }
             }
         }
-        let mono = a_mv[0] < a_mv[1] && a_mv[1] < a_mv[2] && b_mv[0] < b_mv[1] && b_mv[1] < b_mv[2];
-        let dac_pass = dac_ok && mono;
+        let ordered =
+            a_mv[0] < a_mv[1] && a_mv[1] < a_mv[2] && b_mv[0] > b_mv[1] && b_mv[1] > b_mv[2];
+        let dac_pass = dac_ok && ordered;
 
         line.clear();
         let _ = writeln!(
             line,
-            "[7] GPDAC->GPADC internal loopback (targets={:?}mV A={:?}mV B={:?}mV): {}\r",
-            targets,
+            "[7] GPDAC->GPADC internal loopback (A={:?}mV vs {:?} B={:?}mV vs {:?}): {}\r",
             a_mv,
+            targets_a,
             b_mv,
+            targets_b,
             if dac_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 8. IRRX hardware NEC decoder + SWM pulse-width FIFO capture via independent P10 task
+    {
+        const NEC_WORD: u32 = 0xE916_FF00; // addr=0x00, ~addr=0xFF, cmd=0x16, ~cmd=0xE9
+        let mut irrx = IrRx::new_nec(p.IR, p.P10, Irqs, ir::Config::default()).unwrap();
+
+        // Enable output buffer alongside input buffer on P10 so the pad feeds IRRX internally.
+        pac::GLB.gpio_cfg(10).modify(|w| {
+            w.set_o(true); // Active-low idle = HIGH
+            w.set_oe(true);
+            w.set_ie(true);
+        });
+        Timer::after_millis(10).await;
+
+        IR_TX_SIG.signal(IrTxCmd::Nec(NEC_WORD));
+        let nec_res = with_timeout(Duration::from_millis(250), irrx.receive()).await;
+
+        // Transition into SWM pulse-width capture mode (4 alternating 500 us / 1000 us pulses).
+        let mut irrx_swm = irrx
+            .into_swm(SwmConfig {
+                end_threshold: 10_000, // 5 ms at 2 MHz
+                fifo_threshold: 2,
+            })
+            .map_err(|(_, e)| e)
+            .unwrap();
+        // `into_swm` resets the pad to input-only; re-enable output buffer for single-pin loopback.
+        pac::GLB.gpio_cfg(10).modify(|w| {
+            w.set_o(true);
+            w.set_oe(true);
+            w.set_ie(true);
+        });
+        let mut swm_buf = [0u16; 16];
+        IR_TX_SIG.signal(IrTxCmd::SwmPulses);
+        let swm_res = with_timeout(
+            Duration::from_millis(100),
+            irrx_swm.receive_swm(&mut swm_buf),
+        )
+        .await;
+
+        pac::GLB.gpio_cfg(10).modify(|w| w.set_oe(false));
+
+        let nec_ok = matches!(
+            nec_res,
+            Ok(f) if f.bits == 32
+                && f.data32() == NEC_WORD
+                && f.nec() == Some(NecFrame { address: 0x00, command: 0x16 })
+        );
+        // Expected first 4 widths at 2 MHz: ~1000, ~2000, ~1000, ~2000 ticks (±15%).
+        let widths_ok = swm_buf[0].abs_diff(1000) <= 150
+            && swm_buf[1].abs_diff(2000) <= 300
+            && swm_buf[2].abs_diff(1000) <= 150
+            && swm_buf[3].abs_diff(2000) <= 300;
+        let swm_ok = matches!(swm_res, Ok(Ok(n)) if n >= 7) && widths_ok;
+        let ir_pass = nec_ok && swm_ok;
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[8] IRRX P10 loopback (clk={}Hz nec={:?} swm={:?} swm0..4={:?}): {}\r",
+            irrx_swm.ir_clock_hz(),
+            nec_res,
+            swm_res,
+            &swm_buf[..4],
+            if ir_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
@@ -377,6 +508,6 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
     EXECUTOR.init(Executor::new()).run(|spawner| {
-        spawner.spawn(soc_engines_task(p).unwrap());
+        spawner.spawn(soc_engines_task(p, spawner).unwrap());
     });
 }
