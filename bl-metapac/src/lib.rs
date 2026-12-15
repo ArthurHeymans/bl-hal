@@ -3,6 +3,7 @@
 #![allow(unused)]
 pub mod common;
 pub mod registers {
+    pub mod audac_v2;
     pub mod ble_v2;
     pub mod cci_v2;
     pub mod cks_v2;

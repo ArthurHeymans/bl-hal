@@ -85,6 +85,7 @@ pub use crate::registers::ef_data_v2 as ef_data;
 pub use crate::registers::cks_v2 as cks;
 pub use crate::registers::ir_v2 as ir;
 pub use crate::registers::i2s_v2 as i2s;
+pub use crate::registers::audac_v2 as audac;
 pub use crate::registers::mjpeg_v2 as mjpeg;
 pub use crate::registers::m154_v2 as m154;
 pub use crate::registers::wifi_v2 as wifi;
@@ -118,6 +119,7 @@ pub const EFUSE: ef_data::EfData = unsafe {
 pub const CKS: cks::Cks = unsafe { cks::Cks::from_ptr(0x2000a700 as *mut ()) };
 pub const IR: ir::Ir = unsafe { ir::Ir::from_ptr(0x2000a600 as *mut ()) };
 pub const I2S: i2s::I2s = unsafe { i2s::I2s::from_ptr(0x2000ab00 as *mut ()) };
+pub const AUDAC: audac::Audac = unsafe { audac::Audac::from_ptr(0x20055000 as *mut ()) };
 pub const MJPEG: mjpeg::Mjpeg = unsafe { mjpeg::Mjpeg::from_ptr(0x20059000 as *mut ()) };
 pub const M154: m154::M154 = unsafe { m154::M154::from_ptr(0x2c000000 as *mut ()) };
 pub const WIFI: wifi::Wifi = unsafe { wifi::Wifi::from_ptr(0x24b00000 as *mut ()) };

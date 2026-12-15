@@ -130,12 +130,14 @@ fn pll_delay_us(us: u32) {
 pub(crate) enum AudioPllRate {
     /// `491.52 MHz / 20 = 24.576 MHz` (for 8/16/24/32/48 kHz audio rates).
     Mhz491P52,
+    /// `451.584 MHz / 20 = 22.5792 MHz` (for 11.025/22.05/44.1 kHz audio rates).
+    Mhz451P58,
 }
 
 /// Configure and power on the BL616/BL618 Audio PLL (`AUPLL`) for `rate`, returning the
 /// output frequency in Hz (or `None` if `xclk_hz` is not a supported XTAL/RC32M rate).
 ///
-/// Ref: `GLB_Config_AUDIO_PLL` / `audioPllCfg_491P52M` in `bl616_glb.c`.
+/// Ref: `GLB_Config_AUDIO_PLL` / `audioPllCfg_491P52M` / `audioPllCfg_451P58M` in `bl616_glb.c`.
 pub(crate) fn ensure_audio_pll(rate: AudioPllRate) -> Option<u32> {
     let xclk_hz = clocks().xclk_hz;
     let is_rc32m = XCLK_IS_RC32M.load(Ordering::Relaxed);
@@ -147,6 +149,11 @@ pub(crate) fn ensure_audio_pll(rate: AudioPllRate) -> Option<u32> {
         (AudioPllRate::Mhz491P52, 32_000_000, _) => (4u8, 0x1EB85u32, 24_576_000u32),
         (AudioPllRate::Mhz491P52, 38_400_000, false) => (4u8, 0x19999u32, 24_576_000u32),
         (AudioPllRate::Mhz491P52, 40_000_000, false) => (4u8, 0x18937u32, 24_576_000u32),
+        (AudioPllRate::Mhz451P58, 24_000_000, false) => (2u8, 0x12D0Du32, 22_579_200u32),
+        (AudioPllRate::Mhz451P58, 26_000_000, false) => (2u8, 0x115E5u32, 22_579_200u32),
+        (AudioPllRate::Mhz451P58, 32_000_000, _) => (4u8, 0x1C394u32, 22_579_200u32),
+        (AudioPllRate::Mhz451P58, 38_400_000, false) => (4u8, 0x17851u32, 22_579_200u32),
+        (AudioPllRate::Mhz451P58, 40_000_000, false) => (4u8, 0x16943u32, 22_579_200u32),
         _ => return None,
     };
     const POSTDIV: u8 = 20;

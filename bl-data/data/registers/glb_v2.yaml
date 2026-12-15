@@ -65,6 +65,14 @@ block/Glb:
       description: Digital 32 kHz and 512 kHz clock divider and source configuration.
       byte_offset: 0x250
       fieldset: DigClkCfg0
+    - name: audio_cfg0
+      description: Audio subsystem ADC clock divider and auto-divider enable.
+      byte_offset: 0x340
+      fieldset: AudioCfg0
+    - name: audio_cfg1
+      description: Audio solo (AUDAC) clock divider and enable.
+      byte_offset: 0x344
+      fieldset: AudioCfg1
     - name: param_cfg0
       description: Peripheral parameter configuration (includes SPI0 master/slave select).
       byte_offset: 0x510
@@ -287,6 +295,29 @@ fieldset/DigClkCfg0:
       bit_offset: 28
       bit_size: 2
 
+fieldset/AudioCfg0:
+  description: Audio clock configuration 0 (GLB 0x340).
+  fields:
+    - name: adc_clk_div
+      bit_offset: 8
+      bit_size: 6
+    - name: adc_clk_en
+      bit_offset: 15
+      bit_size: 1
+    - name: auto_div_en
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/AudioCfg1:
+  description: Audio solo (AUDAC) clock configuration 1 (GLB 0x344).
+  fields:
+    - name: solo_clk_div
+      bit_offset: 16
+      bit_size: 8
+    - name: solo_clk_en
+      bit_offset: 24
+      bit_size: 1
+
 fieldset/UartCfg0:
   description: UART clock divider and gate.
   fields:
@@ -428,6 +459,10 @@ fieldset/CgenCfg1:
       description: I2S AHB clock gate (GLB_AHB_CLOCK_IP_I2S, bit 27 in bl616_glb.c).
       bit_offset: 27
       bit_size: 1
+    - name: ausolo_top
+      description: Audio solo (AUDAC) AHB clock gate (GLB_AHB_CLOCK_IP_AUSOLO_TOP, bit 28).
+      bit_offset: 28
+      bit_size: 1
 
 fieldset/CgenCfg2:
   description: Clock generation gate 2.
@@ -443,6 +478,10 @@ fieldset/CgenCfg2:
     - name: usb
       description: USB 2.0 controller AHB clock gate (GLB_CGEN_S1_EXT_USB).
       bit_offset: 19
+      bit_size: 1
+    - name: audio
+      description: Audio DAC/ADC AHB clock gate (GLB_CGEN_S1_EXT_AUDIO).
+      bit_offset: 21
       bit_size: 1
 
 enum/ExchangeMemory:
@@ -627,6 +666,10 @@ enum/GpioFunc:
       value: 22
     - name: DBI_C
       value: 23
+    - name: DISP_QSPI
+      value: 24
+    - name: AUDAC_PWM
+      value: 25
     - name: CLOCK_OUT
       value: 31
 

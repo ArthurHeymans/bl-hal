@@ -4,6 +4,7 @@
 use core::fmt::Write as _;
 
 use bl_hal::adc::{self, Adc, TsenMode};
+use bl_hal::audac::{self, Audac};
 use bl_hal::bind_interrupts;
 use bl_hal::cks::{ByteOrder, Cks};
 use bl_hal::dac::{self, Channel as DacChannel, Dac};
@@ -26,6 +27,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
+    AUDIO => audac::InterruptHandler;
     GPADC_DMA => adc::InterruptHandler;
     I2S => i2s::InterruptHandler;
     IRRX => ir::InterruptHandler;
@@ -502,13 +504,15 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
 
     // 9. I2S Master full-duplex async transfer on P12(BCLK)/P13(FS)/P14(DI)/P15(DO)
     //    Verifies AUPLL 24.576 MHz -> 12.288 MHz -> 512 kHz BCLK timing & I2S IRQ 56 wakeup.
+    let mut p14 = p.P14;
+    let mut p15 = p.P15;
     {
         let mut i2s = I2s::new(
             p.I2S,
             p.P12,
             p.P13,
-            p.P15,
-            p.P14,
+            p15.reborrow(),
+            p14.reborrow(),
             Irqs,
             i2s::Config::default(),
         )
@@ -536,6 +540,41 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
             elapsed_us,
             &rx[..4],
             if i2s_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 10. AUDAC PWM async playback on P14/P15 (16 kHz, 160 samples = 10 ms nominal via AUDIO IRQ 20)
+    {
+        let mut audac =
+            Audac::new_pwm(p.AUDAC, p14, p15, Irqs, audac::Config::default()).unwrap();
+        audac.set_volume_half_db(0);
+        // 160 samples of a 1 kHz triangle wave at 16 kHz (~10 ms nominal playback).
+        let mut pcm = [0i16; 160];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            let phase = (i % 16) as i16;
+            *s = if phase < 8 {
+                (phase - 4) * 4000
+            } else {
+                (12 - phase) * 4000
+            };
+        }
+        let t0 = embassy_time::Instant::now();
+        let res = with_timeout(Duration::from_millis(100), audac.write_i16(&pcm)).await;
+        let elapsed_us = t0.elapsed().as_micros();
+        // 160 samples at 16 kHz = 10_000 us nominal (allow 6_000..15_000 us for FIFO watermark).
+        let audac_pass = res.is_ok() && (6_000..=15_000).contains(&elapsed_us);
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[10] AUDAC PWM async (fs={}Hz n={} res={:?} dt={}us): {}\r",
+            audac.sample_rate().hz(),
+            pcm.len(),
+            res,
+            elapsed_us,
+            if audac_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

@@ -534,6 +534,19 @@ pub const METADATA: Metadata = Metadata {
             ],
         },
         Peripheral {
+            name: "AUDAC",
+            address: 0x20055000,
+            kind: "audac",
+            version: "v2",
+            block: "Audac",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "AUDIO",
+                },
+            ],
+        },
+        Peripheral {
             name: "MJPEG",
             address: 0x20059000,
             kind: "mjpeg",

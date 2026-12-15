@@ -160,6 +160,14 @@ peripherals:
     interrupts:
       - signal: GLOBAL
         interrupt: I2S
+  - name: AUDAC
+    address: 0x20055000
+    kind: audac
+    version: v2
+    block: Audac
+    interrupts:
+      - signal: GLOBAL
+        interrupt: AUDIO
   - name: MJPEG
     address: 0x20059000
     kind: mjpeg

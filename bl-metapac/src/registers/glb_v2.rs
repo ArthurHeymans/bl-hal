@@ -111,6 +111,20 @@ impl Glb {
     ) -> crate::common::Reg<regs::DigClkCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0250usize) as _) }
     }
+    ///Audio subsystem ADC clock divider and auto-divider enable.
+    #[inline(always)]
+    pub const fn audio_cfg0(
+        self,
+    ) -> crate::common::Reg<regs::AudioCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0340usize) as _) }
+    }
+    ///Audio solo (AUDAC) clock divider and enable.
+    #[inline(always)]
+    pub const fn audio_cfg1(
+        self,
+    ) -> crate::common::Reg<regs::AudioCfg1, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0344usize) as _) }
+    }
     ///Peripheral parameter configuration (includes SPI0 master/slave select).
     #[inline(always)]
     pub const fn param_cfg0(
@@ -263,6 +277,75 @@ pub mod regs {
             AdcCfg0(0)
         }
     }
+    ///Audio clock configuration 0 (GLB 0x340).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct AudioCfg0(pub u32);
+    impl AudioCfg0 {
+        #[inline(always)]
+        pub const fn adc_clk_div(&self) -> u8 {
+            let val = (self.0 >> 8usize) & 0x3f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_adc_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x3f << 8usize)) | (((val as u32) & 0x3f) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn adc_clk_en(&self) -> bool {
+            let val = (self.0 >> 15usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_adc_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 15usize)) | (((val as u32) & 0x01) << 15usize);
+        }
+        #[inline(always)]
+        pub const fn auto_div_en(&self) -> bool {
+            let val = (self.0 >> 31usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_auto_div_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 31usize)) | (((val as u32) & 0x01) << 31usize);
+        }
+    }
+    impl Default for AudioCfg0 {
+        #[inline(always)]
+        fn default() -> AudioCfg0 {
+            AudioCfg0(0)
+        }
+    }
+    ///Audio solo (AUDAC) clock configuration 1 (GLB 0x344).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct AudioCfg1(pub u32);
+    impl AudioCfg1 {
+        #[inline(always)]
+        pub const fn solo_clk_div(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0xff;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_solo_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0xff << 16usize)) | (((val as u32) & 0xff) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn solo_clk_en(&self) -> bool {
+            let val = (self.0 >> 24usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_solo_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 24usize)) | (((val as u32) & 0x01) << 24usize);
+        }
+    }
+    impl Default for AudioCfg1 {
+        #[inline(always)]
+        fn default() -> AudioCfg1 {
+            AudioCfg1(0)
+        }
+    }
     ///Clock generation gate 1.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
@@ -410,6 +493,17 @@ pub mod regs {
         pub fn set_i2s(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 27usize)) | (((val as u32) & 0x01) << 27usize);
         }
+        ///Audio solo (AUDAC) AHB clock gate (GLB_AHB_CLOCK_IP_AUSOLO_TOP, bit 28).
+        #[inline(always)]
+        pub const fn ausolo_top(&self) -> bool {
+            let val = (self.0 >> 28usize) & 0x01;
+            val != 0
+        }
+        ///Audio solo (AUDAC) AHB clock gate (GLB_AHB_CLOCK_IP_AUSOLO_TOP, bit 28).
+        #[inline(always)]
+        pub fn set_ausolo_top(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 28usize)) | (((val as u32) & 0x01) << 28usize);
+        }
     }
     impl Default for CgenCfg1 {
         #[inline(always)]
@@ -454,6 +548,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_usb(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 19usize)) | (((val as u32) & 0x01) << 19usize);
+        }
+        ///Audio DAC/ADC AHB clock gate (GLB_CGEN_S1_EXT_AUDIO).
+        #[inline(always)]
+        pub const fn audio(&self) -> bool {
+            let val = (self.0 >> 21usize) & 0x01;
+            val != 0
+        }
+        ///Audio DAC/ADC AHB clock gate (GLB_CGEN_S1_EXT_AUDIO).
+        #[inline(always)]
+        pub fn set_audio(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
         }
     }
     impl Default for CgenCfg2 {
@@ -1515,8 +1620,8 @@ pub mod vals {
         _RESERVED_15 = 0x15,
         DBI_B = 0x16,
         DBI_C = 0x17,
-        _RESERVED_18 = 0x18,
-        _RESERVED_19 = 0x19,
+        DISP_QSPI = 0x18,
+        AUDAC_PWM = 0x19,
         _RESERVED_1a = 0x1a,
         _RESERVED_1b = 0x1b,
         _RESERVED_1c = 0x1c,

@@ -1,0 +1,199 @@
+# BL616/BL618 Audio DAC (AUDAC v2, 0x2005_5000).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/audac_reg.h
+block/Audac:
+  description: Audio DAC (PWM / GPDAC DSM output, BL616/BL618).
+  items:
+    - name: audac_0
+      description: AUDAC enable, clock gate, and PWM/GPDAC sample-rate mode.
+      byte_offset: 0x00
+      fieldset: Audac0
+    - name: status
+      description: AUDAC busy, mute done, volume interrupt, and zero-detect status.
+      byte_offset: 0x04
+      fieldset: AudacStatus
+    - name: s0
+      description: AUDAC digital volume, mute, and ramp control.
+      byte_offset: 0x08
+      fieldset: AudacS0
+    - name: s0_misc
+      description: AUDAC zero-crossing timeout control.
+      byte_offset: 0x0c
+      fieldset: AudacS0Misc
+    - name: zd_0
+      description: AUDAC zero-detect auto-mute configuration.
+      byte_offset: 0x10
+      fieldset: AudacZd0
+    - name: audac_1
+      description: AUDAC channel mixer and DSM order/scaling/dither control.
+      byte_offset: 0x14
+      fieldset: Audac1
+    - name: fifo_ctrl
+      description: AUDAC TX FIFO flush, interrupts, DMA, channel enable, and format.
+      byte_offset: 0x8c
+      fieldset: AudacFifoCtrl
+    - name: fifo_status
+      description: AUDAC TX FIFO interrupt flags and available slot count.
+      byte_offset: 0x90
+      access: Read
+      fieldset: AudacFifoStatus
+    - name: fifo_data
+      description: AUDAC TX FIFO sample write register.
+      byte_offset: 0x94
+      access: Write
+
+fieldset/Audac0:
+  fields:
+    - name: dac_0_en
+      bit_offset: 0
+      bit_size: 1
+    - name: dac_itf_en
+      bit_offset: 1
+      bit_size: 1
+    - name: ckg_ena
+      bit_offset: 27
+      bit_size: 1
+    - name: au_pwm_mode
+      bit_offset: 28
+      bit_size: 4
+
+fieldset/AudacStatus:
+  fields:
+    - name: dac_h0_busy
+      bit_offset: 12
+      bit_size: 1
+    - name: dac_h0_mute_done
+      bit_offset: 13
+      bit_size: 1
+    - name: dac_s0_int
+      bit_offset: 16
+      bit_size: 1
+    - name: dac_s0_int_clr
+      bit_offset: 17
+      bit_size: 1
+    - name: zd_amute
+      bit_offset: 23
+      bit_size: 1
+    - name: audio_int_all
+      bit_offset: 24
+      bit_size: 1
+
+fieldset/AudacS0:
+  fields:
+    - name: ctrl_rmp_rate
+      bit_offset: 2
+      bit_size: 4
+    - name: ctrl_zcd_rate
+      bit_offset: 6
+      bit_size: 4
+    - name: ctrl_mode
+      bit_offset: 10
+      bit_size: 2
+    - name: volume_update
+      bit_offset: 12
+      bit_size: 1
+    - name: volume
+      description: Signed 9-bit volume in 0.5 dB steps (-95.5 dB..+18 dB).
+      bit_offset: 13
+      bit_size: 9
+    - name: mute_rmpup_rate
+      bit_offset: 22
+      bit_size: 4
+    - name: mute_rmpdn_rate
+      bit_offset: 26
+      bit_size: 4
+    - name: mute_softmode
+      bit_offset: 30
+      bit_size: 1
+    - name: mute
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/AudacS0Misc:
+  fields:
+    - name: ctrl_zcd_timeout
+      bit_offset: 28
+      bit_size: 4
+
+fieldset/AudacZd0:
+  fields:
+    - name: zd_time
+      bit_offset: 0
+      bit_size: 15
+    - name: zd_en
+      bit_offset: 16
+      bit_size: 1
+
+fieldset/Audac1:
+  fields:
+    - name: mix_sel
+      bit_offset: 0
+      bit_size: 2
+    - name: dsm_out_fmt
+      bit_offset: 4
+      bit_size: 1
+    - name: dsm_order
+      bit_offset: 5
+      bit_size: 2
+    - name: dsm_scaling_mode
+      bit_offset: 7
+      bit_size: 2
+    - name: dsm_scaling_en
+      bit_offset: 10
+      bit_size: 1
+    - name: dsm_dither_amp
+      bit_offset: 11
+      bit_size: 3
+    - name: dsm_dither_en
+      bit_offset: 14
+      bit_size: 1
+    - name: dsm_dither_prbs_mode
+      bit_offset: 15
+      bit_size: 2
+
+fieldset/AudacFifoCtrl:
+  fields:
+    - name: tx_fifo_flush
+      bit_offset: 0
+      bit_size: 1
+    - name: txo_int_en
+      bit_offset: 1
+      bit_size: 1
+    - name: txu_int_en
+      bit_offset: 2
+      bit_size: 1
+    - name: txa_int_en
+      bit_offset: 3
+      bit_size: 1
+    - name: tx_drq_en
+      bit_offset: 4
+      bit_size: 1
+    - name: tx_ch_en
+      bit_offset: 8
+      bit_size: 2
+    - name: tx_drq_cnt
+      bit_offset: 14
+      bit_size: 2
+    - name: tx_trg_level
+      bit_offset: 16
+      bit_size: 5
+    - name: tx_data_mode
+      bit_offset: 24
+      bit_size: 2
+
+fieldset/AudacFifoStatus:
+  fields:
+    - name: txo_int
+      bit_offset: 1
+      bit_size: 1
+    - name: txu_int
+      bit_offset: 2
+      bit_size: 1
+    - name: txa_int
+      bit_offset: 4
+      bit_size: 1
+    - name: txa_cnt
+      bit_offset: 16
+      bit_size: 5
+    - name: txa
+      bit_offset: 24
+      bit_size: 1
