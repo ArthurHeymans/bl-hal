@@ -130,6 +130,11 @@ impl Glb {
     ) -> crate::common::Reg<regs::AudioCfg1, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0344usize) as _) }
     }
+    ///SDH clock divider, source, and enable.
+    #[inline(always)]
+    pub const fn sdh_cfg0(self) -> crate::common::Reg<regs::SdhCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0430usize) as _) }
+    }
     ///Peripheral parameter configuration (includes SPI0 master/slave select).
     #[inline(always)]
     pub const fn param_cfg0(
@@ -575,6 +580,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_audio(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 21usize)) | (((val as u32) & 0x01) << 21usize);
+        }
+        ///SD/MMC host controller AHB clock gate (GLB_CGEN_S1_EXT_SDH).
+        #[inline(always)]
+        pub const fn sdh(&self) -> bool {
+            let val = (self.0 >> 22usize) & 0x01;
+            val != 0
+        }
+        ///SD/MMC host controller AHB clock gate (GLB_CGEN_S1_EXT_SDH).
+        #[inline(always)]
+        pub fn set_sdh(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 22usize)) | (((val as u32) & 0x01) << 22usize);
         }
     }
     impl Default for CgenCfg2 {
@@ -1309,6 +1325,47 @@ pub mod regs {
         #[inline(always)]
         fn default() -> PwmCfg0 {
             PwmCfg0(0)
+        }
+    }
+    ///SDH clock configuration 0 (GLB 0x430).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct SdhCfg0(pub u32);
+    impl SdhCfg0 {
+        #[inline(always)]
+        pub const fn clk_div(&self) -> u8 {
+            let val = (self.0 >> 9usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 9usize)) | (((val as u32) & 0x07) << 9usize);
+        }
+        ///0 = WIFIPLL_96M, 1 = TOP_AUPLL_DIV5.
+        #[inline(always)]
+        pub const fn clk_sel(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        ///0 = WIFIPLL_96M, 1 = TOP_AUPLL_DIV5.
+        #[inline(always)]
+        pub fn set_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub const fn clk_en(&self) -> bool {
+            let val = (self.0 >> 13usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
+        }
+    }
+    impl Default for SdhCfg0 {
+        #[inline(always)]
+        fn default() -> SdhCfg0 {
+            SdhCfg0(0)
         }
     }
     ///SPI clock divider, source, and gate.

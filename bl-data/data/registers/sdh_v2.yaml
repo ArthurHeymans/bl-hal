@@ -1,0 +1,332 @@
+# BL616/BL618 SD/MMC Host Controller (SDH / SDHCI) registers (base 0x2006_0000).
+# Ref: bouffalo_sdk drivers/soc/bl616/std/include/hardware/sdh_reg.h
+
+block/Sdh:
+  description: SD/MMC Host Controller (SDHCI, 0x2006_0000).
+  items:
+    - name: sys_addr
+      description: SDMA system address / Auto-CMD23 block count (0x00).
+      byte_offset: 0x00
+    - name: block_cfg
+      description: Block size (low 16) and block count (high 16) (0x04).
+      byte_offset: 0x04
+      fieldset: BlockCfg
+    - name: arg
+      description: SD command argument (0x08).
+      byte_offset: 0x08
+    - name: transfer_cmd
+      description: Transfer mode (low 16) and command register (high 16) (0x0C).
+      byte_offset: 0x0C
+      fieldset: TransferCmd
+    - name: resp
+      description: SD command response words 0..3 (0x10..0x1C).
+      byte_offset: 0x10
+      array:
+        len: 4
+        stride: 4
+      access: Read
+    - name: data_port
+      description: 32-bit PIO buffer data port (0x20).
+      byte_offset: 0x20
+    - name: present_state
+      description: Controller present state flags (0x24).
+      byte_offset: 0x24
+      access: Read
+      fieldset: PresentState
+    - name: host_ctrl
+      description: Host control 1, power control, and block gap control (0x28).
+      byte_offset: 0x28
+      fieldset: HostCtrl
+    - name: clock_timeout_rst
+      description: Clock control (low 16) and timeout/software reset (high 16) (0x2C).
+      byte_offset: 0x2C
+      fieldset: ClockTimeoutRst
+    - name: int_status
+      description: Normal (low 16) and error (high 16) interrupt status (W1C) (0x30).
+      byte_offset: 0x30
+      fieldset: IntStatus
+    - name: int_status_en
+      description: Normal and error interrupt status enable (0x34).
+      byte_offset: 0x34
+      fieldset: IntStatus
+    - name: int_signal_en
+      description: Normal and error interrupt signal (IRQ) enable (0x38).
+      byte_offset: 0x38
+      fieldset: IntStatus
+    - name: host_ctrl2
+      description: Auto-CMD12 error status (low 16) and Host Control 2 (high 16) (0x3C).
+      byte_offset: 0x3C
+    - name: capabilities_0
+      description: Host controller capabilities low 32 bits (0x40).
+      byte_offset: 0x40
+      access: Read
+    - name: capabilities_1
+      description: Host controller capabilities high 32 bits (0x44).
+      byte_offset: 0x44
+      access: Read
+    - name: rx_cfg
+      description: Vendor RX clock delay configuration (0x114).
+      byte_offset: 0x114
+      fieldset: RxCfg
+    - name: tx_cfg
+      description: Vendor TX clock and hold delay configuration (0x118).
+      byte_offset: 0x118
+      fieldset: TxCfg
+
+fieldset/BlockCfg:
+  description: Block size and block count (0x04).
+  fields:
+    - name: block_size
+      bit_offset: 0
+      bit_size: 12
+    - name: host_dma_bdry
+      bit_offset: 12
+      bit_size: 3
+    - name: block_count
+      bit_offset: 16
+      bit_size: 16
+
+fieldset/TransferCmd:
+  description: Transfer mode (bits 0..15) and command (bits 16..31) (0x0C).
+  fields:
+    - name: dma_en
+      bit_offset: 0
+      bit_size: 1
+    - name: blk_cnt_en
+      bit_offset: 1
+      bit_size: 1
+    - name: auto_cmd_en
+      bit_offset: 2
+      bit_size: 2
+    - name: to_host_dir
+      description: "0 = write to card, 1 = read from card."
+      bit_offset: 4
+      bit_size: 1
+    - name: multi_blk_sel
+      bit_offset: 5
+      bit_size: 1
+    - name: resp_type
+      description: "0 = none, 1 = 136-bit (R2), 2 = 48-bit, 3 = 48-bit with busy."
+      bit_offset: 16
+      bit_size: 2
+    - name: crc_chk_en
+      bit_offset: 19
+      bit_size: 1
+    - name: idx_chk_en
+      bit_offset: 20
+      bit_size: 1
+    - name: data_present
+      bit_offset: 21
+      bit_size: 1
+    - name: cmd_type
+      bit_offset: 22
+      bit_size: 2
+    - name: cmd_index
+      bit_offset: 24
+      bit_size: 6
+
+fieldset/PresentState:
+  description: Present state register (0x24).
+  fields:
+    - name: cmd_inhibit_cmd
+      bit_offset: 0
+      bit_size: 1
+    - name: cmd_inhibit_dat
+      bit_offset: 1
+      bit_size: 1
+    - name: dat_active
+      bit_offset: 2
+      bit_size: 1
+    - name: tx_active
+      bit_offset: 8
+      bit_size: 1
+    - name: rx_active
+      bit_offset: 9
+      bit_size: 1
+    - name: buf_wr_en
+      bit_offset: 10
+      bit_size: 1
+    - name: buf_rd_en
+      bit_offset: 11
+      bit_size: 1
+    - name: card_inserted
+      bit_offset: 16
+      bit_size: 1
+    - name: card_stable
+      bit_offset: 17
+      bit_size: 1
+    - name: dat_level
+      bit_offset: 20
+      bit_size: 4
+    - name: cmd_level
+      bit_offset: 24
+      bit_size: 1
+
+fieldset/HostCtrl:
+  description: Host control 1 and power control (0x28).
+  fields:
+    - name: led_ctrl
+      bit_offset: 0
+      bit_size: 1
+    - name: data_width_4
+      description: "0 = 1-bit bus, 1 = 4-bit bus."
+      bit_offset: 1
+      bit_size: 1
+    - name: hi_speed_en
+      bit_offset: 2
+      bit_size: 1
+    - name: dma_sel
+      bit_offset: 3
+      bit_size: 2
+    - name: ex_data_width
+      bit_offset: 5
+      bit_size: 1
+    - name: sd_bus_power
+      bit_offset: 8
+      bit_size: 1
+    - name: sd_bus_vlt
+      description: "7 = 3.3V, 6 = 3.0V, 5 = 1.8V."
+      bit_offset: 9
+      bit_size: 3
+
+fieldset/ClockTimeoutRst:
+  description: Clock control (low 16) and timeout/software reset (high 16) (0x2C).
+  fields:
+    - name: int_clk_en
+      bit_offset: 0
+      bit_size: 1
+    - name: int_clk_stable
+      bit_offset: 1
+      bit_size: 1
+    - name: sd_clk_en
+      bit_offset: 2
+      bit_size: 1
+    - name: clk_gen_sel
+      bit_offset: 5
+      bit_size: 1
+    - name: sd_freq_sel_hi
+      bit_offset: 6
+      bit_size: 2
+    - name: sd_freq_sel_lo
+      bit_offset: 8
+      bit_size: 8
+    - name: timeout_value
+      bit_offset: 16
+      bit_size: 4
+    - name: sw_rst_all
+      bit_offset: 24
+      bit_size: 1
+    - name: sw_rst_cmd
+      bit_offset: 25
+      bit_size: 1
+    - name: sw_rst_dat
+      bit_offset: 26
+      bit_size: 1
+
+fieldset/IntStatus:
+  description: Normal (low 16) and error (high 16) interrupt status/enable (0x30/0x34/0x38).
+  fields:
+    - name: cmd_complete
+      bit_offset: 0
+      bit_size: 1
+    - name: xfer_complete
+      bit_offset: 1
+      bit_size: 1
+    - name: block_gap_evt
+      bit_offset: 2
+      bit_size: 1
+    - name: dma_int
+      bit_offset: 3
+      bit_size: 1
+    - name: tx_rdy
+      bit_offset: 4
+      bit_size: 1
+    - name: rx_rdy
+      bit_offset: 5
+      bit_size: 1
+    - name: card_ins_int
+      bit_offset: 6
+      bit_size: 1
+    - name: card_rem_int
+      bit_offset: 7
+      bit_size: 1
+    - name: card_int
+      bit_offset: 8
+      bit_size: 1
+    - name: retuning_int
+      bit_offset: 12
+      bit_size: 1
+    - name: err_int
+      bit_offset: 15
+      bit_size: 1
+    - name: cmd_timeout_err
+      bit_offset: 16
+      bit_size: 1
+    - name: cmd_crc_err
+      bit_offset: 17
+      bit_size: 1
+    - name: cmd_end_bit_err
+      bit_offset: 18
+      bit_size: 1
+    - name: cmd_index_err
+      bit_offset: 19
+      bit_size: 1
+    - name: data_timeout_err
+      bit_offset: 20
+      bit_size: 1
+    - name: data_crc_err
+      bit_offset: 21
+      bit_size: 1
+    - name: data_end_bit_err
+      bit_offset: 22
+      bit_size: 1
+    - name: cur_limit_err
+      bit_offset: 23
+      bit_size: 1
+    - name: auto_cmd12_err
+      bit_offset: 24
+      bit_size: 1
+    - name: adma_err
+      bit_offset: 25
+      bit_size: 1
+    - name: tune_err
+      bit_offset: 26
+      bit_size: 1
+    - name: axi_resp_err
+      bit_offset: 29
+      bit_size: 1
+    - name: cpl_timeout_err
+      bit_offset: 30
+      bit_size: 1
+    - name: crc_status_err
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/RxCfg:
+  description: Vendor RX clock configuration (0x114).
+  fields:
+    - name: sdclk_sel0
+      bit_offset: 0
+      bit_size: 2
+    - name: sdclk_sel1
+      bit_offset: 2
+      bit_size: 2
+    - name: sdclk_delay
+      bit_offset: 8
+      bit_size: 10
+
+fieldset/TxCfg:
+  description: Vendor TX clock configuration (0x118).
+  fields:
+    - name: tx_hold_delay0
+      bit_offset: 0
+      bit_size: 10
+    - name: tx_hold_delay1
+      bit_offset: 16
+      bit_size: 10
+    - name: tx_int_clk_sel
+      bit_offset: 30
+      bit_size: 1
+    - name: tx_mux_sel
+      bit_offset: 31
+      bit_size: 1

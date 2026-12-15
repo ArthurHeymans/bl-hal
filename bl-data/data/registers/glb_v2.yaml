@@ -77,6 +77,10 @@ block/Glb:
       description: Audio solo (AUDAC) clock divider and enable.
       byte_offset: 0x344
       fieldset: AudioCfg1
+    - name: sdh_cfg0
+      description: SDH clock divider, source, and enable.
+      byte_offset: 0x430
+      fieldset: SdhCfg0
     - name: param_cfg0
       description: Peripheral parameter configuration (includes SPI0 master/slave select).
       byte_offset: 0x510
@@ -504,6 +508,24 @@ fieldset/CgenCfg2:
     - name: audio
       description: Audio DAC/ADC AHB clock gate (GLB_CGEN_S1_EXT_AUDIO).
       bit_offset: 21
+      bit_size: 1
+    - name: sdh
+      description: SD/MMC host controller AHB clock gate (GLB_CGEN_S1_EXT_SDH).
+      bit_offset: 22
+      bit_size: 1
+
+fieldset/SdhCfg0:
+  description: SDH clock configuration 0 (GLB 0x430).
+  fields:
+    - name: clk_div
+      bit_offset: 9
+      bit_size: 3
+    - name: clk_sel
+      description: "0 = WIFIPLL_96M, 1 = TOP_AUPLL_DIV5."
+      bit_offset: 12
+      bit_size: 1
+    - name: clk_en
+      bit_offset: 13
       bit_size: 1
 
 enum/ExchangeMemory:

@@ -23,6 +23,7 @@ pub mod registers {
     pub mod mjpeg_v2;
     pub mod pds_v2;
     pub mod pwm_v2;
+    pub mod sdh_v2;
     pub mod sec_eng_v2;
     pub mod spi_v2;
     pub mod timer_v2;

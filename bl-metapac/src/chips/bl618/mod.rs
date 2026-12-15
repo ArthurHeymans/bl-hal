@@ -89,6 +89,7 @@ pub use crate::registers::audac_v2 as audac;
 pub use crate::registers::auadc_v2 as auadc;
 pub use crate::registers::dbi_v2 as dbi;
 pub use crate::registers::mjpeg_v2 as mjpeg;
+pub use crate::registers::sdh_v2 as sdh;
 pub use crate::registers::m154_v2 as m154;
 pub use crate::registers::wifi_v2 as wifi;
 pub use crate::registers::ble_v2 as ble;
@@ -125,6 +126,7 @@ pub const AUDAC: audac::Audac = unsafe { audac::Audac::from_ptr(0x20055000 as *m
 pub const AUADC: auadc::Auadc = unsafe { auadc::Auadc::from_ptr(0x2000ac00 as *mut ()) };
 pub const DBI: dbi::Dbi = unsafe { dbi::Dbi::from_ptr(0x2000a800 as *mut ()) };
 pub const MJPEG: mjpeg::Mjpeg = unsafe { mjpeg::Mjpeg::from_ptr(0x20059000 as *mut ()) };
+pub const SDH: sdh::Sdh = unsafe { sdh::Sdh::from_ptr(0x20060000 as *mut ()) };
 pub const M154: m154::M154 = unsafe { m154::M154::from_ptr(0x2c000000 as *mut ()) };
 pub const WIFI: wifi::Wifi = unsafe { wifi::Wifi::from_ptr(0x24b00000 as *mut ()) };
 pub const BLE: ble::Ble = unsafe { ble::Ble::from_ptr(0x28000000 as *mut ()) };

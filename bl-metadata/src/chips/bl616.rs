@@ -583,6 +583,19 @@ pub const METADATA: Metadata = Metadata {
             ],
         },
         Peripheral {
+            name: "SDH",
+            address: 0x20060000,
+            kind: "sdh",
+            version: "v2",
+            block: "Sdh",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "SDH",
+                },
+            ],
+        },
+        Peripheral {
             name: "M154",
             address: 0x2c000000,
             kind: "m154",

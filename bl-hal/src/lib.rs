@@ -37,6 +37,7 @@ pub mod pwm;
 pub mod rf;
 pub mod rt;
 pub mod rtc;
+pub mod sdh;
 pub mod spi;
 #[cfg(feature = "time-driver-mtime")]
 pub mod time_driver;

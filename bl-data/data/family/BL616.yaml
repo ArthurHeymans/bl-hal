@@ -192,6 +192,14 @@ peripherals:
     interrupts:
       - signal: GLOBAL
         interrupt: MJPEG
+  - name: SDH
+    address: 0x20060000
+    kind: sdh
+    version: v2
+    block: Sdh
+    interrupts:
+      - signal: GLOBAL
+        interrupt: SDH
   - name: M154
     address: 0x2c000000
     kind: m154
