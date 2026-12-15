@@ -89,6 +89,11 @@ impl Glb {
     pub const fn i2c_cfg0(self) -> crate::common::Reg<regs::I2cCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0180usize) as _) }
     }
+    ///I2S reference clock divider, enable, and DI/DO clock mux.
+    #[inline(always)]
+    pub const fn i2s_cfg0(self) -> crate::common::Reg<regs::I2sCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0190usize) as _) }
+    }
     ///SPI clock divider, source, and gate configuration.
     #[inline(always)]
     pub const fn spi_cfg0(self) -> crate::common::Reg<regs::SpiCfg0, crate::common::RW> {
@@ -393,6 +398,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_i2c1(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 25usize)) | (((val as u32) & 0x01) << 25usize);
+        }
+        ///I2S AHB clock gate (GLB_AHB_CLOCK_IP_I2S, bit 27 in bl616_glb.c).
+        #[inline(always)]
+        pub const fn i2s(&self) -> bool {
+            let val = (self.0 >> 27usize) & 0x01;
+            val != 0
+        }
+        ///I2S AHB clock gate (GLB_AHB_CLOCK_IP_I2S, bit 27 in bl616_glb.c).
+        #[inline(always)]
+        pub fn set_i2s(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 27usize)) | (((val as u32) & 0x01) << 27usize);
         }
     }
     impl Default for CgenCfg1 {
@@ -960,6 +976,58 @@ pub mod regs {
         #[inline(always)]
         fn default() -> I2cCfg0 {
             I2cCfg0(0)
+        }
+    }
+    ///I2S reference clock configuration (GLB 0x190).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct I2sCfg0(pub u32);
+    impl I2sCfg0 {
+        #[inline(always)]
+        pub const fn ref_clk_div(&self) -> u8 {
+            let val = (self.0 >> 0usize) & 0x3f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_ref_clk_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x3f << 0usize)) | (((val as u32) & 0x3f) << 0usize);
+        }
+        ///0 = I2S DI input, 1 = I2S DO output.
+        #[inline(always)]
+        pub const fn di_ref_clk_sel(&self) -> bool {
+            let val = (self.0 >> 6usize) & 0x01;
+            val != 0
+        }
+        ///0 = I2S DI input, 1 = I2S DO output.
+        #[inline(always)]
+        pub fn set_di_ref_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 6usize)) | (((val as u32) & 0x01) << 6usize);
+        }
+        #[inline(always)]
+        pub const fn ref_clk_en(&self) -> bool {
+            let val = (self.0 >> 7usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ref_clk_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 7usize)) | (((val as u32) & 0x01) << 7usize);
+        }
+        ///0 = I2S DO output, 1 = I2S DI input.
+        #[inline(always)]
+        pub const fn do_ref_clk_sel(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        ///0 = I2S DO output, 1 = I2S DI input.
+        #[inline(always)]
+        pub fn set_do_ref_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+    }
+    impl Default for I2sCfg0 {
+        #[inline(always)]
+        fn default() -> I2sCfg0 {
+            I2sCfg0(0)
         }
     }
     ///IR clock divider and enable (GLB 0x140).

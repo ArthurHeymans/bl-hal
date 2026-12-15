@@ -1,11 +1,12 @@
 //! Clock configuration and live frequency queries for BL616/BL618.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::pac;
 use crate::pac::hbn::vals::RootClkSel1;
 
 static XCLK_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
+static XCLK_IS_RC32M: AtomicBool = AtomicBool::new(false);
 static UART_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
 
 /// Hardware-bounded UART clock divider (1..=8).
@@ -57,9 +58,9 @@ pub struct Clocks {
 
 /// Read the live XCLK selection from HBN and route UART clocks from XCLK.
 pub(crate) fn init(config: Config) -> Clocks {
-    let xclk_hz = match pac::HBN.glb().read().root_clk_sel1() {
-        RootClkSel1::RC32M => 32_000_000,
-        RootClkSel1::XTAL => config.xtal_hz,
+    let (xclk_hz, is_rc32m) = match pac::HBN.glb().read().root_clk_sel1() {
+        RootClkSel1::RC32M => (32_000_000, true),
+        RootClkSel1::XTAL => (config.xtal_hz, false),
     };
 
     // Select XCLK as the UART clock source (HBN_Set_UART_CLK_Sel: SEL2 = 1, SEL = 0)
@@ -101,6 +102,7 @@ pub(crate) fn init(config: Config) -> Clocks {
 
     let uart_hz = xclk_hz / config.uart_div.divisor();
     XCLK_HZ.store(xclk_hz, Ordering::Relaxed);
+    XCLK_IS_RC32M.store(is_rc32m, Ordering::Relaxed);
     UART_HZ.store(uart_hz, Ordering::Relaxed);
 
     Clocks { xclk_hz, uart_hz }
@@ -113,4 +115,120 @@ pub fn clocks() -> Clocks {
         xclk_hz: XCLK_HZ.load(Ordering::Relaxed),
         uart_hz: UART_HZ.load(Ordering::Relaxed),
     }
+}
+
+#[inline]
+fn pll_delay_us(us: u32) {
+    #[cfg(target_arch = "riscv32")]
+    crate::rf::delay_us(us);
+    #[cfg(not(target_arch = "riscv32"))]
+    let _ = us;
+}
+
+/// Target Audio PLL (`AUPLL`) output rate family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioPllRate {
+    /// `491.52 MHz / 20 = 24.576 MHz` (for 8/16/24/32/48 kHz audio rates).
+    Mhz491P52,
+}
+
+/// Configure and power on the BL616/BL618 Audio PLL (`AUPLL`) for `rate`, returning the
+/// output frequency in Hz (or `None` if `xclk_hz` is not a supported XTAL/RC32M rate).
+///
+/// Ref: `GLB_Config_AUDIO_PLL` / `audioPllCfg_491P52M` in `bl616_glb.c`.
+pub(crate) fn ensure_audio_pll(rate: AudioPllRate) -> Option<u32> {
+    let xclk_hz = clocks().xclk_hz;
+    let is_rc32m = XCLK_IS_RC32M.load(Ordering::Relaxed);
+    let refclk_sel = if is_rc32m { 3u8 } else { 0u8 };
+
+    let (refdiv_ratio, sdmin, out_hz) = match (rate, xclk_hz, is_rc32m) {
+        (AudioPllRate::Mhz491P52, 24_000_000, false) => (2u8, 0x147AEu32, 24_576_000u32),
+        (AudioPllRate::Mhz491P52, 26_000_000, false) => (2u8, 0x12E79u32, 24_576_000u32),
+        (AudioPllRate::Mhz491P52, 32_000_000, _) => (4u8, 0x1EB85u32, 24_576_000u32),
+        (AudioPllRate::Mhz491P52, 38_400_000, false) => (4u8, 0x19999u32, 24_576_000u32),
+        (AudioPllRate::Mhz491P52, 40_000_000, false) => (4u8, 0x18937u32, 24_576_000u32),
+        _ => return None,
+    };
+    const POSTDIV: u8 = 20;
+
+    let mut need_settle = false;
+    critical_section::with(|_| {
+        let cci = pac::CCI;
+        let cfg1 = cci.audio_pll_cfg1().read();
+        let cfg8 = cci.audio_pll_cfg8().read();
+        if cci.audio_pll_cfg0().read().pu()
+            && cfg1.postdiv() == POSTDIV
+            && cfg1.refdiv_ratio() == refdiv_ratio
+            && cfg1.refclk_sel() == refclk_sel
+            && cci.audio_pll_cfg6().read().sdmin() == sdmin
+            && cfg8.en_div1()
+            && cfg8.en_div2()
+            && cfg8.en_div2p5()
+            && cfg8.en_div5()
+            && cfg8.en_div6()
+        {
+            return;
+        }
+
+        cci.audio_pll_cfg0().modify(|w| {
+            w.set_pu(false);
+            w.set_pu_sfreg(false);
+        });
+
+        cci.audio_pll_cfg1().modify(|w| {
+            w.set_refclk_sel(refclk_sel);
+            w.set_refdiv_ratio(refdiv_ratio);
+            w.set_postdiv(POSTDIV);
+        });
+        cci.audio_pll_cfg2().modify(|w| {
+            w.set_int_frac_sw(true);
+            w.set_icp_1u(1);
+            w.set_icp_5u(0);
+        });
+        cci.audio_pll_cfg3().modify(|w| {
+            w.set_rz(5);
+            w.set_cz(2);
+            w.set_c3(2);
+            w.set_r4_short(false);
+            w.set_c4_en(true);
+        });
+        cci.audio_pll_cfg4().modify(|w| w.set_sel_sample_clk(1));
+        cci.audio_pll_cfg5().modify(|w| w.set_vco_speed(3));
+        cci.audio_pll_cfg6().modify(|w| {
+            w.set_sdm_bypass(false);
+            w.set_sdmin(sdmin);
+        });
+
+        // Power-up and SDM/FBDV reset sequence matching GLB_Power_On_AUPLL.
+        cci.audio_pll_cfg0().modify(|w| w.set_pu_sfreg(true));
+        pll_delay_us(3);
+        cci.audio_pll_cfg0().modify(|w| w.set_pu(true));
+        pll_delay_us(3);
+
+        cci.audio_pll_cfg0().modify(|w| w.set_sdm_rstb(true));
+        pll_delay_us(2);
+        cci.audio_pll_cfg0().modify(|w| w.set_sdm_rstb(false));
+        pll_delay_us(2);
+        cci.audio_pll_cfg0().modify(|w| w.set_sdm_rstb(true));
+
+        cci.audio_pll_cfg0().modify(|w| w.set_fbdv_rstb(true));
+        pll_delay_us(2);
+        cci.audio_pll_cfg0().modify(|w| w.set_fbdv_rstb(false));
+        pll_delay_us(2);
+        cci.audio_pll_cfg0().modify(|w| w.set_fbdv_rstb(true));
+        cci.audio_pll_cfg8().modify(|w| {
+            w.set_en_div1(true);
+            w.set_en_div2(true);
+            w.set_en_div2p5(true);
+            w.set_en_div5(true);
+            w.set_en_div6(true);
+        });
+        need_settle = true;
+    });
+
+    if need_settle {
+        pll_delay_us(75);
+    }
+
+    Some(out_hz)
 }

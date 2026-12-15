@@ -8,6 +8,7 @@ use bl_hal::bind_interrupts;
 use bl_hal::cks::{ByteOrder, Cks};
 use bl_hal::dac::{self, Channel as DacChannel, Dac};
 use bl_hal::efuse::Efuse;
+use bl_hal::i2s::{self, I2s};
 use bl_hal::ir::{self, IrRx, NecFrame, SwmConfig};
 use bl_hal::mjpeg::{self, FrameSize, Mjpeg, MjpegBuffer, PixelFormat, Quality};
 use bl_hal::pac;
@@ -26,6 +27,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
     GPADC_DMA => adc::InterruptHandler;
+    I2S => i2s::InterruptHandler;
     IRRX => ir::InterruptHandler;
     MJPEG => mjpeg::InterruptHandler;
 });
@@ -493,6 +495,47 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
             swm_res,
             &swm_buf[..4],
             if ir_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 9. I2S Master full-duplex async transfer on P12(BCLK)/P13(FS)/P14(DI)/P15(DO)
+    //    Verifies AUPLL 24.576 MHz -> 12.288 MHz -> 512 kHz BCLK timing & I2S IRQ 56 wakeup.
+    {
+        let mut i2s = I2s::new(
+            p.I2S,
+            p.P12,
+            p.P13,
+            p.P15,
+            p.P14,
+            Irqs,
+            i2s::Config::default(),
+        )
+        .unwrap();
+        let tx = [
+            0x1111u32, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888, 0x9999, 0xAAAA,
+            0xBBBB, 0xCCCC, 0xDDDD, 0xEEEE, 0xF00D, 0xCAFE, 0x1234, 0x5678, 0x9ABC, 0xDEF0,
+            0x1357, 0x2468, 0x0F0F, 0xF0F0, 0xA5A5, 0x5A5A, 0x3C3C, 0xC3C3, 0x00FF, 0xFF00,
+            0xBEEF, 0xDEAD,
+        ];
+        let mut rx = [0u32; 32];
+        let t0 = embassy_time::Instant::now();
+        let res = with_timeout(Duration::from_millis(50), i2s.transfer(&tx, &mut rx)).await;
+        let elapsed_us = t0.elapsed().as_micros();
+        // 32 samples * 16 bits / 512 kHz = 1000 us nominal (allow 600..2500 us for FIFO latency).
+        let i2s_pass = matches!(res, Ok(Ok(()))) && (600..=2500).contains(&elapsed_us);
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[9] I2S master async (ref={}Hz bclk={:?}Hz res={:?} dt={}us rx0..4={:04x?}): {}\r",
+            i2s.ref_clock_hz(),
+            i2s.bclk_hz(),
+            res,
+            elapsed_us,
+            &rx[..4],
+            if i2s_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

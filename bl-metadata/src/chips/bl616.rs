@@ -314,6 +314,14 @@ pub const METADATA: Metadata = Metadata {
             interrupts: &[],
         },
         Peripheral {
+            name: "CCI",
+            address: 0x20008000,
+            kind: "cci",
+            version: "v2",
+            block: "Cci",
+            interrupts: &[],
+        },
+        Peripheral {
             name: "UART0",
             address: 0x2000a000,
             kind: "uart",
@@ -506,6 +514,19 @@ pub const METADATA: Metadata = Metadata {
                 PeripheralInterrupt {
                     signal: "RX",
                     interrupt: "IRRX",
+                },
+            ],
+        },
+        Peripheral {
+            name: "I2S",
+            address: 0x2000ab00,
+            kind: "i2s",
+            version: "v2",
+            block: "I2s",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "I2S",
                 },
             ],
         },

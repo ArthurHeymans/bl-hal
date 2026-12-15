@@ -69,6 +69,7 @@ pub enum Interrupt {
 pub use crate::registers::glb_v2 as glb;
 pub use crate::registers::hbn_v2 as hbn;
 pub use crate::registers::mcu_misc_v2 as mcu_misc;
+pub use crate::registers::cci_v2 as cci;
 pub use crate::registers::uart_v2 as uart;
 pub use crate::registers::spi_v2 as spi;
 pub use crate::registers::i2c_v2 as i2c;
@@ -83,6 +84,7 @@ pub use crate::registers::timer_v2 as timer;
 pub use crate::registers::ef_data_v2 as ef_data;
 pub use crate::registers::cks_v2 as cks;
 pub use crate::registers::ir_v2 as ir;
+pub use crate::registers::i2s_v2 as i2s;
 pub use crate::registers::mjpeg_v2 as mjpeg;
 pub use crate::registers::m154_v2 as m154;
 pub use crate::registers::wifi_v2 as wifi;
@@ -92,6 +94,7 @@ pub const HBN: hbn::Hbn = unsafe { hbn::Hbn::from_ptr(0x2000f000 as *mut ()) };
 pub const MCU_MISC: mcu_misc::McuMisc = unsafe {
     mcu_misc::McuMisc::from_ptr(0x20009000 as *mut ())
 };
+pub const CCI: cci::Cci = unsafe { cci::Cci::from_ptr(0x20008000 as *mut ()) };
 pub const UART0: uart::Uart = unsafe { uart::Uart::from_ptr(0x2000a000 as *mut ()) };
 pub const UART1: uart::Uart = unsafe { uart::Uart::from_ptr(0x2000a100 as *mut ()) };
 pub const SPI0: spi::Spi = unsafe { spi::Spi::from_ptr(0x2000a200 as *mut ()) };
@@ -114,6 +117,7 @@ pub const EFUSE: ef_data::EfData = unsafe {
 };
 pub const CKS: cks::Cks = unsafe { cks::Cks::from_ptr(0x2000a700 as *mut ()) };
 pub const IR: ir::Ir = unsafe { ir::Ir::from_ptr(0x2000a600 as *mut ()) };
+pub const I2S: i2s::I2s = unsafe { i2s::I2s::from_ptr(0x2000ab00 as *mut ()) };
 pub const MJPEG: mjpeg::Mjpeg = unsafe { mjpeg::Mjpeg::from_ptr(0x20059000 as *mut ()) };
 pub const M154: m154::M154 = unsafe { m154::M154::from_ptr(0x2c000000 as *mut ()) };
 pub const WIFI: wifi::Wifi = unsafe { wifi::Wifi::from_ptr(0x24b00000 as *mut ()) };

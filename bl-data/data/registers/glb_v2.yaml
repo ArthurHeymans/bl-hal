@@ -49,6 +49,10 @@ block/Glb:
       description: I2C clock divider, source, and gate configuration.
       byte_offset: 0x180
       fieldset: I2cCfg0
+    - name: i2s_cfg0
+      description: I2S reference clock divider, enable, and DI/DO clock mux.
+      byte_offset: 0x190
+      fieldset: I2sCfg0
     - name: spi_cfg0
       description: SPI clock divider, source, and gate configuration.
       byte_offset: 0x1b0
@@ -307,6 +311,24 @@ fieldset/I2cCfg0:
       bit_offset: 25
       bit_size: 1
 
+fieldset/I2sCfg0:
+  description: I2S reference clock configuration (GLB 0x190).
+  fields:
+    - name: ref_clk_div
+      bit_offset: 0
+      bit_size: 6
+    - name: di_ref_clk_sel
+      description: 0 = I2S DI input, 1 = I2S DO output.
+      bit_offset: 6
+      bit_size: 1
+    - name: ref_clk_en
+      bit_offset: 7
+      bit_size: 1
+    - name: do_ref_clk_sel
+      description: 0 = I2S DO output, 1 = I2S DI input.
+      bit_offset: 8
+      bit_size: 1
+
 fieldset/SpiCfg0:
   description: SPI clock divider, source, and gate.
   fields:
@@ -401,6 +423,10 @@ fieldset/CgenCfg1:
       bit_size: 1
     - name: i2c1
       bit_offset: 25
+      bit_size: 1
+    - name: i2s
+      description: I2S AHB clock gate (GLB_AHB_CLOCK_IP_I2S, bit 27 in bl616_glb.c).
+      bit_offset: 27
       bit_size: 1
 
 fieldset/CgenCfg2:

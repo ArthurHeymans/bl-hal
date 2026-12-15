@@ -27,6 +27,11 @@ peripherals:
     kind: mcu_misc
     version: v2
     block: McuMisc
+  - name: CCI
+    address: 0x20008000
+    kind: cci
+    version: v2
+    block: Cci
   - name: UART0
     address: 0x2000a000
     kind: uart
@@ -147,6 +152,14 @@ peripherals:
     interrupts:
       - signal: RX
         interrupt: IRRX
+  - name: I2S
+    address: 0x2000ab00
+    kind: i2s
+    version: v2
+    block: I2s
+    interrupts:
+      - signal: GLOBAL
+        interrupt: I2S
   - name: MJPEG
     address: 0x20059000
     kind: mjpeg

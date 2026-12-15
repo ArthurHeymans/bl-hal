@@ -67,7 +67,7 @@ fn main() {
             }
         } else if !matches!(
             p.kind,
-            "glb" | "hbn" | "mcu_misc" | "gpip" | "pds" | "wifi" | "ble" | "m154"
+            "glb" | "hbn" | "mcu_misc" | "cci" | "gpip" | "pds" | "wifi" | "ble" | "m154"
         ) {
             singletons.push(p.name.to_string());
         }
@@ -118,6 +118,26 @@ fn main() {
             } else {
                 TokenStream::new()
             };
+            // BL616/BL618 I2S modulo-4 mapping (BL618 datasheet Table 3.1):
+            // 0=BCLK, 1=FS, 2=DI, 3=DO
+            let i2s_trait = match pin % 4 {
+                0 => quote! {
+                    impl crate::i2s::SealedI2sBclkPin for peripherals::#ident {}
+                    impl crate::i2s::I2sBclkPin for peripherals::#ident {}
+                },
+                1 => quote! {
+                    impl crate::i2s::SealedI2sFsPin for peripherals::#ident {}
+                    impl crate::i2s::I2sFsPin for peripherals::#ident {}
+                },
+                2 => quote! {
+                    impl crate::i2s::SealedI2sDiPin for peripherals::#ident {}
+                    impl crate::i2s::I2sDiPin for peripherals::#ident {}
+                },
+                _ => quote! {
+                    impl crate::i2s::SealedI2sDoPin for peripherals::#ident {}
+                    impl crate::i2s::I2sDoPin for peripherals::#ident {}
+                },
+            };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {
@@ -131,6 +151,7 @@ fn main() {
                 #spi_trait
                 #pwm_trait
                 #ir_rx_trait
+                #i2s_trait
             }
         })
         .collect();

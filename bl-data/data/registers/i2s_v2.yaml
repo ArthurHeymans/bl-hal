@@ -1,0 +1,222 @@
+# BL616/BL618 Inter-IC Sound (I2S v2, 0x2000_AB00).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/i2s_reg.h
+block/I2s:
+  description: Inter-IC Sound (I2S) digital audio peripheral (BL616/BL618).
+  items:
+    - name: config
+      description: I2S mode, channel count, slot/data width, and enable control.
+      byte_offset: 0x00
+      fieldset: I2sConfig
+    - name: int_sts
+      description: I2S TX/RX FIFO and error interrupt status, mask, and enable.
+      byte_offset: 0x04
+      fieldset: I2sIntSts
+    - name: bclk_config
+      description: Master BCLK low and high half-period dividers.
+      byte_offset: 0x10
+      fieldset: I2sBclkConfig
+    - name: fifo_config_0
+      description: TX/RX FIFO DMA enable, clear, overflow/underflow, and L/R merge.
+      byte_offset: 0x80
+      fieldset: I2sFifoConfig0
+    - name: fifo_config_1
+      description: TX/RX FIFO available/filled counts and interrupt thresholds.
+      byte_offset: 0x84
+      fieldset: I2sFifoConfig1
+    - name: fifo_wdata
+      description: TX FIFO write data register.
+      byte_offset: 0x88
+      access: Write
+    - name: fifo_rdata
+      description: RX FIFO read data register.
+      byte_offset: 0x8c
+      access: Read
+    - name: io_config
+      description: I2S signal polarity inversion and deglitch filter configuration.
+      byte_offset: 0xfc
+      fieldset: I2sIoConfig
+
+enum/SlotWidth:
+  bit_size: 2
+  variants:
+    - name: BITS8
+      value: 0
+    - name: BITS16
+      value: 1
+    - name: BITS24
+      value: 2
+    - name: BITS32
+      value: 3
+
+enum/I2sFormat:
+  bit_size: 2
+  variants:
+    - name: LEFT_JUSTIFIED
+      value: 0
+    - name: RIGHT_JUSTIFIED
+      value: 1
+    - name: DSP
+      value: 2
+
+fieldset/I2sConfig:
+  fields:
+    - name: m_en
+      bit_offset: 0
+      bit_size: 1
+    - name: s_en
+      bit_offset: 1
+      bit_size: 1
+    - name: txd_en
+      bit_offset: 2
+      bit_size: 1
+    - name: rxd_en
+      bit_offset: 3
+      bit_size: 1
+    - name: mono_mode
+      bit_offset: 4
+      bit_size: 1
+    - name: mute_mode
+      bit_offset: 5
+      bit_size: 1
+    - name: fs_1t_mode
+      bit_offset: 6
+      bit_size: 1
+    - name: fs_ch_cnt
+      bit_offset: 7
+      bit_size: 2
+    - name: frame_size
+      bit_offset: 12
+      bit_size: 2
+      enum: SlotWidth
+    - name: data_size
+      bit_offset: 14
+      bit_size: 2
+      enum: SlotWidth
+    - name: i2s_mode
+      bit_offset: 16
+      bit_size: 2
+      enum: I2sFormat
+    - name: endian
+      description: 0 = MSB first, 1 = LSB first.
+      bit_offset: 18
+      bit_size: 1
+    - name: mono_rx_ch
+      bit_offset: 19
+      bit_size: 1
+    - name: ofs_cnt
+      bit_offset: 20
+      bit_size: 5
+    - name: ofs_en
+      bit_offset: 25
+      bit_size: 1
+
+fieldset/I2sIntSts:
+  fields:
+    - name: txf_int
+      bit_offset: 0
+      bit_size: 1
+    - name: rxf_int
+      bit_offset: 1
+      bit_size: 1
+    - name: fer_int
+      bit_offset: 2
+      bit_size: 1
+    - name: txf_mask
+      bit_offset: 8
+      bit_size: 1
+    - name: rxf_mask
+      bit_offset: 9
+      bit_size: 1
+    - name: fer_mask
+      bit_offset: 10
+      bit_size: 1
+    - name: txf_en
+      bit_offset: 24
+      bit_size: 1
+    - name: rxf_en
+      bit_offset: 25
+      bit_size: 1
+    - name: fer_en
+      bit_offset: 26
+      bit_size: 1
+
+fieldset/I2sBclkConfig:
+  fields:
+    - name: div_l
+      bit_offset: 0
+      bit_size: 12
+    - name: div_h
+      bit_offset: 16
+      bit_size: 12
+
+fieldset/I2sFifoConfig0:
+  fields:
+    - name: dma_tx_en
+      bit_offset: 0
+      bit_size: 1
+    - name: dma_rx_en
+      bit_offset: 1
+      bit_size: 1
+    - name: tx_fifo_clr
+      bit_offset: 2
+      bit_size: 1
+    - name: rx_fifo_clr
+      bit_offset: 3
+      bit_size: 1
+    - name: tx_fifo_overflow
+      bit_offset: 4
+      bit_size: 1
+    - name: tx_fifo_underflow
+      bit_offset: 5
+      bit_size: 1
+    - name: rx_fifo_overflow
+      bit_offset: 6
+      bit_size: 1
+    - name: rx_fifo_underflow
+      bit_offset: 7
+      bit_size: 1
+    - name: fifo_lr_merge
+      bit_offset: 8
+      bit_size: 1
+    - name: fifo_lr_exchg
+      bit_offset: 9
+      bit_size: 1
+    - name: fifo_24b_lj
+      bit_offset: 10
+      bit_size: 1
+
+fieldset/I2sFifoConfig1:
+  fields:
+    - name: tx_fifo_cnt
+      bit_offset: 0
+      bit_size: 5
+    - name: rx_fifo_cnt
+      bit_offset: 8
+      bit_size: 5
+    - name: tx_fifo_th
+      bit_offset: 16
+      bit_size: 4
+    - name: rx_fifo_th
+      bit_offset: 24
+      bit_size: 4
+
+fieldset/I2sIoConfig:
+  fields:
+    - name: txd_inv
+      bit_offset: 0
+      bit_size: 1
+    - name: rxd_inv
+      bit_offset: 1
+      bit_size: 1
+    - name: fs_inv
+      bit_offset: 2
+      bit_size: 1
+    - name: bclk_inv
+      bit_offset: 3
+      bit_size: 1
+    - name: deg_cnt
+      bit_offset: 4
+      bit_size: 3
+    - name: deg_en
+      bit_offset: 7
+      bit_size: 1
