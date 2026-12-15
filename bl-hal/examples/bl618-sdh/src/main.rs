@@ -272,7 +272,7 @@ async fn sdh_task(p: bl_hal::Peripherals) {
     let _ = console.flush().await;
 }
 
-#[unsafe(no_mangle)]
+#[riscv_rt::entry]
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
     let executor = EXECUTOR.init(Executor::new());

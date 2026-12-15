@@ -74,14 +74,19 @@ bind_interrupts!(struct Irqs {
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
+/// Address this image executes from (XIP flash or one of the RAM layouts).
+fn code_addr() -> u32 {
+    code_addr as *const () as usize as u32
+}
+
 #[inline]
 fn running_from_xip() -> bool {
-    (main as *const () as usize as u32) >= 0xA000_0000
+    code_addr() >= 0xA000_0000
 }
 
 #[inline]
 fn ram_stage_base() -> u32 {
-    let pc = main as *const () as usize as u32;
+    let pc = code_addr();
     if (RAM_STAGE_BASE..0x62fd_0000).contains(&pc) {
         0x62fd_0000
     } else {
@@ -91,7 +96,7 @@ fn ram_stage_base() -> u32 {
 
 #[inline]
 fn ram_stage_limit() -> u32 {
-    let pc = main as *const () as usize as u32;
+    let pc = code_addr();
     if pc >= 0xA000_0000 || (RAM_STAGE_BASE..0x62fd_0000).contains(&pc) {
         RAM_XIP_LIMIT
     } else {
@@ -560,7 +565,7 @@ async fn boot_task(p: bl_hal::Peripherals) {
     join(usb_fut, proto_fut).await;
 }
 
-#[unsafe(no_mangle)]
+#[riscv_rt::entry]
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
     EXECUTOR.init(Executor::new()).run(|spawner| {

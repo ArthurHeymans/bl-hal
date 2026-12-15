@@ -251,7 +251,7 @@ async fn trouble_task(p: bl_hal::Peripherals) {
     let _ = join(host_loop, gatt_loop).await;
 }
 
-#[unsafe(no_mangle)]
+#[riscv_rt::entry]
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
     let exec = THREAD_EXEC.init(raw::Executor::new(core::ptr::null_mut()));

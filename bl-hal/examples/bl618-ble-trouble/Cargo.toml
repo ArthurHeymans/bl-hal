@@ -16,6 +16,7 @@ embedded-io-async = "0.7"
 heapless = "0.9"
 panic-halt = "1.0"
 riscv = "0.16"
+riscv-rt = "0.18"
 static_cell = "2.1"
 trouble-host = { git = "https://github.com/embassy-rs/trouble.git", rev = "7bc1aea52117a454bf70919fd6281227357fc1f5", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "security"] }
 

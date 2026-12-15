@@ -784,7 +784,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
     let _ = console.flush().await;
 }
 
-#[unsafe(no_mangle)]
+#[riscv_rt::entry]
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
     EXECUTOR.init(Executor::new()).run(|spawner| {

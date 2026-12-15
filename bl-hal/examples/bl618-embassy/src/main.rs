@@ -7,20 +7,18 @@ use bl_hal::bind_interrupts;
 use bl_hal::mode::Async;
 use bl_hal::peripherals::{self, UART0};
 use bl_hal::uart::{self, Config as UartConfig, Uart, UartRx, UartTx};
-use embassy_executor::Executor;
+use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Instant, Timer};
 use embedded_io_async::Write as _;
 use heapless::{String, Vec};
 use panic_halt as _;
-use static_cell::StaticCell;
 
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
 });
 
-static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 static EVENTS: Channel<CriticalSectionRawMutex, Event, 8> = Channel::new();
 
 enum Event {
@@ -81,8 +79,8 @@ async fn report_task(mut tx: UartTx<'static, UART0, Async>) {
     }
 }
 
-#[unsafe(no_mangle)]
-fn main() -> ! {
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
     let p = bl_hal::init(bl_hal::Config::default());
     let uart = Uart::new(
         p.UART0,
@@ -96,10 +94,8 @@ fn main() -> ! {
     .unwrap();
     let (tx, rx) = uart.split();
 
-    EXECUTOR.init(Executor::new()).run(|spawner| {
-        spawner.spawn(report_task(tx).unwrap());
-        spawner.spawn(rx_task(rx).unwrap());
-        spawner.spawn(timer_task(250).unwrap());
-        spawner.spawn(timer_task(700).unwrap());
-    });
+    spawner.spawn(report_task(tx).unwrap());
+    spawner.spawn(rx_task(rx).unwrap());
+    spawner.spawn(timer_task(250).unwrap());
+    spawner.spawn(timer_task(700).unwrap());
 }

@@ -1,63 +1,51 @@
-//! E907 startup, static CLIC interrupt dispatch, and critical-section implementation.
+//! E907 CLIC glue for `riscv-rt`: trap vector setup and interrupt/exception dispatch.
+//!
+//! `riscv-rt` owns startup, `.data`/`.bss` init, the linker script, and the trap frame save.
+//! This module adapts its direct-mode trap path to the E907 CLIC:
+//!
+//! - `mtvec` must be 64-byte aligned with mode `0b11` (CLIC), while `riscv-rt` only
+//!   aligns `_default_start_trap` to 4 bytes, so this module provides `_start_trap`.
+//! - Handlers may re-enable `MIE` so higher-level IRQs preempt them (the BLE IRQ executor
+//!   does). A nested trap overwrites `mepc` and `mcause`, and in CLIC mode `mret` restores
+//!   the interrupt level from `mcause`, so `_start_trap` saves both on the stack around
+//!   riscv-rt's `_start_trap_rust`. `_default_start_trap` does not.
+//!   Exceptions skip that restore, so an `ExceptionHandler` that writes `mepc` (for example
+//!   to step over an `ecall`) behaves as with riscv-rt's own entry.
+//!   An `ExceptionHandler` must not re-enable `MIE`: a nested IRQ would leave the live
+//!   `mepc` pointing into the handler.
+//! - In CLIC mode `mcause` also carries MPP/MPIE/MPIL above the exception code, so the
+//!   interrupt dispatcher masks it to its low 12 bits. All exceptions go to
+//!   `ExceptionHandler`; per-cause `#[riscv_rt::exception]` and `#[riscv_rt::core_interrupt]`
+//!   handlers are not dispatched.
+//! - `__pre_init` clears `mstatus.MIE`, since riscv-rt only clears `mie`, which the CLIC
+//!   ignores. A loader that jumps in with interrupts enabled would otherwise trap early.
+//! - The trap entry saves integer registers only, so `build.rs` rejects targets with the
+//!   F or D extension (riscv-rt would enable the FPU and ISRs could clobber FP state).
 
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
 mod e907 {
-    use core::arch::{asm, global_asm, naked_asm};
+    use core::arch::{asm, global_asm};
 
     use xuantie_riscv::peripheral::clic::Clic;
 
     const CLIC: *const Clic = core::ptr::without_provenance(0xe080_0000);
+    /// CLIC `mcause.EXCCODE` width.
+    const EXCCODE_MASK: usize = 0xfff;
 
-    /// Default 16 KiB stack in `.bss.uninit` (16-byte aligned for RV32 ABI).
-    #[repr(C, align(16))]
-    struct Stack<const N: usize>([u8; N]);
-
-    const STACK_SIZE: usize = 16 * 1024;
-    #[unsafe(link_section = ".bss.uninit")]
-    static mut STACK: Stack<STACK_SIZE> = Stack([0; STACK_SIZE]);
-
-    #[unsafe(naked)]
-    #[unsafe(link_section = ".text.entry")]
-    #[unsafe(export_name = "_start")]
-    unsafe extern "C" fn start() -> ! {
-        naked_asm!(
-            "   csrci   mstatus, 8",
-            "   la      sp, {stack}",
-            "   li      t0, {stack_size}",
-            "   add     sp, sp, t0",
-            "   la      t1, sbss",
-            "   la      t2, ebss",
-            "1: bgeu    t1, t2, 2f",
-            "   sw      zero, 0(t1)",
-            "   addi    t1, t1, 4",
-            "   j       1b",
-            "2: la      t3, sidata",
-            "   la      t4, sdata",
-            "   la      t5, edata",
-            "3: bgeu    t4, t5, 4f",
-            "   lw      t6, 0(t3)",
-            "   sw      t6, 0(t4)",
-            "   addi    t3, t3, 4",
-            "   addi    t4, t4, 4",
-            "   j       3b",
-            "4: call    {main}",
-            "5: j       5b",
-            stack = sym STACK,
-            stack_size = const STACK_SIZE,
-            main = sym main,
-        );
-    }
-
-    unsafe extern "Rust" {
-        fn main() -> !;
-    }
+    // Frame: riscv_rt::TrapFrame (ra, t0-t6, a0-a7) at 0..64, then mepc and mcause.
+    global_asm!(
+        ".section .init.pre_init, \"ax\"",
+        ".global __pre_init",
+        "__pre_init:",
+        "    csrci mstatus, 8",
+        "    ret",
+    );
 
     global_asm!(
-        ".section .text.bl_e907_trap, \"ax\", @progbits",
+        ".section .trap.start.bl_clic, \"ax\"",
         ".balign 64",
-        ".global bl_e907_trap",
-        ".type bl_e907_trap, @function",
-        "bl_e907_trap:",
+        ".global _start_trap",
+        "_start_trap:",
         "    addi sp, sp, -80",
         "    sw ra, 0(sp)",
         "    sw t0, 4(sp)",
@@ -76,19 +64,20 @@ mod e907 {
         "    sw a6, 56(sp)",
         "    sw a7, 60(sp)",
         "    csrr t0, mepc",
-        "    csrr a0, mcause",
+        "    csrr t1, mcause",
         "    sw t0, 64(sp)",
-        "    sw a0, 68(sp)",
-        "    bgez a0, bl_unexpected_trap",
-        "    slli a0, a0, 20",
-        "    srli a0, a0, 20",
-        "    call bl_e907_dispatch_irq",
+        "    sw t1, 68(sp)",
+        "    mv a0, sp",
+        "    call _start_trap_rust",
+        // A handler may have re-enabled MIE; no trap may land between restoring mepc/mcause and mret.
         "    csrci mstatus, 8",
-        "    lw t0, 64(sp)",
         "    lw t1, 68(sp)",
+        // Exceptions keep the live mepc/mcause so ExceptionHandler can change the return PC.
+        "    bgez t1, 1f",
+        "    lw t0, 64(sp)",
         "    csrw mepc, t0",
         "    csrw mcause, t1",
-        "    lw ra, 0(sp)",
+        "1:  lw ra, 0(sp)",
         "    lw t0, 4(sp)",
         "    lw t1, 8(sp)",
         "    lw t2, 12(sp)",
@@ -106,31 +95,17 @@ mod e907 {
         "    lw a7, 60(sp)",
         "    addi sp, sp, 80",
         "    mret",
-        ".size bl_e907_trap, . - bl_e907_trap",
-        ".global bl_unexpected_trap",
-        "bl_unexpected_trap:",
-        "    j bl_unexpected_trap",
     );
 
     unsafe extern "C" {
-        fn bl_e907_trap();
-        fn bl_unexpected_trap();
+        fn _start_trap();
+        fn DefaultHandler();
+        fn ExceptionHandler(trap_frame: &riscv_rt::TrapFrame);
     }
 
-    #[unsafe(no_mangle)]
-    extern "C" fn bl_e907_dispatch_irq(irq_num: usize) {
-        if let Some(&handler) = crate::IRQ_TABLE.get(irq_num) {
-            unsafe { handler() };
-        } else {
-            unsafe { bl_unexpected_trap() };
-        }
-    }
-
-    /// Initialize E907 CLIC in non-vectored mode and install the shared trap handler.
-    ///
-    /// # Safety
-    /// Must be called once during early machine-mode boot with interrupts disabled.
-    pub unsafe fn init_clic() {
+    /// Initialize the CLIC in non-vectored mode and point `mtvec` at [`_start_trap`].
+    #[riscv_rt::setup_interrupts]
+    unsafe fn setup_interrupts() {
         let clic = unsafe { &*CLIC };
         let info = clic.info.read();
         let count = usize::from(info.num_interrupt()).min(clic.interrupts.len());
@@ -145,10 +120,23 @@ mod e907 {
             clic.mint_thresh.modify(|v| v.set_mint_thresh(0));
             // Use the ordinary M-mode stack, not T-Head's automatic push/swap.
             asm!("csrc 0x7e1, {mask}", mask = in(reg) (3u32 << 16), options(nostack));
-            let trap = bl_e907_trap as *const () as usize;
+            let trap = _start_trap as *const () as usize;
             asm!("csrw mtvec, {vector}", vector = in(reg) (trap | 3), options(nostack));
             asm!("fence iorw, iorw", options(nostack));
         }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn _dispatch_core_interrupt(code: usize) {
+        match crate::IRQ_TABLE.get(code & EXCCODE_MASK) {
+            Some(&handler) => unsafe { handler() },
+            None => unsafe { DefaultHandler() },
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn _dispatch_exception(trap_frame: &riscv_rt::TrapFrame, _code: usize) {
+        unsafe { ExceptionHandler(trap_frame) };
     }
 
     /// Enable a CLIC interrupt line in non-vectored mode.
@@ -219,29 +207,12 @@ mod e907 {
             asm!("fence iorw, iorw", options(nostack));
         }
     }
-
-    struct SingleHartCriticalSection;
-    critical_section::set_impl!(SingleHartCriticalSection);
-
-    unsafe impl critical_section::Impl for SingleHartCriticalSection {
-        unsafe fn acquire() -> critical_section::RawRestoreState {
-            let was_enabled = riscv::register::mstatus::read().mie();
-            riscv::interrupt::disable();
-            was_enabled
-        }
-
-        unsafe fn release(was_enabled: critical_section::RawRestoreState) {
-            if was_enabled {
-                unsafe { riscv::interrupt::enable() };
-            }
-        }
-    }
 }
 
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
 pub use e907::{clear_irq_pending, enable_sw_irq, pend_irq};
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
-pub(crate) use e907::{disable_irq, enable_irq, init_clic};
+pub(crate) use e907::{disable_irq, enable_irq};
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub fn enable_sw_irq(_irq: crate::pac::Interrupt, _priority: u8) {}
@@ -251,9 +222,6 @@ pub fn pend_irq(_irq: crate::pac::Interrupt) {}
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub fn clear_irq_pending(_irq: crate::pac::Interrupt) {}
-
-#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
-pub(crate) unsafe fn init_clic() {}
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub(crate) fn enable_irq(_irq: crate::pac::Interrupt) {}

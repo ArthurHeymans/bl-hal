@@ -36,6 +36,16 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false, optional = true }
 xuantie-riscv = { git = "https://github.com/rustsbi/xuantie", rev = "b0837ce0dd373481f70deab30fb139da7f8cae06" }
 
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+riscv-rt = { version = "0.18", optional = true, features = [
+    "single-hart",
+    "pre-init",
+    "custom-setup-interrupts",
+    "custom-interrupts",
+    "custom-exceptions",
+    "device",
+] }
+
 [build-dependencies]
 bl-metadata = { path = "../bl-metadata" }
 proc-macro2 = "1.0"
@@ -43,10 +53,10 @@ quote = "1.0"
 
 [features]
 default = ["embassy", "rt", "time-driver-mtime"]
-rt = ["critical-section/restore-state-bool"]
+rt = ["dep:riscv-rt", "bl-metapac/rt", "riscv/critical-section-single-hart"]
 embassy = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
 time-driver-mtime = ["embassy"]
-memory-x = ["bl-metapac/memory-x"]
+memory-x = ["riscv-rt?/memory"]
 ble-hci = ["dep:bt-hci", "dep:embassy-time", "embassy"]
 embassy-crypto = ["dep:embassy-crypto"]
 openthread = ["dep:openthread-driver"]

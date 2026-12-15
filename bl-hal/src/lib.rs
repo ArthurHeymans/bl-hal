@@ -83,7 +83,9 @@ pub struct Config {
     pub clocks: clocks::Config,
 }
 
-/// Initialize clocks, E907 CLIC, and (when enabled) the Embassy MTIME driver.
+/// Initialize clocks, the E907 machine timer, and (when enabled) the Embassy MTIME driver.
+///
+/// The CLIC and trap vector are set up by `riscv-rt` before `main` (see [`rt`]).
 ///
 /// Panics if called more than once.
 pub fn init(config: Config) -> Peripherals {
@@ -105,10 +107,6 @@ pub fn init(config: Config) -> Peripherals {
             w.set_div((mtime_div - 1) as u16);
             w.set_en(true);
         });
-    }
-
-    unsafe {
-        rt::init_clic();
     }
 
     #[cfg(feature = "time-driver-mtime")]
