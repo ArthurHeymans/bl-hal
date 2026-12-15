@@ -4,6 +4,7 @@
 use core::fmt::Write as _;
 
 use bl_hal::adc::{self, Adc, TsenMode};
+use bl_hal::auadc::{self, Auadc, Coupling, PgaGain};
 use bl_hal::audac::{self, Audac};
 use bl_hal::bind_interrupts;
 use bl_hal::cks::{ByteOrder, Cks};
@@ -29,6 +30,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
     AUDIO => audac::InterruptHandler;
+    AUPDM => auadc::InterruptHandler;
     DBI => dbi::InterruptHandler;
     GPADC_DMA => adc::InterruptHandler;
     I2S => i2s::InterruptHandler;
@@ -627,6 +629,96 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
             pix_res,
             pix_us,
             if dbi_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 12. AUADC analog differential async capture on P27(CH4)/P30(CH7)
+    //     (16 kHz, 320 samples = 20 ms nominal via AUPDM IRQ 38, plus overflow + recovery check)
+    {
+        let mut p27 = p.P27;
+        let mut p30 = p.P30;
+        let mut auadc_peri = p.AUADC;
+        let (fs_hz, res, elapsed_us, min_s, max_s) = {
+            let mut auadc = Auadc::new_analog_diff(
+                auadc_peri.reborrow(),
+                p27.reborrow(),
+                p30.reborrow(),
+                Coupling::Ac,
+                PgaGain::Db24,
+                Irqs,
+                auadc::Config::default(),
+            )
+            .unwrap();
+            let mut pcm = [0i16; 320];
+            let t0 = embassy_time::Instant::now();
+            let res = with_timeout(Duration::from_millis(100), auadc.read_i16(&mut pcm)).await;
+            let elapsed_us = t0.elapsed().as_micros();
+            let tail = &pcm[32..];
+            let min_s = tail.iter().copied().min().unwrap_or(0);
+            let max_s = tail.iter().copied().max().unwrap_or(0);
+            (auadc.sample_rate().hz(), res, elapsed_us, min_s, max_s)
+        };
+
+        // Blocking instance (AUPDM IRQ disabled) to probe hardware `rxo_int` latching & flush clear:
+        let (st_ovf, st_after_flush, rec_res) = {
+            let mut auadc_blk = Auadc::new_blocking_analog_diff(
+                auadc_peri,
+                p27,
+                p30,
+                Coupling::Ac,
+                PgaGain::Db24,
+                auadc::Config::default(),
+            )
+            .unwrap();
+            pac::AUADC.rx_fifo_ctrl().modify(|w| {
+                w.set_rx_ch_en(false);
+                w.set_rxa_int_en(false);
+                w.set_rxo_int_en(false);
+                w.set_rx_fifo_flush(true);
+            });
+            pac::AUADC.rx_fifo_ctrl().modify(|w| {
+                w.set_rx_fifo_flush(false);
+                w.set_rxo_int_en(true);
+                w.set_rx_ch_en(true);
+            });
+            Timer::after(Duration::from_millis(5)).await;
+            let st_ovf = pac::AUADC.rx_fifo_status().read().0;
+            pac::AUADC.rx_fifo_ctrl().modify(|w| {
+                w.set_rx_ch_en(false);
+                w.set_rx_fifo_flush(true);
+            });
+            pac::AUADC
+                .rx_fifo_ctrl()
+                .modify(|w| w.set_rx_fifo_flush(false));
+            let st_after_flush = pac::AUADC.rx_fifo_status().read().0;
+            let mut rec_buf = [0i16; 32];
+            let rec_res = auadc_blk.read_i16_blocking(&mut rec_buf);
+            (st_ovf, st_after_flush, rec_res)
+        };
+
+        // 320 samples at 16 kHz = 20_000 us nominal (allow 16_000..26_000 us).
+        let auadc_pass = matches!(res, Ok(Ok(())))
+            && (16_000..=26_000).contains(&elapsed_us)
+            && min_s < max_s
+            && (st_ovf & 0x2) != 0
+            && (st_after_flush & 0x2) == 0
+            && rec_res.is_ok();
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[12] AUADC analog async (fs={}Hz n=320 res={:?} dt={}us min={} max={} ovf_st={:#x} fl_st={:#x} rec={:?}): {}\r",
+            fs_hz,
+            res,
+            elapsed_us,
+            min_s,
+            max_s,
+            st_ovf,
+            st_after_flush,
+            rec_res,
+            if auadc_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

@@ -168,6 +168,14 @@ peripherals:
     interrupts:
       - signal: GLOBAL
         interrupt: AUDIO
+  - name: AUADC
+    address: 0x2000ac00
+    kind: auadc
+    version: v2
+    block: Auadc
+    interrupts:
+      - signal: GLOBAL
+        interrupt: AUPDM
   - name: DBI
     address: 0x2000a800
     kind: dbi

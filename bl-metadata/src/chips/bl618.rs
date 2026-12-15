@@ -547,6 +547,19 @@ pub const METADATA: Metadata = Metadata {
             ],
         },
         Peripheral {
+            name: "AUADC",
+            address: 0x2000ac00,
+            kind: "auadc",
+            version: "v2",
+            block: "Auadc",
+            interrupts: &[
+                PeripheralInterrupt {
+                    signal: "GLOBAL",
+                    interrupt: "AUPDM",
+                },
+            ],
+        },
+        Peripheral {
             name: "DBI",
             address: 0x2000a800,
             kind: "dbi",

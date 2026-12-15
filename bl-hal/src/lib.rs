@@ -9,6 +9,7 @@ pub(crate) use embassy_hal_internal::{peripherals_definition, peripherals_struct
 mod macros;
 
 pub mod adc;
+pub mod auadc;
 pub mod audac;
 pub mod ble;
 #[cfg(feature = "ble-hci")]

@@ -162,6 +162,42 @@ fn main() {
             } else {
                 TokenStream::new()
             };
+            // BL616/BL618 PDM (GpioFunc::PDM = 4, BL618 datasheet Table 3.1):
+            // PDM_CLK_O on P20/P26, PDM_0_IN on P21/P25.
+            let pdm_trait = match pin {
+                20 | 26 => quote! {
+                    impl crate::auadc::SealedPdmClkPin for peripherals::#ident {}
+                    impl crate::auadc::PdmClkPin for peripherals::#ident {}
+                },
+                21 | 25 => quote! {
+                    impl crate::auadc::SealedPdmDataPin for peripherals::#ident {}
+                    impl crate::auadc::PdmDataPin for peripherals::#ident {}
+                },
+                _ => TokenStream::new(),
+            };
+            // BL616/BL618 AUADC analog channels (ref: bouffalo_sdk board_gpio.c & BL618 docs):
+            // CH0=P20, CH4=P27, CH7=P30.
+            let auadc_analog_trait = match pin {
+                20 => quote! {
+                    impl crate::auadc::SealedAnalogPin for peripherals::#ident {
+                        const CHANNEL: u8 = 0;
+                    }
+                    impl crate::auadc::AnalogPin for peripherals::#ident {}
+                },
+                27 => quote! {
+                    impl crate::auadc::SealedAnalogPin for peripherals::#ident {
+                        const CHANNEL: u8 = 4;
+                    }
+                    impl crate::auadc::AnalogPin for peripherals::#ident {}
+                },
+                30 => quote! {
+                    impl crate::auadc::SealedAnalogPin for peripherals::#ident {
+                        const CHANNEL: u8 = 7;
+                    }
+                    impl crate::auadc::AnalogPin for peripherals::#ident {}
+                },
+                _ => TokenStream::new(),
+            };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {
@@ -177,6 +213,8 @@ fn main() {
                 #ir_rx_trait
                 #i2s_trait
                 #dbi_trait
+                #pdm_trait
+                #auadc_analog_trait
             }
         })
         .collect();

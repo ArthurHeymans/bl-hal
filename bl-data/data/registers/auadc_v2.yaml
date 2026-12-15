@@ -1,0 +1,323 @@
+# BL616/BL618 Audio ADC / PDM (AUADC) registers (base 0x2000_AC00).
+# Ref: bouffalo_sdk drivers/lhal/include/hardware/auadc_reg.h
+
+block/Auadc:
+  description: Audio ADC and PDM microphone capture engine (AUADC, 0x2000_AC00).
+  items:
+    - name: audpdm_top
+      description: Audio PDM/ADC top clock gate and sample rate control.
+      byte_offset: 0x00
+      fieldset: AudpdmTop
+    - name: audpdm_itf
+      description: Audio ADC channel and DMA interface enable.
+      byte_offset: 0x04
+      fieldset: AudpdmItf
+    - name: pdm_adc_0
+      description: ADC FIR filter mode configuration.
+      byte_offset: 0x08
+      fieldset: PdmAdc0
+    - name: pdm_adc_1
+      description: ADC high-pass filter K1/K2 coefficients.
+      byte_offset: 0x0C
+      fieldset: PdmAdc1
+    - name: pdm_dac_0
+      description: ADC source select (analog ADC vs PDM) and PDM timing.
+      byte_offset: 0x10
+      fieldset: PdmDac0
+    - name: pdm_pdm_0
+      description: PDM interface enable and channel select.
+      byte_offset: 0x1C
+      fieldset: PdmPdm0
+    - name: pdm_adc_s0
+      description: Digital volume control (signed 9-bit, 0.5 dB steps).
+      byte_offset: 0x38
+      fieldset: PdmAdcS0
+    - name: audadc_ana_cfg1
+      description: Analog PGA chopper and bias current configuration.
+      byte_offset: 0x60
+      fieldset: AudadcAnaCfg1
+    - name: audadc_ana_cfg2
+      description: Analog SDM dither and integrator configuration.
+      byte_offset: 0x64
+      fieldset: AudadcAnaCfg2
+    - name: audadc_cmd
+      description: Analog ADC power, PGA mode/gain, channel select, and OSR control.
+      byte_offset: 0x68
+      fieldset: AudadcCmd
+    - name: audadc_data
+      description: Raw 24-bit ADC measurement data and soft reset.
+      byte_offset: 0x6C
+      fieldset: AudadcData
+    - name: rx_fifo_ctrl
+      description: RX FIFO flush, interrupt enables, data format, and trigger level.
+      byte_offset: 0x80
+      fieldset: RxFifoCtrl
+    - name: rx_fifo_status
+      description: RX FIFO interrupt flags and available sample count.
+      byte_offset: 0x84
+      access: Read
+      fieldset: RxFifoStatus
+    - name: rx_fifo_data
+      description: RX FIFO pop data register.
+      byte_offset: 0x88
+      access: Read
+
+fieldset/AudpdmTop:
+  description: Audio PDM/ADC top control (0x00).
+  fields:
+    - name: audio_ckg_en
+      bit_offset: 0
+      bit_size: 1
+    - name: adc_itf_inv_sel
+      bit_offset: 2
+      bit_size: 1
+    - name: pdm_itf_inv_sel
+      bit_offset: 3
+      bit_size: 1
+    - name: adc_rate
+      bit_offset: 28
+      bit_size: 4
+
+fieldset/AudpdmItf:
+  description: Audio ADC interface enable (0x04).
+  fields:
+    - name: adc_0_en
+      bit_offset: 0
+      bit_size: 1
+    - name: adc_itf_en
+      bit_offset: 30
+      bit_size: 1
+
+fieldset/PdmAdc0:
+  description: ADC FIR filter mode (0x08).
+  fields:
+    - name: adc_0_fir_mode
+      bit_offset: 0
+      bit_size: 1
+
+fieldset/PdmAdc1:
+  description: ADC high-pass filter coefficients (0x0C).
+  fields:
+    - name: adc_0_k1
+      bit_offset: 0
+      bit_size: 4
+    - name: adc_0_k1_en
+      bit_offset: 4
+      bit_size: 1
+    - name: adc_0_k2
+      bit_offset: 5
+      bit_size: 4
+    - name: adc_0_k2_en
+      bit_offset: 9
+      bit_size: 1
+
+fieldset/PdmDac0:
+  description: ADC source select and PDM timing (0x10).
+  fields:
+    - name: adc_pdm_h
+      bit_offset: 0
+      bit_size: 4
+    - name: adc_pdm_l
+      bit_offset: 6
+      bit_size: 4
+    - name: adc_0_src
+      description: "0 = analog ADC, 1 = PDM digital mic."
+      bit_offset: 12
+      bit_size: 1
+
+fieldset/PdmPdm0:
+  description: PDM interface enable and channel select (0x1C).
+  fields:
+    - name: pdm_0_en
+      bit_offset: 0
+      bit_size: 1
+    - name: adc_0_pdm_sel
+      bit_offset: 3
+      bit_size: 3
+
+fieldset/PdmAdcS0:
+  description: Digital volume control (0x38).
+  fields:
+    - name: volume
+      bit_offset: 0
+      bit_size: 9
+
+fieldset/AudadcAnaCfg1:
+  description: Analog PGA configuration 1 (0x60).
+  fields:
+    - name: pga_chop_cksel
+      bit_offset: 0
+      bit_size: 1
+    - name: pga_chop_freq
+      bit_offset: 1
+      bit_size: 3
+    - name: pga_chop_en
+      bit_offset: 4
+      bit_size: 1
+    - name: pga_chop_cfg
+      bit_offset: 5
+      bit_size: 2
+    - name: pga_rhpas_sel
+      bit_offset: 8
+      bit_size: 2
+    - name: pga_nois_ctrl
+      bit_offset: 12
+      bit_size: 2
+    - name: ictrl_pga_aaf
+      bit_offset: 16
+      bit_size: 2
+    - name: ictrl_pga_mic
+      bit_offset: 20
+      bit_size: 2
+    - name: pga_lp_en
+      bit_offset: 24
+      bit_size: 1
+    - name: ckb_en
+      bit_offset: 28
+      bit_size: 1
+    - name: sel_edge
+      bit_offset: 29
+      bit_size: 1
+
+fieldset/AudadcAnaCfg2:
+  description: Analog SDM configuration 2 (0x64).
+  fields:
+    - name: dither_order
+      bit_offset: 0
+      bit_size: 1
+    - name: dither_sel
+      bit_offset: 1
+      bit_size: 2
+    - name: dither_ena
+      bit_offset: 3
+      bit_size: 1
+    - name: quan_gain
+      bit_offset: 4
+      bit_size: 2
+    - name: dem_en
+      bit_offset: 8
+      bit_size: 1
+    - name: nctrl_adc2
+      bit_offset: 12
+      bit_size: 2
+    - name: nctrl_adc1
+      bit_offset: 16
+      bit_size: 3
+    - name: ictrl_adc
+      bit_offset: 20
+      bit_size: 2
+    - name: sdm_lp_en
+      bit_offset: 24
+      bit_size: 1
+
+fieldset/AudadcCmd:
+  description: Analog ADC command and PGA/channel configuration (0x68).
+  fields:
+    - name: meas_odr_sel
+      bit_offset: 0
+      bit_size: 4
+    - name: meas_filter_type
+      bit_offset: 4
+      bit_size: 1
+    - name: meas_filter_en
+      bit_offset: 5
+      bit_size: 1
+    - name: audio_osr_sel
+      bit_offset: 6
+      bit_size: 1
+    - name: pga_gain
+      bit_offset: 8
+      bit_size: 4
+    - name: pga_mode
+      bit_offset: 12
+      bit_size: 2
+    - name: channel_seln
+      bit_offset: 16
+      bit_size: 3
+    - name: channel_selp
+      bit_offset: 20
+      bit_size: 3
+    - name: channel_en
+      bit_offset: 24
+      bit_size: 2
+    - name: conv
+      bit_offset: 28
+      bit_size: 1
+    - name: sdm_pu
+      bit_offset: 29
+      bit_size: 1
+    - name: pga_pu
+      bit_offset: 30
+      bit_size: 1
+
+fieldset/AudadcData:
+  description: Raw measurement data and soft reset (0x6C).
+  fields:
+    - name: raw_data
+      bit_offset: 0
+      bit_size: 24
+    - name: data_rdy
+      bit_offset: 24
+      bit_size: 1
+    - name: soft_rst
+      bit_offset: 29
+      bit_size: 1
+    - name: valid_4s_val
+      bit_offset: 30
+      bit_size: 1
+    - name: valid_4s_en
+      bit_offset: 31
+      bit_size: 1
+
+fieldset/RxFifoCtrl:
+  description: RX FIFO control (0x80).
+  fields:
+    - name: rx_fifo_flush
+      bit_offset: 0
+      bit_size: 1
+    - name: rxo_int_en
+      bit_offset: 1
+      bit_size: 1
+    - name: rxu_int_en
+      bit_offset: 2
+      bit_size: 1
+    - name: rxa_int_en
+      bit_offset: 3
+      bit_size: 1
+    - name: rx_drq_en
+      bit_offset: 4
+      bit_size: 1
+    - name: rx_data_res
+      bit_offset: 5
+      bit_size: 2
+    - name: rx_ch_en
+      bit_offset: 8
+      bit_size: 1
+    - name: rx_drq_cnt
+      bit_offset: 14
+      bit_size: 2
+    - name: rx_trg_level
+      bit_offset: 16
+      bit_size: 4
+    - name: rx_data_mode
+      bit_offset: 24
+      bit_size: 2
+
+fieldset/RxFifoStatus:
+  description: RX FIFO status (0x84).
+  fields:
+    - name: rxo_int
+      bit_offset: 1
+      bit_size: 1
+    - name: rxu_int
+      bit_offset: 2
+      bit_size: 1
+    - name: rxa_int
+      bit_offset: 4
+      bit_size: 1
+    - name: rxa_cnt
+      bit_offset: 16
+      bit_size: 4
+    - name: rxa
+      bit_offset: 24
+      bit_size: 1
