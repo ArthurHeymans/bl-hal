@@ -33,6 +33,26 @@ impl Glb {
     pub const fn adc_cfg0(self) -> crate::common::Reg<regs::AdcCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0110usize) as _) }
     }
+    ///GPDAC analog reset, voltage reference, and clock/data mux control.
+    #[inline(always)]
+    pub const fn dac_cfg0(self) -> crate::common::Reg<regs::DacCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0120usize) as _) }
+    }
+    ///GPDAC channel A enable, pad output, range, and mux control.
+    #[inline(always)]
+    pub const fn dac_cfg1(self) -> crate::common::Reg<regs::DacCfg1, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0124usize) as _) }
+    }
+    ///GPDAC channel B enable, pad output, range, and mux control.
+    #[inline(always)]
+    pub const fn dac_cfg2(self) -> crate::common::Reg<regs::DacCfg2, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0128usize) as _) }
+    }
+    ///GPDAC 12-bit register data for channels A and B.
+    #[inline(always)]
+    pub const fn dac_cfg3(self) -> crate::common::Reg<regs::DacCfg3, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x012cusize) as _) }
+    }
     ///UART clock divider and gate configuration.
     #[inline(always)]
     pub const fn uart_cfg0(
@@ -68,6 +88,13 @@ impl Glb {
     #[inline(always)]
     pub const fn pwm_cfg0(self) -> crate::common::Reg<regs::PwmCfg0, crate::common::RW> {
         unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x01d0usize) as _) }
+    }
+    ///Digital 32 kHz and 512 kHz clock divider and source configuration.
+    #[inline(always)]
+    pub const fn dig_clk_cfg0(
+        self,
+    ) -> crate::common::Reg<regs::DigClkCfg0, crate::common::RW> {
+        unsafe { crate::common::Reg::from_ptr(self.ptr.add(0x0250usize) as _) }
     }
     ///Peripheral parameter configuration (includes SPI0 master/slave select).
     #[inline(always)]
@@ -396,6 +423,298 @@ pub mod regs {
         #[inline(always)]
         fn default() -> CgenCfg2 {
             CgenCfg2(0)
+        }
+    }
+    ///GPDAC analog reset, reference, and test control (GLB 0x120).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct DacCfg0(pub u32);
+    impl DacCfg0 {
+        #[inline(always)]
+        pub const fn gpdaca_rstn_ana(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_gpdaca_rstn_ana(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn gpdacb_rstn_ana(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_gpdacb_rstn_ana(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn test_en(&self) -> bool {
+            let val = (self.0 >> 7usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_test_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 7usize)) | (((val as u32) & 0x01) << 7usize);
+        }
+        ///0 = internal reference (0.2V..1.8V), 1 = external reference (GPIO28).
+        #[inline(always)]
+        pub const fn ref_sel(&self) -> bool {
+            let val = (self.0 >> 8usize) & 0x01;
+            val != 0
+        }
+        ///0 = internal reference (0.2V..1.8V), 1 = external reference (GPIO28).
+        #[inline(always)]
+        pub fn set_ref_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 8usize)) | (((val as u32) & 0x01) << 8usize);
+        }
+        #[inline(always)]
+        pub const fn test_sel(&self) -> u8 {
+            let val = (self.0 >> 9usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_test_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 9usize)) | (((val as u32) & 0x07) << 9usize);
+        }
+        #[inline(always)]
+        pub const fn ana_clk_sel(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ana_clk_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub const fn dat_cha_sel(&self) -> bool {
+            let val = (self.0 >> 13usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dat_cha_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
+        }
+        #[inline(always)]
+        pub const fn dat_chb_sel(&self) -> bool {
+            let val = (self.0 >> 14usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dat_chb_sel(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 14usize)) | (((val as u32) & 0x01) << 14usize);
+        }
+    }
+    impl Default for DacCfg0 {
+        #[inline(always)]
+        fn default() -> DacCfg0 {
+            DacCfg0(0)
+        }
+    }
+    ///GPDAC channel A enable and output control (GLB 0x124).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct DacCfg1(pub u32);
+    impl DacCfg1 {
+        #[inline(always)]
+        pub const fn a_en(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_a_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn ioa_en(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_ioa_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn a_rng(&self) -> u8 {
+            let val = (self.0 >> 18usize) & 0x03;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_a_rng(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x03 << 18usize)) | (((val as u32) & 0x03) << 18usize);
+        }
+        #[inline(always)]
+        pub const fn a_outmux(&self) -> u8 {
+            let val = (self.0 >> 20usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_a_outmux(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 20usize)) | (((val as u32) & 0x07) << 20usize);
+        }
+    }
+    impl Default for DacCfg1 {
+        #[inline(always)]
+        fn default() -> DacCfg1 {
+            DacCfg1(0)
+        }
+    }
+    ///GPDAC channel B enable and output control (GLB 0x128).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct DacCfg2(pub u32);
+    impl DacCfg2 {
+        #[inline(always)]
+        pub const fn b_en(&self) -> bool {
+            let val = (self.0 >> 0usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_b_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 0usize)) | (((val as u32) & 0x01) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn iob_en(&self) -> bool {
+            let val = (self.0 >> 1usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_iob_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 1usize)) | (((val as u32) & 0x01) << 1usize);
+        }
+        #[inline(always)]
+        pub const fn b_rng(&self) -> u8 {
+            let val = (self.0 >> 18usize) & 0x03;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_b_rng(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x03 << 18usize)) | (((val as u32) & 0x03) << 18usize);
+        }
+        #[inline(always)]
+        pub const fn b_outmux(&self) -> u8 {
+            let val = (self.0 >> 20usize) & 0x07;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_b_outmux(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x07 << 20usize)) | (((val as u32) & 0x07) << 20usize);
+        }
+    }
+    impl Default for DacCfg2 {
+        #[inline(always)]
+        fn default() -> DacCfg2 {
+            DacCfg2(0)
+        }
+    }
+    ///GPDAC 12-bit register data for channels A and B (GLB 0x12C).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct DacCfg3(pub u32);
+    impl DacCfg3 {
+        #[inline(always)]
+        pub const fn b_data(&self) -> u16 {
+            let val = (self.0 >> 0usize) & 0x0fff;
+            val as u16
+        }
+        #[inline(always)]
+        pub fn set_b_data(&mut self, val: u16) {
+            self.0 = (self.0 & !(0x0fff << 0usize))
+                | (((val as u32) & 0x0fff) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn a_data(&self) -> u16 {
+            let val = (self.0 >> 16usize) & 0x0fff;
+            val as u16
+        }
+        #[inline(always)]
+        pub fn set_a_data(&mut self, val: u16) {
+            self.0 = (self.0 & !(0x0fff << 16usize))
+                | (((val as u32) & 0x0fff) << 16usize);
+        }
+    }
+    impl Default for DacCfg3 {
+        #[inline(always)]
+        fn default() -> DacCfg3 {
+            DacCfg3(0)
+        }
+    }
+    ///Digital 32 kHz / 512 kHz clock configuration (GLB 0x250).
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct DigClkCfg0(pub u32);
+    impl DigClkCfg0 {
+        #[inline(always)]
+        pub const fn dig_32k_div(&self) -> u16 {
+            let val = (self.0 >> 0usize) & 0x07ff;
+            val as u16
+        }
+        #[inline(always)]
+        pub fn set_dig_32k_div(&mut self, val: u16) {
+            self.0 = (self.0 & !(0x07ff << 0usize))
+                | (((val as u32) & 0x07ff) << 0usize);
+        }
+        #[inline(always)]
+        pub const fn dig_32k_en(&self) -> bool {
+            let val = (self.0 >> 12usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dig_32k_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 12usize)) | (((val as u32) & 0x01) << 12usize);
+        }
+        #[inline(always)]
+        pub const fn dig_32k_comp(&self) -> bool {
+            let val = (self.0 >> 13usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dig_32k_comp(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 13usize)) | (((val as u32) & 0x01) << 13usize);
+        }
+        #[inline(always)]
+        pub const fn dig_512k_div(&self) -> u8 {
+            let val = (self.0 >> 16usize) & 0x7f;
+            val as u8
+        }
+        #[inline(always)]
+        pub fn set_dig_512k_div(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x7f << 16usize)) | (((val as u32) & 0x7f) << 16usize);
+        }
+        #[inline(always)]
+        pub const fn dig_512k_en(&self) -> bool {
+            let val = (self.0 >> 24usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dig_512k_en(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 24usize)) | (((val as u32) & 0x01) << 24usize);
+        }
+        #[inline(always)]
+        pub const fn dig_512k_comp(&self) -> bool {
+            let val = (self.0 >> 25usize) & 0x01;
+            val != 0
+        }
+        #[inline(always)]
+        pub fn set_dig_512k_comp(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 25usize)) | (((val as u32) & 0x01) << 25usize);
+        }
+        ///0 = WIFIPLL_32M, 1 = XCLK, 2 = AUPLL.
+        #[inline(always)]
+        pub const fn dig_clk_src_sel(&self) -> u8 {
+            let val = (self.0 >> 28usize) & 0x03;
+            val as u8
+        }
+        ///0 = WIFIPLL_32M, 1 = XCLK, 2 = AUPLL.
+        #[inline(always)]
+        pub fn set_dig_clk_src_sel(&mut self, val: u8) {
+            self.0 = (self.0 & !(0x03 << 28usize)) | (((val as u32) & 0x03) << 28usize);
+        }
+    }
+    impl Default for DigClkCfg0 {
+        #[inline(always)]
+        fn default() -> DigClkCfg0 {
+            DigClkCfg0(0)
         }
     }
     ///Per-pad GPIO configuration.

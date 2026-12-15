@@ -74,6 +74,29 @@ pub(crate) fn init(config: Config) -> Clocks {
             w.set_clk_div(config.uart_div as u8);
             w.set_clk_en(true);
         });
+
+        // Configure DIG_512K_CLK (used by GPDAC) from XCLK while keeping DIG_32K_CLK accurate.
+        // DIG_512K divides by (div + 1): at 40 MHz, div=77 gives 512.8 kHz (closer to 512 kHz
+        // than bouffalo_sdk board.c's hard-coded 0x4E = 506.3 kHz).
+        // DIG_32K divides by `div` directly per bl616_clock.c (40 MHz / 1250 = 32.000 kHz).
+        let dig_512k_div = (xclk_hz / 512_000).saturating_sub(1).min(0x7F) as u8;
+        let dig_32k_div = (xclk_hz / 32_000).clamp(1, 0x7FF) as u16;
+        let mut prev_32k_en = false;
+        pac::GLB.dig_clk_cfg0().modify(|w| {
+            prev_32k_en = w.dig_32k_en();
+            w.set_dig_512k_en(false);
+            w.set_dig_32k_en(false);
+        });
+        pac::GLB.dig_clk_cfg0().modify(|w| {
+            w.set_dig_clk_src_sel(1); // GLB_DIG_CLK_XCLK
+            w.set_dig_32k_div(dig_32k_div);
+            w.set_dig_512k_div(dig_512k_div);
+            w.set_dig_512k_comp(true);
+        });
+        pac::GLB.dig_clk_cfg0().modify(|w| {
+            w.set_dig_32k_en(prev_32k_en);
+            w.set_dig_512k_en(true);
+        });
     });
 
     let uart_hz = xclk_hz / config.uart_div.divisor();

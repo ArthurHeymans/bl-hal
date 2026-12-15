@@ -7,6 +7,23 @@ block/Gpip:
     - name: gpadc_dma_rdata
       byte_offset: 0x04
       access: Read
+    - name: gpdac_config
+      description: GPDAC global enable, clock divider mode, and channel source selection.
+      byte_offset: 0x40
+      fieldset: GpdacConfig
+    - name: gpdac_dma_config
+      description: GPDAC TX DMA enable and sample format.
+      byte_offset: 0x44
+      fieldset: GpdacDmaConfig
+    - name: gpdac_dma_wdata
+      description: GPDAC TX FIFO write data register.
+      byte_offset: 0x48
+      access: Write
+    - name: gpdac_tx_fifo_status
+      description: GPDAC TX FIFO empty/full/count status.
+      byte_offset: 0x4c
+      access: Read
+      fieldset: GpdacTxFifoStatus
 
 fieldset/GpadcConfig:
   fields:
@@ -54,4 +71,53 @@ fieldset/GpadcConfig:
       bit_size: 6
     - name: fifo_thl
       bit_offset: 22
+      bit_size: 2
+
+fieldset/GpdacConfig:
+  fields:
+    - name: en
+      bit_offset: 0
+      bit_size: 1
+    - name: mode
+      description: Clock divider from DIG_512K_CLK (0=/16, 1=/32, 3=/64, 4=/1).
+      bit_offset: 8
+      bit_size: 3
+    - name: ch_a_sel
+      description: Channel A data source (0=GLB register, 1=DMA FIFO).
+      bit_offset: 16
+      bit_size: 4
+    - name: ch_b_sel
+      description: Channel B data source (0=GLB register, 1=DMA FIFO).
+      bit_offset: 20
+      bit_size: 4
+
+fieldset/GpdacDmaConfig:
+  fields:
+    - name: tx_en
+      bit_offset: 0
+      bit_size: 1
+    - name: inv_msb
+      bit_offset: 1
+      bit_size: 1
+    - name: format
+      description: DMA sample packing format (0={A0}, 1={B0,A0}, 2={B0,A0,B1,A1}).
+      bit_offset: 4
+      bit_size: 2
+
+fieldset/GpdacTxFifoStatus:
+  fields:
+    - name: empty
+      bit_offset: 0
+      bit_size: 1
+    - name: full
+      bit_offset: 1
+      bit_size: 1
+    - name: cs
+      bit_offset: 2
+      bit_size: 2
+    - name: rd_ptr
+      bit_offset: 4
+      bit_size: 3
+    - name: wr_ptr
+      bit_offset: 8
       bit_size: 2

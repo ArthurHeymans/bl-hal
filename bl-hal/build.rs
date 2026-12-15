@@ -79,6 +79,7 @@ fn main() {
         singletons.push(format!("UART_MUX{slot}"));
     }
     singletons.push("FLASH".to_string());
+    singletons.push("GPDAC".to_string());
     singletons.push("RTC".to_string());
     singletons.push("WB".to_string());
 

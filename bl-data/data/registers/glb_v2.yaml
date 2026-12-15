@@ -9,6 +9,22 @@ block/Glb:
       description: GPADC clock divider, source, and gate configuration.
       byte_offset: 0x110
       fieldset: AdcCfg0
+    - name: dac_cfg0
+      description: GPDAC analog reset, voltage reference, and clock/data mux control.
+      byte_offset: 0x120
+      fieldset: DacCfg0
+    - name: dac_cfg1
+      description: GPDAC channel A enable, pad output, range, and mux control.
+      byte_offset: 0x124
+      fieldset: DacCfg1
+    - name: dac_cfg2
+      description: GPDAC channel B enable, pad output, range, and mux control.
+      byte_offset: 0x128
+      fieldset: DacCfg2
+    - name: dac_cfg3
+      description: GPDAC 12-bit register data for channels A and B.
+      byte_offset: 0x12c
+      fieldset: DacCfg3
     - name: uart_cfg0
       description: UART clock divider and gate configuration.
       byte_offset: 0x150
@@ -33,6 +49,10 @@ block/Glb:
       description: PWM I/O single-ended vs differential selection.
       byte_offset: 0x1d0
       fieldset: PwmCfg0
+    - name: dig_clk_cfg0
+      description: Digital 32 kHz and 512 kHz clock divider and source configuration.
+      byte_offset: 0x250
+      fieldset: DigClkCfg0
     - name: param_cfg0
       description: Peripheral parameter configuration (includes SPI0 master/slave select).
       byte_offset: 0x510
@@ -140,6 +160,103 @@ fieldset/AdcCfg0:
     - name: div_en
       bit_offset: 8
       bit_size: 1
+
+fieldset/DacCfg0:
+  description: GPDAC analog reset, reference, and test control (GLB 0x120).
+  fields:
+    - name: gpdaca_rstn_ana
+      bit_offset: 0
+      bit_size: 1
+    - name: gpdacb_rstn_ana
+      bit_offset: 1
+      bit_size: 1
+    - name: test_en
+      bit_offset: 7
+      bit_size: 1
+    - name: ref_sel
+      description: 0 = internal reference (0.2V..1.8V), 1 = external reference (GPIO28).
+      bit_offset: 8
+      bit_size: 1
+    - name: test_sel
+      bit_offset: 9
+      bit_size: 3
+    - name: ana_clk_sel
+      bit_offset: 12
+      bit_size: 1
+    - name: dat_cha_sel
+      bit_offset: 13
+      bit_size: 1
+    - name: dat_chb_sel
+      bit_offset: 14
+      bit_size: 1
+
+fieldset/DacCfg1:
+  description: GPDAC channel A enable and output control (GLB 0x124).
+  fields:
+    - name: a_en
+      bit_offset: 0
+      bit_size: 1
+    - name: ioa_en
+      bit_offset: 1
+      bit_size: 1
+    - name: a_rng
+      bit_offset: 18
+      bit_size: 2
+    - name: a_outmux
+      bit_offset: 20
+      bit_size: 3
+
+fieldset/DacCfg2:
+  description: GPDAC channel B enable and output control (GLB 0x128).
+  fields:
+    - name: b_en
+      bit_offset: 0
+      bit_size: 1
+    - name: iob_en
+      bit_offset: 1
+      bit_size: 1
+    - name: b_rng
+      bit_offset: 18
+      bit_size: 2
+    - name: b_outmux
+      bit_offset: 20
+      bit_size: 3
+
+fieldset/DacCfg3:
+  description: GPDAC 12-bit register data for channels A and B (GLB 0x12C).
+  fields:
+    - name: b_data
+      bit_offset: 0
+      bit_size: 12
+    - name: a_data
+      bit_offset: 16
+      bit_size: 12
+
+fieldset/DigClkCfg0:
+  description: Digital 32 kHz / 512 kHz clock configuration (GLB 0x250).
+  fields:
+    - name: dig_32k_div
+      bit_offset: 0
+      bit_size: 11
+    - name: dig_32k_en
+      bit_offset: 12
+      bit_size: 1
+    - name: dig_32k_comp
+      bit_offset: 13
+      bit_size: 1
+    - name: dig_512k_div
+      bit_offset: 16
+      bit_size: 7
+    - name: dig_512k_en
+      bit_offset: 24
+      bit_size: 1
+    - name: dig_512k_comp
+      bit_offset: 25
+      bit_size: 1
+    - name: dig_clk_src_sel
+      description: 0 = WIFIPLL_32M, 1 = XCLK, 2 = AUPLL.
+      bit_offset: 28
+      bit_size: 2
 
 fieldset/UartCfg0:
   description: UART clock divider and gate.

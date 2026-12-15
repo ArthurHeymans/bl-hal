@@ -15,6 +15,7 @@ pub mod ble_hci;
 pub mod cks;
 pub mod clocks;
 pub mod crypto;
+pub mod dac;
 pub mod dma;
 pub mod efuse;
 #[cfg(feature = "embassy-crypto")]

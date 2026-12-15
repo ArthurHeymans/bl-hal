@@ -6,6 +6,7 @@ use core::fmt::Write as _;
 use bl_hal::adc::{self, Adc, TsenMode};
 use bl_hal::bind_interrupts;
 use bl_hal::cks::{ByteOrder, Cks};
+use bl_hal::dac::{self, Channel as DacChannel, Dac};
 use bl_hal::efuse::Efuse;
 use bl_hal::mjpeg::{self, FrameSize, Mjpeg, MjpegBuffer, PixelFormat, Quality};
 use bl_hal::peripherals;
@@ -227,12 +228,13 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
     let _ = console.flush().await;
 
     // 4. GPADC TSEN internal temperature sensor (blocking + async) + eFuse TSEN trim + VBAT restore
+    let mut adc0 = Adc::new(p.GPADC, Irqs, adc::Config::default());
     {
         let efuse = Efuse::new(p.EFUSE);
+        let dev_info = efuse.device_info();
         let trim = efuse.tsen_trim();
         let offset = efuse.tsen_offset();
 
-        let mut adc0 = Adc::new(p.GPADC, Irqs, adc::Config::default());
         let temp_blk = adc0.blocking_read_temperature_mc(TsenMode::InternalDiode, Some(offset));
         let temp_async = adc0
             .read_temperature_mc(TsenMode::InternalDiode, Some(offset))
@@ -256,6 +258,13 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
             temp_async,
             vbat_after,
             if tsen_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[4b] eFuse DeviceInfo: pkg={:?} flash={:?} psram={:?} ver={} mac={:02x?}\r",
+            dev_info.package, dev_info.flash, dev_info.psram, dev_info.version, efuse.mac_address()
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
@@ -306,6 +315,53 @@ async fn soc_engines_task(p: bl_hal::Peripherals) {
             bod_205,
             bod_240,
             if bod_pass { "PASS" } else { "FAIL" }
+        );
+        let _ = console.write_all(line.as_bytes()).await;
+        let _ = console.flush().await;
+    }
+
+    // 7. GPDAC -> GPADC internal loopback (Channel A & Channel B across 400/1000/1600 mV)
+    {
+        let mut dac = Dac::new(p.GPDAC, dac::Config::default());
+        dac.enable_channel_internal(DacChannel::A);
+        dac.enable_channel_internal(DacChannel::B);
+
+        let targets = [400u16, 1000, 1600];
+        let mut a_mv = [0u16; 3];
+        let mut b_mv = [0u16; 3];
+        let mut dac_ok = true;
+
+        for (i, &mv) in targets.iter().enumerate() {
+            dac.set_internal_mv(DacChannel::A, mv);
+            dac.set_internal_mv(DacChannel::B, mv);
+            Timer::after_millis(2).await;
+            match (
+                adc0.read_mv(adc::Channel::DacA).await,
+                adc0.read_mv(adc::Channel::DacB).await,
+            ) {
+                (Ok(va), Ok(vb)) => {
+                    a_mv[i] = va;
+                    b_mv[i] = vb;
+                    if va.abs_diff(mv) > 80 || vb.abs_diff(mv) > 80 {
+                        dac_ok = false;
+                    }
+                }
+                _ => {
+                    dac_ok = false;
+                }
+            }
+        }
+        let mono = a_mv[0] < a_mv[1] && a_mv[1] < a_mv[2] && b_mv[0] < b_mv[1] && b_mv[1] < b_mv[2];
+        let dac_pass = dac_ok && mono;
+
+        line.clear();
+        let _ = writeln!(
+            line,
+            "[7] GPDAC->GPADC internal loopback (targets={:?}mV A={:?}mV B={:?}mV): {}\r",
+            targets,
+            a_mv,
+            b_mv,
+            if dac_pass { "PASS" } else { "FAIL" }
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
