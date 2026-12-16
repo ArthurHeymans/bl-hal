@@ -20,4 +20,4 @@ exclude = [
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/ArthurHeymans/bl-rust"
+repository = "https://github.com/ArthurHeymans/bl-hal"

@@ -1,6 +1,8 @@
-# bl-rust
+# bl-hal
 
 Embassy HAL for Bouffalo Lab BL616/BL618 (T-Head E907 RISC-V, Wi-Fi 6, BLE 5, 802.15.4).
+
+Community project; not affiliated with or endorsed by Bouffalo Lab.
 
 > **Note**
 > Under active development. APIs change without notice.
