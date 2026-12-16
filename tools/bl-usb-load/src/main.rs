@@ -172,6 +172,29 @@ fn pack_flash_image(mut xip_bin: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// XIP flash is mapped at this address; the bootheader jumps here.
+const XIP_ENTRY: u32 = 0xA000_0000;
+
+/// Load an image for the flash bootheader. An ELF must be linked for XIP: packing a RAM-linked
+/// ELF would write an image that the BootROM jumps into at the wrong address.
+fn load_xip_binary(path: &Path) -> io::Result<Vec<u8>> {
+    let data = fs::read(path)?;
+    if data.starts_with(b"\x7fELF") {
+        // ELF32 little-endian: EI_CLASS = 1 at 0x04, e_entry at 0x18.
+        let entry = (data.len() >= 0x1C && data[4] == 1)
+            .then(|| u32::from_le_bytes([data[0x18], data[0x19], data[0x1A], data[0x1B]]));
+        if entry != Some(XIP_ENTRY) {
+            let entry = entry.map_or_else(|| "unknown".into(), |e| format!("{e:#010x}"));
+            return Err(io::Error::other(format!(
+                "{} is not an XIP image: entry {entry}, expected {XIP_ENTRY:#010x}; \
+                 build the flash layout, or pass --raw for data",
+                path.display()
+            )));
+        }
+    }
+    load_binary(path)
+}
+
 fn load_binary(path: &Path) -> io::Result<Vec<u8>> {
     let data = fs::read(path)?;
     if data.starts_with(b"\x7fELF") {
@@ -367,7 +390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     if let Cmd::PackFlash { image, out } = cli.cmd {
-        let raw = load_binary(&image)?;
+        let raw = load_xip_binary(&image)?;
         let raw_len = raw.len();
         let packed = pack_flash_image(raw);
         fs::write(&out, &packed)?;
@@ -447,10 +470,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Cmd::Flash { image, offset, raw } => {
-            let mut data = load_binary(&image)?;
-            if !raw {
-                data = pack_flash_image(data);
-            }
+            let data = if raw {
+                load_binary(&image)?
+            } else {
+                pack_flash_image(load_xip_binary(&image)?)
+            };
             let c = crc32(&data);
             let t0 = Instant::now();
             let (magic, v0, v1, _) =
