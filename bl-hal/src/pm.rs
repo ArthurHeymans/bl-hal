@@ -277,7 +277,7 @@ pub fn wait_rtc_alarm_blocking(
 
     LAST_HBN_STAT.store(0, Ordering::Release);
     let stat = critical_section::with(|_| {
-        crate::rt::enable_irq(crate::interrupt::typelevel::HBN_OUT0::IRQ);
+        unsafe { crate::interrupt::typelevel::HBN_OUT0::enable() };
         loop {
             let hw_stat = pac::HBN.irq_stat().read();
             if hw_stat != 0 {
@@ -300,7 +300,7 @@ pub fn wait_rtc_alarm_blocking(
             break 0;
         }
     });
-    crate::rt::disable_irq(crate::interrupt::typelevel::HBN_OUT0::IRQ);
+    crate::interrupt::typelevel::HBN_OUT0::disable();
     stat
 }
 
@@ -311,7 +311,7 @@ struct HbnIrqGuard;
 impl Drop for HbnIrqGuard {
     fn drop(&mut self) {
         use crate::interrupt::typelevel::Interrupt as _;
-        crate::rt::disable_irq(crate::interrupt::typelevel::HBN_OUT0::IRQ);
+        crate::interrupt::typelevel::HBN_OUT0::disable();
     }
 }
 
@@ -326,7 +326,7 @@ pub async fn wait_rtc_alarm(
 ) -> u32 {
     use crate::interrupt::typelevel::Interrupt as _;
     LAST_HBN_STAT.store(0, Ordering::Release);
-    crate::rt::enable_irq(crate::interrupt::typelevel::HBN_OUT0::IRQ);
+    unsafe { crate::interrupt::typelevel::HBN_OUT0::enable() };
     let _guard = HbnIrqGuard;
     core::future::poll_fn(|cx| {
         let s = LAST_HBN_STAT.swap(0, Ordering::AcqRel);
@@ -411,7 +411,7 @@ pub fn sleep_pds1<L: EmLayout, S: WbState>(
             ctl |= 1 << 1;
         }
 
-        crate::rt::enable_irq(crate::interrupt::typelevel::PDS_WAKEUP::IRQ);
+        unsafe { crate::interrupt::typelevel::PDS_WAKEUP::enable() };
 
         // Rising edge on `pdsStart` (bit 0) arms the PDS state machine, which enters sleep on `wfi`.
         pds.ctl().write_value(ctl);
@@ -440,7 +440,7 @@ pub fn sleep_pds1<L: EmLayout, S: WbState>(
         pds.ctl4().write_value(saved_ctl4);
         pds.ctl5().write_value(saved_ctl5);
         pds.ram1().write_value(saved_ram1);
-        crate::rt::disable_irq(crate::interrupt::typelevel::PDS_WAKEUP::IRQ);
+        crate::interrupt::typelevel::PDS_WAKEUP::disable();
 
         // If `HBN_OUT0` woke PDS1, disable RTC compare (if fired) and clear HBN IRQ.
         if (captured & ExternalWakeup::HBN_OUT0.bits()) != 0 {

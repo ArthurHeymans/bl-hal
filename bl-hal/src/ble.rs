@@ -37,7 +37,7 @@ impl Handler<crate::interrupt::typelevel::DM> for DmInterruptHandler {
     unsafe fn on_interrupt() {
         // Mask CLIC IRQ 61 (keeping `dm_int_cntl1` enabled so `dm_int_stat1` stays readable)
         // until `wait_dm_fifo_until` re-arms it after the task drains `dm_act_fifo_stat`.
-        crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+        crate::interrupt::typelevel::DM::disable();
         DM_WAKER.wake();
     }
 }
@@ -49,16 +49,16 @@ async fn wait_dm_fifo_until(deadline: embassy_time::Instant) {
         return;
     }
     let _irq_guard = embassy_hal_internal::drop::OnDrop::new(|| {
-        crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+        crate::interrupt::typelevel::DM::disable();
     });
     let fifo_fut = core::future::poll_fn(|cx| {
         if (pac::BLE.dm_int_stat1().read() & 0x0000_8000) != 0 {
             return core::task::Poll::Ready(());
         }
         DM_WAKER.register(cx.waker());
-        crate::rt::enable_irq(crate::interrupt::typelevel::DM::IRQ);
+        unsafe { crate::interrupt::typelevel::DM::enable() };
         if (pac::BLE.dm_int_stat1().read() & 0x0000_8000) != 0 {
-            crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+            crate::interrupt::typelevel::DM::disable();
             core::task::Poll::Ready(())
         } else {
             core::task::Poll::Pending
@@ -623,7 +623,7 @@ impl<'d> Ble<'d> {
         // Keep `dm_int_cntl1 = FIFOINT` enabled so `dm_int_stat1` reflects pending events;
         // CLIC IRQ 61 is armed on-demand inside `wait_dm_fifo_until`.
         pac::BLE.dm_int_cntl1().write_value(0x0000_8000);
-        crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+        crate::interrupt::typelevel::DM::disable();
         DM_IRQ_BOUND.store(true, Ordering::Release);
     }
 
@@ -1362,7 +1362,7 @@ impl Drop for Ble<'_> {
     fn drop(&mut self) {
         #[cfg(feature = "embassy")]
         if DM_IRQ_BOUND.swap(false, Ordering::AcqRel) {
-            crate::rt::disable_irq(crate::interrupt::typelevel::DM::IRQ);
+            crate::interrupt::typelevel::DM::disable();
         }
         pac::BLE.ble_cntl().modify(|w| w.set_rwble_en(false));
         pac::BLE.dm_int_cntl1().write_value(0);

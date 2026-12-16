@@ -231,7 +231,7 @@ impl<'d> Audac<'d, Async> {
                 2,
             );
         }
-        crate::rt::enable_irq(AUDIO::IRQ);
+        unsafe { AUDIO::enable() };
         Ok(this)
     }
 
@@ -243,7 +243,7 @@ impl<'d> Audac<'d, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, OutputRoute::GpdacInternal, config)?;
-        crate::rt::enable_irq(AUDIO::IRQ);
+        unsafe { AUDIO::enable() };
         Ok(this)
     }
 
@@ -475,7 +475,7 @@ impl<'d, M: Mode> Audac<'d, M> {
 impl<M: Mode> Drop for Audac<'_, M> {
     fn drop(&mut self) {
         if M::IS_ASYNC {
-            crate::rt::disable_irq(AUDIO::IRQ);
+            AUDIO::disable();
         }
         self.stop();
         pac::AUDAC.audac_0().modify(|w| {

@@ -8,6 +8,7 @@ use critical_section::Mutex;
 use embassy_time_driver::{Driver, TICK_HZ};
 use embassy_time_queue_utils::Queue;
 
+use crate::interrupt::InterruptExt as _;
 use crate::pac;
 
 const MTIME: usize = 0xe000_bff8;
@@ -89,5 +90,5 @@ pub(crate) fn init(xclk_hz: u32) {
     });
     set_compare(u64::MAX);
 
-    crate::rt::enable_irq(pac::Interrupt::MTIME);
+    unsafe { pac::Interrupt::MTIME.enable() };
 }

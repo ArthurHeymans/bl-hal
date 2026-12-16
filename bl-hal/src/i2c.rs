@@ -417,7 +417,7 @@ impl<'d, T: Instance> I2c<'d, T, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let i2c = Self::new_inner(peri, scl, sda, config)?;
-        crate::rt::enable_irq(T::Interrupt::IRQ);
+        unsafe { T::Interrupt::enable() };
         Ok(i2c)
     }
 

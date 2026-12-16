@@ -272,7 +272,7 @@ impl<'d> Dbi<'d, Async> {
                 2,
             );
         }
-        crate::rt::enable_irq(DbiIrq::IRQ);
+        unsafe { DbiIrq::enable() };
         Ok(this)
     }
 
@@ -295,7 +295,7 @@ impl<'d> Dbi<'d, Async> {
                 2,
             );
         }
-        crate::rt::enable_irq(DbiIrq::IRQ);
+        unsafe { DbiIrq::enable() };
         Ok(this)
     }
 
@@ -596,7 +596,7 @@ impl<'d, M: Mode> Dbi<'d, M> {
 impl<M: Mode> Drop for Dbi<'_, M> {
     fn drop(&mut self) {
         if M::IS_ASYNC {
-            crate::rt::disable_irq(DbiIrq::IRQ);
+            DbiIrq::disable();
         }
         pac::DBI.config().modify(|w| w.set_en(false));
         mask_and_clear_dbi_int(false);

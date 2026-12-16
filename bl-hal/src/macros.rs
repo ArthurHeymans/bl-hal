@@ -3,15 +3,70 @@ macro_rules! interrupt_mod {
     ($($irq:ident),* $(,)?) => {
         /// Interrupt definitions and compile-time binding traits.
         pub mod interrupt {
+            pub use $crate::interrupt_ext::{InterruptExt, Priority, Trigger, reset_lines};
             pub use $crate::pac::Interrupt;
 
             /// Type-level interrupt markers and handler binding traits.
             pub mod typelevel {
+                use super::InterruptExt as _;
+
                 trait SealedInterrupt {}
 
+                /// Type-level interrupt, with the [`InterruptExt`](super::InterruptExt)
+                /// operations on [`Self::IRQ`].
                 #[allow(private_bounds)]
                 pub trait Interrupt: SealedInterrupt + Copy + Clone + 'static {
+                    /// The interrupt line.
                     const IRQ: super::Interrupt;
+
+                    /// Enable the interrupt.
+                    ///
+                    /// # Safety
+                    /// See [`InterruptExt::enable`](super::InterruptExt::enable).
+                    #[inline]
+                    unsafe fn enable() {
+                        unsafe { Self::IRQ.enable() }
+                    }
+                    /// Disable the interrupt.
+                    #[inline]
+                    fn disable() {
+                        Self::IRQ.disable()
+                    }
+                    /// Whether the interrupt is enabled.
+                    #[inline]
+                    fn is_enabled() -> bool {
+                        Self::IRQ.is_enabled()
+                    }
+                    /// Whether the interrupt is pending.
+                    #[inline]
+                    fn is_pending() -> bool {
+                        Self::IRQ.is_pending()
+                    }
+                    /// Set the pending bit.
+                    #[inline]
+                    fn pend() {
+                        Self::IRQ.pend()
+                    }
+                    /// Clear the pending bit.
+                    #[inline]
+                    fn unpend() {
+                        Self::IRQ.unpend()
+                    }
+                    /// Current level.
+                    #[inline]
+                    fn get_priority() -> super::Priority {
+                        Self::IRQ.get_priority()
+                    }
+                    /// Set the level.
+                    #[inline]
+                    fn set_priority(priority: super::Priority) {
+                        Self::IRQ.set_priority(priority)
+                    }
+                    /// Set the trigger mode.
+                    #[inline]
+                    fn set_trigger(trigger: super::Trigger) {
+                        Self::IRQ.set_trigger(trigger)
+                    }
                 }
 
                 $(

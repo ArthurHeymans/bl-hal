@@ -28,6 +28,7 @@ pub mod flash;
 pub mod gpio;
 pub mod i2c;
 pub mod i2s;
+mod interrupt_ext;
 pub mod ir;
 pub mod m154;
 pub mod mjpeg;

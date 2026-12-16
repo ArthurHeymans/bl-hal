@@ -9,6 +9,7 @@ use bl_hal::ble_hci::{self, BleHciRunner, HciState};
 use bl_hal::bind_interrupts;
 use bl_hal::efuse::Efuse;
 use bl_hal::interrupt::typelevel::Handler;
+use bl_hal::interrupt::{InterruptExt as _, Priority, Trigger};
 use bl_hal::pac::Interrupt;
 use bl_hal::peripherals;
 use bl_hal::uart::{self, Config as UartConfig, Uart};
@@ -36,7 +37,7 @@ fn ble_irq_ctx() -> *mut () {
 #[unsafe(export_name = "__pender")]
 fn __pender(context: *mut ()) {
     if context == ble_irq_ctx() {
-        bl_hal::rt::pend_irq(Interrupt::CLIC_SOFT_PEND);
+        Interrupt::CLIC_SOFT_PEND.pend();
     } else {
         SIGNAL_THREAD.store(true, Ordering::SeqCst);
     }
@@ -45,7 +46,7 @@ fn __pender(context: *mut ()) {
 struct BleIrqExecutorHandler;
 impl Handler<bl_hal::interrupt::typelevel::CLIC_SOFT_PEND> for BleIrqExecutorHandler {
     unsafe fn on_interrupt() {
-        bl_hal::rt::clear_irq_pending(Interrupt::CLIC_SOFT_PEND);
+        Interrupt::CLIC_SOFT_PEND.unpend();
         let ptr = BLE_IRQ_EXEC_PTR.load(Ordering::Acquire);
         if !ptr.is_null() {
             // Re-enable MIE so higher-priority hardware IRQs (DM, MTIME) preempt this executor.
@@ -130,11 +131,16 @@ async fn trouble_task(p: bl_hal::Peripherals) {
     let hci_state = HCI_STATE.init(HciState::new());
     let (controller, ble_runner) = ble_hci::new_shared(ble, hci_state);
 
-    // Run the real-time BLE Link Layer on a preemptive CLIC software IRQ (priority 0x80)
+    // Run the real-time BLE Link Layer on a preemptive CLIC software IRQ (priority P7)
     // so heavy thread-mode host crypto (e.g. LESC P-256 ECDH) never starves 45 ms BLE events.
     let ble_exec = BLE_IRQ_EXEC.init(raw::Executor::new(ble_irq_ctx()));
     BLE_IRQ_EXEC_PTR.store(ble_exec as *mut raw::Executor, Ordering::Release);
-    bl_hal::rt::enable_sw_irq(Interrupt::CLIC_SOFT_PEND, 0x80);
+    let soft = Interrupt::CLIC_SOFT_PEND;
+    soft.set_trigger(Trigger::RisingEdge);
+    // Below the hardware IRQs (DM, MTIME) at the default P0, so they preempt it.
+    soft.set_priority(Priority::P7);
+    soft.unpend();
+    unsafe { soft.enable() };
     ble_exec
         .spawner()
         .make_send()

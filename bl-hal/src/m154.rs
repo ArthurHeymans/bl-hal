@@ -383,7 +383,7 @@ impl Drop for RxSession<'_, '_> {
 impl<'d> Radio<'d, Blocking> {
     /// Configure M154 in blocking mode (called by [`crate::wb::Wb`] after RF calibration).
     pub(crate) fn new_blocking_from_wb(cal: CalSummary, config: Config, wifi_coex: bool) -> Self {
-        crate::rt::disable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
+        crate::interrupt::typelevel::M154_INT::disable();
         m154_init_hw(config, wifi_coex);
         Self {
             _marker: PhantomData,
@@ -464,7 +464,7 @@ impl<'d> Radio<'d, Async> {
             TX_RESULT.store(0, Ordering::Relaxed);
         });
 
-        crate::rt::enable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
+        unsafe { crate::interrupt::typelevel::M154_INT::enable() };
 
         Self {
             _marker: PhantomData,
@@ -640,7 +640,7 @@ impl<'d, M: Mode> Drop for Radio<'d, M> {
             rx_off();
             pac::M154.int_en().write_value(0);
             pac::M154.int_clr().write_value(0xFFFF_FFFF);
-            crate::rt::disable_irq(crate::interrupt::typelevel::M154_INT::IRQ);
+            crate::interrupt::typelevel::M154_INT::disable();
             // Pulse M154 hardware reset so any in-flight TX/MAC activity is fully quiescent
             // before `M154Reunion::rejoin` returns an idle `Wb`.
             pac::GLB.swrst_cfg0().modify(|w| w.set_m154(true));

@@ -158,8 +158,8 @@ mod e907 {
 
     use xuantie_riscv::register::mexstatus;
 
-    use super::clic::CLIC;
     use super::{Registers, TrapFrame};
+    use crate::interrupt_ext::CLIC;
     /// Stack bytes per trap; RV32 keeps `sp` 16-byte aligned.
     const FRAME: usize = size_of::<TrapFrame>().next_multiple_of(16);
 
@@ -263,18 +263,15 @@ mod e907 {
         }
     }
 
-    /// Initialize the CLIC in non-vectored mode and point `mtvec` at `_start_trap`.
+    /// Reset every CLIC line to the HAL defaults, put the CLIC in non-vectored mode and point
+    /// `mtvec` at `_start_trap`.
     #[riscv_rt::setup_interrupts]
     unsafe fn setup_interrupts() {
+        crate::interrupt_ext::reset_lines();
         let clic = unsafe { &*CLIC };
         let info = clic.info.read();
-        let count = usize::from(info.num_interrupt()).min(clic.interrupts.len());
 
         unsafe {
-            for irq in &clic.interrupts[..count] {
-                irq.int_ie.modify(|v| v.disable());
-                irq.int_ip.modify(|v| v.clear_pending());
-            }
             clic.cfg
                 .modify(|cfg| cfg.set_nlbits(info.clicctlbits()).disable_vector_mode());
             clic.mint_thresh.modify(|v| v.set_mint_thresh(0));
@@ -288,103 +285,3 @@ mod e907 {
         }
     }
 }
-
-/// CLIC line control. These only touch MMIO, so they work with or without the `rt` feature.
-#[cfg(target_arch = "riscv32")]
-mod clic {
-    use core::arch::asm;
-
-    use xuantie_riscv::peripheral::clic::Clic;
-
-    pub(super) const CLIC: *const Clic = core::ptr::without_provenance(0xe080_0000);
-
-    /// Enable a CLIC interrupt line in non-vectored mode.
-    pub fn enable_irq(irq: crate::pac::Interrupt) {
-        let num = irq as usize;
-        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
-        let clic = unsafe { &*CLIC };
-        let entry = &clic.interrupts[num];
-        unsafe {
-            entry
-                .int_attr
-                .modify(|attr| attr.set_trig(0).set_hardware_vector(false));
-            entry.int_ctl.write(u8::MAX);
-            entry.int_ie.modify(|v| v.enable());
-            asm!("fence iorw, iorw", options(nostack));
-        }
-    }
-
-    /// Enable a CLIC interrupt line as edge-triggered software-pendable at `priority`
-    /// (lower than `u8::MAX` so hardware IRQs like `DM` and `MTIME` can preempt it when `MIE=1`).
-    pub fn enable_sw_irq(irq: crate::pac::Interrupt, priority: u8) {
-        let num = irq as usize;
-        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
-        let clic = unsafe { &*CLIC };
-        let entry = &clic.interrupts[num];
-        unsafe {
-            entry.int_ip.modify(|v| v.clear_pending());
-            entry
-                .int_attr
-                .modify(|attr| attr.set_trig(1).set_hardware_vector(false));
-            entry.int_ctl.write(priority);
-            entry.int_ie.modify(|v| v.enable());
-            asm!("fence iorw, iorw", options(nostack));
-        }
-    }
-
-    /// Pend a software-triggered CLIC interrupt line.
-    pub fn pend_irq(irq: crate::pac::Interrupt) {
-        let num = irq as usize;
-        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
-        let clic = unsafe { &*CLIC };
-        unsafe {
-            let ip_ptr = core::ptr::addr_of!(clic.interrupts[num].int_ip) as *mut u8;
-            ip_ptr.write_volatile(1);
-            asm!("fence iorw, iorw", options(nostack));
-        }
-    }
-
-    /// Clear the pending bit on a software-triggered CLIC interrupt line.
-    pub fn clear_irq_pending(irq: crate::pac::Interrupt) {
-        let num = irq as usize;
-        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
-        let clic = unsafe { &*CLIC };
-        unsafe {
-            clic.interrupts[num].int_ip.modify(|v| v.clear_pending());
-            asm!("fence iorw, iorw", options(nostack));
-        }
-    }
-
-    /// Disable a CLIC interrupt line.
-    pub fn disable_irq(irq: crate::pac::Interrupt) {
-        let num = irq as usize;
-        assert!(num < crate::MAX_IRQ, "IRQ number out of range");
-        let clic = unsafe { &*CLIC };
-        let entry = &clic.interrupts[num];
-        unsafe {
-            entry.int_ie.modify(|v| v.disable());
-            asm!("fence iorw, iorw", options(nostack));
-        }
-    }
-}
-
-#[cfg(target_arch = "riscv32")]
-pub use clic::{clear_irq_pending, disable_irq, enable_sw_irq, pend_irq};
-#[cfg(target_arch = "riscv32")]
-pub(crate) use clic::enable_irq;
-
-// Host builds (unit tests) have no CLIC.
-#[cfg(not(target_arch = "riscv32"))]
-pub fn enable_sw_irq(_irq: crate::pac::Interrupt, _priority: u8) {}
-
-#[cfg(not(target_arch = "riscv32"))]
-pub fn pend_irq(_irq: crate::pac::Interrupt) {}
-
-#[cfg(not(target_arch = "riscv32"))]
-pub fn clear_irq_pending(_irq: crate::pac::Interrupt) {}
-
-#[cfg(not(target_arch = "riscv32"))]
-pub(crate) fn enable_irq(_irq: crate::pac::Interrupt) {}
-
-#[cfg(not(target_arch = "riscv32"))]
-pub fn disable_irq(_irq: crate::pac::Interrupt) {}

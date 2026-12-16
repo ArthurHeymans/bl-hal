@@ -291,7 +291,7 @@ impl HardwareTimer<'_, 0> {
         }
         let _guard = Guard;
         CH0_FIRED.store(false, Ordering::Release);
-        crate::rt::enable_irq(TIMER0_CH0::IRQ);
+        unsafe { TIMER0_CH0::enable() };
         critical_section::with(|_| {
             let target = regs.tcr0().read().wrapping_add(ticks);
             regs.ticr0().write(|w| w.set_m0(true));
@@ -331,7 +331,7 @@ impl HardwareTimer<'_, 1> {
         }
         let _guard = Guard;
         CH1_FIRED.store(false, Ordering::Release);
-        crate::rt::enable_irq(TIMER0_CH1::IRQ);
+        unsafe { TIMER0_CH1::enable() };
         critical_section::with(|_| {
             let target = regs.tcr1().read().wrapping_add(ticks);
             regs.ticr1().write(|w| w.set_m0(true));
@@ -431,7 +431,7 @@ impl<'d, S: WdtInactive> Watchdog<'d, S> {
             Self::unlock();
             pac::TIMER0.wicr().write(|w| w.set_wiclr(true));
             WDT_FIRED.store(false, Ordering::Release);
-            crate::rt::enable_irq(TIMER0_WDT::IRQ);
+            unsafe { TIMER0_WDT::enable() };
         });
         Watchdog {
             _marker: PhantomData,
@@ -474,7 +474,7 @@ impl<'d, S: WdtRunning> Watchdog<'d, S> {
         critical_section::with(|_| {
             Self::unlock();
             pac::TIMER0.wmer().modify(|w| w.set_we(false));
-            crate::rt::disable_irq(TIMER0_WDT::IRQ);
+            TIMER0_WDT::disable();
         });
         Watchdog {
             _marker: PhantomData,
