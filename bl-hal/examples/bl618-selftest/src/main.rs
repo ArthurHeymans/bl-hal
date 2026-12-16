@@ -639,7 +639,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         line.clear();
         let _ = writeln!(
             line,
-            "[1l] M154 OpenThread Radio ch25 (vco={:02x}..{:02x} ed={}dBm ack={}({}dBm) rx={}({}dBm)): {}\r",
+            "[1o] M154 OpenThread Radio ch25 (vco={:02x}..{:02x} ed={}dBm ack={}({}dBm) rx={}({}dBm)): {}\r",
             cal.vco_freq_lo,
             cal.vco_freq_hi,
             ed_rssi,
