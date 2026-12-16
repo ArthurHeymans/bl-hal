@@ -19,7 +19,7 @@
 //!
 //! `__pre_init` clears `mstatus.MIE` (riscv-rt only clears `mie`, which the CLIC ignores) and
 //! zeroes `__swram_bss..__ewram_bss`, the `.wram_bss` section of the `memory-x` layout. A
-//! custom layout must define both symbols, 4-byte aligned, or neither.
+//! custom layout must define both symbols: 4-byte aligned around its `.wram_bss`, or both 0.
 //!
 //! The trap entry saves integer registers only, so `build.rs` rejects targets with the F or D
 //! extension (riscv-rt would enable the FPU and ISRs could clobber FP state).
@@ -79,7 +79,7 @@ impl TrapFrame {
 ///
 /// ```ignore
 /// fn on_exception(frame: &mut bl_hal::rt::TrapFrame) {
-///     if frame.mcause().code() == 11 {
+///     if frame.mcause().exception() == Some(riscv::interrupt::Exception::MachineEnvCall) {
 ///         frame.mepc += 4; // step over `ecall`
 ///         return;
 ///     }
@@ -118,6 +118,14 @@ impl Mcause {
     pub const fn code(self) -> usize {
         self.0 & 0xfff
     }
+    /// Standard RISC-V exception, or `None` for interrupts and non-standard codes.
+    pub fn exception(self) -> Option<riscv::interrupt::Exception> {
+        use riscv::ExceptionNumber as _;
+        if self.is_interrupt() {
+            return None;
+        }
+        riscv::interrupt::Exception::from_number(self.code()).ok()
+    }
     /// Interrupt level before the trap (`MPIL`).
     pub const fn previous_level(self) -> u8 {
         (self.0 >> 16) as u8
@@ -148,23 +156,19 @@ mod e907 {
     use core::arch::{asm, global_asm};
     use core::mem::{offset_of, size_of};
 
-    use xuantie_riscv::peripheral::clic::Clic;
     use xuantie_riscv::register::mexstatus;
 
+    use super::clic::CLIC;
     use super::{Registers, TrapFrame};
-
-    const CLIC: *const Clic = core::ptr::without_provenance(0xe080_0000);
     /// Stack bytes per trap; RV32 keeps `sp` 16-byte aligned.
     const FRAME: usize = size_of::<TrapFrame>().next_multiple_of(16);
 
     // Runs before riscv-rt initializes RAM: no stack use, keep s0-s2 (riscv-rt's saved a0-a2).
-    // The `.wram_bss` bounds are weak: a layout without them resolves both to 0, and a start
-    // of 0 skips the loop rather than zeroing from address 0.
+    // Every layout must define `__swram_bss` and `__ewram_bss` (both 0 if it has no
+    // `.wram_bss`), so a custom layout cannot skip the zeroing silently. A start of 0 skips it.
     global_asm!(
         ".section .init.pre_init, \"ax\"",
         ".global __pre_init",
-        ".weak __swram_bss",
-        ".weak __ewram_bss",
         "__pre_init:",
         "    csrci mstatus, 8",
         "    lui t0, %hi(__swram_bss)",
@@ -212,6 +216,18 @@ mod e907 {
         };
     }
     trap_entry!(ra, t0, t1, t2, t3, t4, t5, t6, a0, a1, a2, a3, a4, a5, a6, a7);
+
+    // `Registers` mirrors `riscv_rt::TrapFrame` so frames are interchangeable.
+    macro_rules! same_layout {
+        ($($reg:ident),+) => {
+            const _: () = {
+                assert!(size_of::<Registers>() == size_of::<riscv_rt::TrapFrame>());
+                $(assert!(offset_of!(Registers, $reg) == offset_of!(riscv_rt::TrapFrame, $reg));)+
+                assert!(offset_of!(TrapFrame, regs) == 0);
+            };
+        };
+    }
+    same_layout!(ra, t0, t1, t2, t3, t4, t5, t6, a0, a1, a2, a3, a4, a5, a6, a7);
 
     unsafe extern "C" {
         fn _start_trap();
@@ -271,6 +287,16 @@ mod e907 {
             asm!("fence iorw, iorw", options(nostack));
         }
     }
+}
+
+/// CLIC line control. These only touch MMIO, so they work with or without the `rt` feature.
+#[cfg(target_arch = "riscv32")]
+mod clic {
+    use core::arch::asm;
+
+    use xuantie_riscv::peripheral::clic::Clic;
+
+    pub(super) const CLIC: *const Clic = core::ptr::without_provenance(0xe080_0000);
 
     /// Enable a CLIC interrupt line in non-vectored mode.
     pub fn enable_irq(irq: crate::pac::Interrupt) {
@@ -342,24 +368,23 @@ mod e907 {
     }
 }
 
-#[cfg(all(feature = "rt", target_arch = "riscv32"))]
-pub use e907::{clear_irq_pending, enable_sw_irq, pend_irq};
-#[cfg(all(feature = "rt", target_arch = "riscv32"))]
-pub use e907::disable_irq;
-#[cfg(all(feature = "rt", target_arch = "riscv32"))]
-pub(crate) use e907::enable_irq;
+#[cfg(target_arch = "riscv32")]
+pub use clic::{clear_irq_pending, disable_irq, enable_sw_irq, pend_irq};
+#[cfg(target_arch = "riscv32")]
+pub(crate) use clic::enable_irq;
 
-#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+// Host builds (unit tests) have no CLIC.
+#[cfg(not(target_arch = "riscv32"))]
 pub fn enable_sw_irq(_irq: crate::pac::Interrupt, _priority: u8) {}
 
-#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+#[cfg(not(target_arch = "riscv32"))]
 pub fn pend_irq(_irq: crate::pac::Interrupt) {}
 
-#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+#[cfg(not(target_arch = "riscv32"))]
 pub fn clear_irq_pending(_irq: crate::pac::Interrupt) {}
 
-#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) fn enable_irq(_irq: crate::pac::Interrupt) {}
 
-#[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
+#[cfg(not(target_arch = "riscv32"))]
 pub fn disable_irq(_irq: crate::pac::Interrupt) {}

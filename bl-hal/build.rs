@@ -484,7 +484,7 @@ fn main() {
 
     let generated = quote! {
         pub const XTAL_HZ: u32 = #xtal_hz;
-        #[cfg(all(feature = "rt", target_arch = "riscv32"))]
+        #[cfg(target_arch = "riscv32")]
         pub(crate) const MAX_IRQ: usize = #max_irq_num;
 
         crate::peripherals_definition!(#(#singleton_idents),*);

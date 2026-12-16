@@ -19,6 +19,10 @@ REGION_ALIAS("REGION_STACK", BOOT_RAM);
 __bl_stage_start = 0x62fc0400;
 __bl_stage_end = ORIGIN(BOOT_RAM);
 
+/* No .wram_bss in this layout; bl-hal requires the bounds anyway. */
+__swram_bss = 0;
+__ewram_bss = 0;
+
 /* riscv-rt uses the rest of BOOT_RAM; fail the link below 16 KiB of stack. */
 _hart_stack_size = 16K;
 
