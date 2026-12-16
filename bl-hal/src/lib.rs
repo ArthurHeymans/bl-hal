@@ -48,6 +48,7 @@ pub mod uart;
 pub mod usb;
 pub mod wb;
 pub mod wifi;
+pub mod wram;
 mod wifi_agcmem;
 #[cfg(feature = "wifi-net")]
 mod wifi_wpa2;
