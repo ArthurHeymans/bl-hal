@@ -17,7 +17,9 @@
 //! `#[riscv_rt::core_interrupt]` handlers are not dispatched; bind peripheral interrupts with
 //! [`crate::bind_interrupts!`].
 //!
-//! `__pre_init` clears `mstatus.MIE`; riscv-rt only clears `mie`, which the CLIC ignores.
+//! `__pre_init` clears `mstatus.MIE` (riscv-rt only clears `mie`, which the CLIC ignores) and
+//! zeroes `__swram_bss..__ewram_bss`, the `.wram_bss` section of the `memory-x` layout. A
+//! custom layout must define both symbols, 4-byte aligned, or neither.
 //!
 //! The trap entry saves integer registers only, so `build.rs` rejects targets with the F or D
 //! extension (riscv-rt would enable the FPU and ISRs could clobber FP state).
@@ -156,12 +158,25 @@ mod e907 {
     const FRAME: usize = size_of::<TrapFrame>().next_multiple_of(16);
 
     // Runs before riscv-rt initializes RAM: no stack use, keep s0-s2 (riscv-rt's saved a0-a2).
+    // The `.wram_bss` bounds are weak: a layout without them resolves both to 0, and a start
+    // of 0 skips the loop rather than zeroing from address 0.
     global_asm!(
         ".section .init.pre_init, \"ax\"",
         ".global __pre_init",
+        ".weak __swram_bss",
+        ".weak __ewram_bss",
         "__pre_init:",
         "    csrci mstatus, 8",
-        "    ret",
+        "    lui t0, %hi(__swram_bss)",
+        "    addi t0, t0, %lo(__swram_bss)",
+        "    beqz t0, 2f",
+        "    lui t1, %hi(__ewram_bss)",
+        "    addi t1, t1, %lo(__ewram_bss)",
+        "1:  bgeu t0, t1, 2f",
+        "    sw zero, 0(t0)",
+        "    addi t0, t0, 4",
+        "    j 1b",
+        "2:  ret",
     );
 
     macro_rules! trap_entry {

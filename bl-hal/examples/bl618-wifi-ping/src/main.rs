@@ -608,8 +608,8 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
     #[cfg(feature = "ht")]
     {
         use bl_hal::wifi::RxStorage;
-        // SAFETY: wifi-bss.x inserts this storage after .bss, so riscv-rt zeros it at startup.
-        #[unsafe(link_section = ".wifi_bss")]
+        // SAFETY: bl-hal zeroes `.wram_bss` at reset, like `.bss`.
+        #[unsafe(link_section = ".wram_bss")]
         static WINDOW: static_cell::ConstStaticCell<RxStorage> =
             static_cell::ConstStaticCell::new(RxStorage::new());
         wifi = wifi.with_rx_window(WINDOW.take());

@@ -33,8 +33,9 @@ fn reject_fpu_targets() {
 }
 
 /// With `memory-x`, write `memory.x` for the selected chip. With `rt` it also carries
-/// the riscv-rt RAM-load layout: everything in OCRAM, `.wifi_ram` in WRAM, a 16 KiB
-/// minimum stack, and no unwind tables.
+/// the riscv-rt RAM-load layout: everything in OCRAM, a 16 KiB minimum stack, no unwind
+/// tables, and two WRAM sections: `.wram_bss` (zeroed by `rt.rs`'s `__pre_init`) and
+/// `.wifi_ram` (Wi-Fi DMA buffers, checked against the WRAM partition at runtime).
 fn emit_memory_x(out_dir: &std::path::Path) {
     if env::var_os("CARGO_FEATURE_MEMORY_X").is_none() {
         return;
@@ -61,10 +62,18 @@ SECTIONS {
     /DISCARD/ : { *(.eh_frame .eh_frame.*) }
 } INSERT AFTER .uninit;
 SECTIONS {
+    .wram_bss (NOLOAD) : ALIGN(32) {
+        __swram_bss = .;
+        *(.wram_bss .wram_bss.*)
+        . = ALIGN(32);
+        __ewram_bss = .;
+    } > WRAM
     .wifi_ram (NOLOAD) : ALIGN(32) {
         *(.wifi_ram .wifi_ram.*)
     } > WRAM
 } INSERT AFTER .uninit;
+/* __pre_init zeroes .wram_bss at reset; 96 KiB is what the CPU keeps under every EM_SEL setting (EM_64K at most). */
+ASSERT(__ewram_bss <= ORIGIN(WRAM) + 96K, \".wram_bss exceeds the 96 KiB boot-time WRAM partition\");
 ";
     }
     fs::write(out_dir.join("memory.x"), x).unwrap();
