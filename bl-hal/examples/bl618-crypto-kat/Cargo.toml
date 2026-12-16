@@ -13,6 +13,7 @@ embassy-time = "0.5"
 embedded-io-async = "0.7"
 heapless = "0.9"
 panic-halt = "1.0"
+riscv-rt = "0.18"
 static_cell = "2.1"
 
 # RustCrypto reference implementations for on-device KAT verification

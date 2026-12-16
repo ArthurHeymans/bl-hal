@@ -8,5 +8,6 @@ license.workspace = true
 [features]
 default = []
 memory-x = []
+rt = []
 bl616 = []
 bl618 = []

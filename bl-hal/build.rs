@@ -9,8 +9,81 @@ use bl_metadata::{
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
+/// riscv-rt enables the FPU when the target or `-C target-feature` has F/D, but
+/// `rt.rs` saves integer registers only. rustc does not report `target_feature = "f"`
+/// for riscv32imafc, so decide from the same inputs riscv-rt uses.
+fn reject_fpu_targets() {
+    if env::var_os("CARGO_FEATURE_RT").is_none() {
+        return;
+    }
+    let target = env::var("TARGET").unwrap();
+    let Some(isa) = target.strip_prefix("riscv32").and_then(|t| t.split('-').next()) else {
+        return;
+    };
+    let rustflags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let fpu_flag = rustflags
+        .split(['\x1f', ',', '='])
+        .any(|f| f == "+f" || f == "+d");
+    if isa.contains(['f', 'd', 'g']) || fpu_flag {
+        panic!(
+            "bl-hal `rt`: the trap entry does not save FP registers; \
+             build for riscv32imac-unknown-none-elf (target {target})"
+        );
+    }
+}
+
+/// With `memory-x`, write `memory.x` for the selected chip. With `rt` it also carries
+/// the riscv-rt RAM-load layout: everything in OCRAM, a 16 KiB minimum stack, no unwind
+/// tables, and two WRAM sections: `.wram_bss` (zeroed by `rt.rs`'s `__pre_init`) and
+/// `.wifi_ram` (Wi-Fi DMA buffers, checked against the WRAM partition at runtime).
+fn emit_memory_x(out_dir: &std::path::Path) {
+    if env::var_os("CARGO_FEATURE_MEMORY_X").is_none() {
+        return;
+    }
+    let mut x = String::from("MEMORY {\n");
+    for r in METADATA.memory {
+        let attrs = match r.kind {
+            bl_metadata::MemoryKind::Ram => "rwx",
+            bl_metadata::MemoryKind::Flash => "rx",
+        };
+        x += &format!(
+            "    {} ({attrs}) : ORIGIN = {:#010x}, LENGTH = {:#x}\n",
+            r.name, r.address, r.size
+        );
+    }
+    x += "}\n";
+    if env::var_os("CARGO_FEATURE_RT").is_some() {
+        for alias in ["TEXT", "RODATA", "DATA", "BSS", "HEAP", "STACK"] {
+            x += &format!("REGION_ALIAS(\"REGION_{alias}\", OCRAM);\n");
+        }
+        x += "\
+_hart_stack_size = 16K;
+SECTIONS {
+    /DISCARD/ : { *(.eh_frame .eh_frame.*) }
+} INSERT AFTER .uninit;
+SECTIONS {
+    .wram_bss (NOLOAD) : ALIGN(32) {
+        __swram_bss = .;
+        *(.wram_bss .wram_bss.*)
+        . = ALIGN(32);
+        __ewram_bss = .;
+    } > WRAM
+    .wifi_ram (NOLOAD) : ALIGN(32) {
+        *(.wifi_ram .wifi_ram.*)
+    } > WRAM
+} INSERT AFTER .uninit;
+/* __pre_init zeroes .wram_bss at reset; 96 KiB is what the CPU keeps under every EM_SEL setting (EM_64K at most). */
+ASSERT(__ewram_bss <= ORIGIN(WRAM) + 96K, \".wram_bss exceeds the 96 KiB boot-time WRAM partition\");
+";
+    }
+    fs::write(out_dir.join("memory.x"), x).unwrap();
+    println!("cargo:rustc-link-search={}", out_dir.display());
+}
+
 fn main() {
+    reject_fpu_targets();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    emit_memory_x(&out_dir);
 
     let chip_features: Vec<String> = env::vars()
         .filter_map(|(k, _)| {
@@ -403,7 +476,7 @@ fn main() {
             extern_fns.push(quote! { fn #ident(); });
             table_entries.push(quote! { #ident });
         } else {
-            table_entries.push(quote! { bl_unexpected_trap });
+            table_entries.push(quote! { DefaultHandler });
         }
     }
 
@@ -411,7 +484,7 @@ fn main() {
 
     let generated = quote! {
         pub const XTAL_HZ: u32 = #xtal_hz;
-        #[cfg(all(feature = "rt", target_arch = "riscv32"))]
+        #[cfg(target_arch = "riscv32")]
         pub(crate) const MAX_IRQ: usize = #max_irq_num;
 
         crate::peripherals_definition!(#(#singleton_idents),*);
@@ -426,7 +499,7 @@ fn main() {
         #[cfg(all(feature = "rt", target_arch = "riscv32"))]
         mod irq_table {
             unsafe extern "C" {
-                fn bl_unexpected_trap();
+                fn DefaultHandler();
                 #(#extern_fns)*
             }
             pub(crate) static IRQ_TABLE: [unsafe extern "C" fn(); #max_irq_num] = [

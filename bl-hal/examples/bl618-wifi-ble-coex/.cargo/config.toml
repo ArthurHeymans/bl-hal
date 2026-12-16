@@ -2,4 +2,5 @@
 target = "riscv32imac-unknown-none-elf"
 
 [target.riscv32imac-unknown-none-elf]
-rustflags = ["-C", "link-arg=-Tram.ld"]
+runner = "../../../tools/bl-usb-load/target/release/bl-usb-load load"
+rustflags = ["-C", "link-arg=-Tlink.x", "-C", "link-arg=-Twifi-em32k.x"]

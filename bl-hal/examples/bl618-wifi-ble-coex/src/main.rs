@@ -272,7 +272,7 @@ async fn coex_task(
     let _ = join3(host_loop, gatt_loop, wifi_loop).await;
 }
 
-#[unsafe(no_mangle)]
+#[riscv_rt::entry]
 fn main() -> ! {
     let p = bl_hal::init(bl_hal::Config::default());
 

@@ -28,6 +28,7 @@ embedded-io-async = "0.7"
 heapless = "0.9"
 panic-halt = "1.0"
 riscv = { version = "0.16", optional = true }
+riscv-rt = "0.18"
 static_cell = "2.1"
 
 [profile.release]

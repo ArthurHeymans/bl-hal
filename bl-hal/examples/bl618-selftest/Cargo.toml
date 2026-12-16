@@ -19,6 +19,7 @@ heapless = "0.9"
 ieee802154 = { version = "0.6", default-features = false }
 openthread-driver = "0.1"
 panic-halt = "1.0"
+riscv-rt = "0.18"
 static_cell = "2.1"
 
 [profile.release]

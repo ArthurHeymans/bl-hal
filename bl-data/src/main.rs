@@ -363,7 +363,8 @@ fn generate_metapac(chips: &[ResolvedChip], data_dir: &Path, out_dir: &Path) {
          license.workspace = true\n\n\
          [features]\n\
          default = []\n\
-         memory-x = []\n",
+         memory-x = []\n\
+         rt = []\n",
     );
     for chip in chips {
         writeln!(cargo, "{} = []", chip.feature).unwrap();
@@ -377,19 +378,26 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    if env::var_os("CARGO_FEATURE_MEMORY_X").is_none() {
+    let mut files = Vec::new();
+    if env::var_os("CARGO_FEATURE_MEMORY_X").is_some() {
+        files.push("memory.x");
+    }
+    if env::var_os("CARGO_FEATURE_RT").is_some() {
+        files.push("device.x");
+    }
+    if files.is_empty() {
         return;
     }
 
     let chip = env::vars()
         .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_BL").map(|s| format!("bl{}", s.to_ascii_lowercase())))
         .next()
-        .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x");
+        .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x or rt");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let chip_dir = manifest_dir.join("src/chips").join(&chip);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    for file in ["memory.x", "device.x"] {
+    for file in files {
         let src = chip_dir.join(file);
         fs::copy(&src, out_dir.join(file)).unwrap_or_else(|e| panic!("copy {file}: {e}"));
         println!("cargo:rerun-if-changed={}", src.display());
@@ -536,7 +544,7 @@ fn main() {
         for irq in &chip.interrupts {
             writeln!(
                 dev_x,
-                "PROVIDE(__bl_irq_{} = bl_unexpected_trap);",
+                "PROVIDE(__bl_irq_{} = DefaultHandler);",
                 irq.name
             )
             .unwrap();

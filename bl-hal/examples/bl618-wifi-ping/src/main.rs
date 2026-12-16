@@ -495,8 +495,8 @@ fn softap_arp_or_icmp(
     None
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn main() -> ! {
+#[riscv_rt::entry]
+fn main() -> ! {
     // The RAM loader invalidates both caches before jumping. Enable them after
     // BSS initialization, before any DMA. Wi-Fi and SEC_ENG use uncached
     // aliases of separate, cache-line-aligned buffers.
@@ -608,11 +608,11 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
     #[cfg(feature = "ht")]
     {
         use bl_hal::wifi::RxStorage;
-        // SAFETY: ram.ld includes this zero-initialized storage in sbss..ebss.
-        #[unsafe(link_section = ".wifi_bss")]
-        static WINDOW: static_cell::ConstStaticCell<RxStorage> =
-            static_cell::ConstStaticCell::new(RxStorage::new());
-        wifi = wifi.with_rx_window(WINDOW.take());
+        // `.wram_bss` is zeroed at reset, which is a valid empty `StaticCell` but not a valid
+        // `RxStorage` (its empty slots are not all-zero), so initialize the storage here.
+        #[unsafe(link_section = ".wram_bss")]
+        static WINDOW: static_cell::StaticCell<RxStorage> = static_cell::StaticCell::new();
+        wifi = wifi.with_rx_window(WINDOW.init(RxStorage::new()));
     }
     #[cfg(feature = "amsdu")]
     {

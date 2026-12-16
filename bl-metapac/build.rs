@@ -4,19 +4,26 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    if env::var_os("CARGO_FEATURE_MEMORY_X").is_none() {
+    let mut files = Vec::new();
+    if env::var_os("CARGO_FEATURE_MEMORY_X").is_some() {
+        files.push("memory.x");
+    }
+    if env::var_os("CARGO_FEATURE_RT").is_some() {
+        files.push("device.x");
+    }
+    if files.is_empty() {
         return;
     }
 
     let chip = env::vars()
         .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_BL").map(|s| format!("bl{}", s.to_ascii_lowercase())))
         .next()
-        .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x");
+        .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x or rt");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let chip_dir = manifest_dir.join("src/chips").join(&chip);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    for file in ["memory.x", "device.x"] {
+    for file in files {
         let src = chip_dir.join(file);
         fs::copy(&src, out_dir.join(file)).unwrap_or_else(|e| panic!("copy {file}: {e}"));
         println!("cargo:rerun-if-changed={}", src.display());
