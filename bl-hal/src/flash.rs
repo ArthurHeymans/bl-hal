@@ -74,6 +74,9 @@ pub struct Flash<'d> {
 impl<'d> Flash<'d> {
     /// Sector erase granularity (4 KiB).
     pub const ERASE_SIZE: usize = 4096;
+    /// Bytes per ROM read/write call. Each call runs in a critical section, so this bounds how
+    /// long interrupts stay masked, like the per-sector erase.
+    const CS_CHUNK: usize = 4096;
 
     /// Initialize and identify the onboard SPI NOR flash (for RAM-resident firmware).
     pub fn new(peri: Peri<'d, FLASH>) -> Result<Self, Error> {
@@ -149,22 +152,24 @@ impl ReadNorFlash for Flash<'_> {
             return Ok(());
         }
         type FnRead = unsafe extern "C" fn(*mut u8, u32, *mut u8, u32, u8, u8) -> i32;
-        let rc = critical_section::with(|_| unsafe {
-            let f: FnRead = rom_fn(ROM_API_XIP_SFLASH_READ_NEED_LOCK);
-            f(
-                self.cfg.as_mut_ptr(),
-                offset,
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                0,
-                0,
-            )
-        });
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::RomError)
+        for (i, chunk) in bytes.chunks_mut(Self::CS_CHUNK).enumerate() {
+            let addr = offset + (i * Self::CS_CHUNK) as u32;
+            let rc = critical_section::with(|_| unsafe {
+                let f: FnRead = rom_fn(ROM_API_XIP_SFLASH_READ_NEED_LOCK);
+                f(
+                    self.cfg.as_mut_ptr(),
+                    addr,
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    0,
+                    0,
+                )
+            });
+            if rc != 0 {
+                return Err(Error::RomError);
+            }
         }
+        Ok(())
     }
 
     fn capacity(&self) -> usize {
@@ -214,21 +219,23 @@ impl NorFlash for Flash<'_> {
             return Ok(());
         }
         type FnWrite = unsafe extern "C" fn(*mut u8, u32, *const u8, u32, u8, u8) -> i32;
-        let rc = critical_section::with(|_| unsafe {
-            let f: FnWrite = rom_fn(ROM_API_XIP_SFLASH_WRITE_NEED_LOCK);
-            f(
-                self.cfg.as_mut_ptr(),
-                offset,
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                0,
-                0,
-            )
-        });
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::RomError)
+        for (i, chunk) in bytes.chunks(Self::CS_CHUNK).enumerate() {
+            let addr = offset + (i * Self::CS_CHUNK) as u32;
+            let rc = critical_section::with(|_| unsafe {
+                let f: FnWrite = rom_fn(ROM_API_XIP_SFLASH_WRITE_NEED_LOCK);
+                f(
+                    self.cfg.as_mut_ptr(),
+                    addr,
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    0,
+                    0,
+                )
+            });
+            if rc != 0 {
+                return Err(Error::RomError);
+            }
         }
+        Ok(())
     }
 }
