@@ -15,6 +15,10 @@ REGION_ALIAS("REGION_BSS", BOOT_RAM);
 REGION_ALIAS("REGION_HEAP", BOOT_RAM);
 REGION_ALIAS("REGION_STACK", BOOT_RAM);
 
+/* Upload staging window: app OCRAM below this image. */
+__bl_stage_start = 0x62fc0400;
+__bl_stage_end = ORIGIN(BOOT_RAM);
+
 /* riscv-rt uses the rest of BOOT_RAM; fail the link below 16 KiB of stack. */
 _hart_stack_size = 16K;
 

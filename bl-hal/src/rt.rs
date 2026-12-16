@@ -345,7 +345,9 @@ mod e907 {
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
 pub use e907::{clear_irq_pending, enable_sw_irq, pend_irq};
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
-pub(crate) use e907::{disable_irq, enable_irq};
+pub use e907::disable_irq;
+#[cfg(all(feature = "rt", target_arch = "riscv32"))]
+pub(crate) use e907::enable_irq;
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
 pub fn enable_sw_irq(_irq: crate::pac::Interrupt, _priority: u8) {}
@@ -360,4 +362,4 @@ pub fn clear_irq_pending(_irq: crate::pac::Interrupt) {}
 pub(crate) fn enable_irq(_irq: crate::pac::Interrupt) {}
 
 #[cfg(not(all(feature = "rt", target_arch = "riscv32")))]
-pub(crate) fn disable_irq(_irq: crate::pac::Interrupt) {}
+pub fn disable_irq(_irq: crate::pac::Interrupt) {}

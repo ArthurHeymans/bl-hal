@@ -14,9 +14,6 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config as UsbConfig};
 use static_cell::StaticCell;
 
-const RAM_STAGE_BASE: u32 = 0x62fc_0400;
-const RAM_XIP_LIMIT: u32 = 0x6300_0000;
-const RAM_BOOT_LIMIT: u32 = 0x62fe_8000;
 
 const MAGIC_REQ: [u8; 4] = *b"BLBT";
 const MAGIC_OK: [u8; 4] = *b"BLOK";
@@ -74,7 +71,7 @@ bind_interrupts!(struct Irqs {
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
-/// Address this image executes from (XIP flash or one of the RAM layouts).
+/// Address this image executes from (XIP flash or the RAM-bootstrap layout).
 fn code_addr() -> u32 {
     code_addr as *const () as usize as u32
 }
@@ -84,24 +81,18 @@ fn running_from_xip() -> bool {
     code_addr() >= 0xA000_0000
 }
 
-#[inline]
-fn ram_stage_base() -> u32 {
-    let pc = code_addr();
-    if (RAM_STAGE_BASE..0x62fd_0000).contains(&pc) {
-        0x62fd_0000
-    } else {
-        RAM_STAGE_BASE
-    }
+unsafe extern "C" {
+    // Upload staging window, defined by the layout script (flash.x or ram-bootstrap.x).
+    static __bl_stage_start: u8;
+    static __bl_stage_end: u8;
 }
 
-#[inline]
+fn ram_stage_base() -> u32 {
+    (&raw const __bl_stage_start) as usize as u32
+}
+
 fn ram_stage_limit() -> u32 {
-    let pc = code_addr();
-    if pc >= 0xA000_0000 || (RAM_STAGE_BASE..0x62fd_0000).contains(&pc) {
-        RAM_XIP_LIMIT
-    } else {
-        RAM_BOOT_LIMIT
-    }
+    (&raw const __bl_stage_end) as usize as u32
 }
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
@@ -262,14 +253,11 @@ fn disconnect_usb_and_quiesce() {
         w.set_pu_usb20_psw(false);
         w.set_ponrst(false);
     });
-    // Disable MTIME (IRQ 7) and USB (IRQ 37) and clear pending bits in CLIC.
-    for irq in [7usize, 37usize] {
-        unsafe {
-            let clic_ip = (0xe080_0000usize + 0x1000 + irq * 4) as *mut u8;
-            let clic_ie = (0xe080_0000usize + 0x1000 + irq * 4 + 1) as *mut u8;
-            clic_ie.write_volatile(0);
-            clic_ip.write_volatile(0);
-        }
+    // Mask MTIME and USB in the CLIC and clear their CLIC pending bits; the loaded image
+    // reinitializes both peripherals before unmasking them.
+    for irq in [pac::Interrupt::MTIME, pac::Interrupt::USB] {
+        bl_hal::rt::disable_irq(irq);
+        bl_hal::rt::clear_irq_pending(irq);
     }
 }
 
