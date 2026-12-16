@@ -1,10 +1,13 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
 use core::fmt::Write as _;
 
+#[cfg(feature = "ram-bootstrap")]
+use bl_hal::Peri;
 use bl_hal::bind_interrupts;
+#[cfg(feature = "ram-bootstrap")]
+use bl_hal::flash::Flash;
 use bl_hal::interrupt::InterruptExt as _;
 use bl_hal::pac;
 use bl_hal::usb::{self, Driver};
@@ -13,8 +16,9 @@ use embassy_futures::join::join;
 use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config as UsbConfig};
+#[cfg(feature = "ram-bootstrap")]
+use embedded_storage::nor_flash::{NorFlash as _, ReadNorFlash as _};
 use static_cell::StaticCell;
-
 
 const MAGIC_REQ: [u8; 4] = *b"BLBT";
 const MAGIC_OK: [u8; 4] = *b"BLOK";
@@ -25,27 +29,28 @@ const CMD_LOAD_RAM: u32 = 2;
 const CMD_FLASH: u32 = 3;
 const CMD_REBOOT: u32 = 4;
 
-const ERR_BAD_CMD: u32 = 1;
-const ERR_BAD_RANGE: u32 = 2;
-const ERR_CRC_MISMATCH: u32 = 3;
-const ERR_FLASH_IDENT: u32 = 4;
-const ERR_FLASH_ERASE: u32 = 5;
-const ERR_FLASH_WRITE: u32 = 6;
-const ERR_FLASH_READ: u32 = 7;
-const ERR_FLASH_VERIFY: u32 = 8;
-const ERR_XIP_MODE: u32 = 9;
+// Reply error codes shared with tools/bl-usb-load. The XIP image and the RAM bootstrap
+// each send a subset.
+#[allow(dead_code)]
+mod err {
+    pub const ERR_BAD_CMD: u32 = 1;
+    pub const ERR_BAD_RANGE: u32 = 2;
+    pub const ERR_CRC_MISMATCH: u32 = 3;
+    pub const ERR_FLASH_IDENT: u32 = 4;
+    pub const ERR_FLASH_ERASE: u32 = 5;
+    pub const ERR_FLASH_WRITE: u32 = 6;
+    pub const ERR_FLASH_READ: u32 = 7;
+    pub const ERR_FLASH_VERIFY: u32 = 8;
+    pub const ERR_XIP_MODE: u32 = 9;
+}
+use err::*;
 
 const ROM_APITABLE: *const usize = 0x9001_5800 as *const usize;
-const ROM_API_AON_POWER_ON_SFREG: usize = 12;
 const ROM_API_GLB_SW_POR_RESET: usize = 118;
-const ROM_API_GLB_SET_SF_CLK: usize = 152;
-const ROM_API_SF_CFG_INIT_FLASH_GPIO: usize = 323;
-const ROM_API_SF_CFG_FLASH_IDENTIFY: usize = 325;
-const ROM_API_SFLASH_GET_JEDEC_ID: usize = 395;
-const ROM_API_SFLASH_INIT: usize = 398;
-const ROM_API_XIP_SFLASH_ERASE_NEED_LOCK: usize = 440;
-const ROM_API_XIP_SFLASH_READ_NEED_LOCK: usize = 444;
-const ROM_API_XIP_SFLASH_WRITE_NEED_LOCK: usize = 448;
+
+/// Layout chosen at build time (see build.rs): XIP from flash, or the one-time RAM bootstrap
+/// that can program flash.
+const RUNS_FROM_XIP: bool = !cfg!(feature = "ram-bootstrap");
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -71,16 +76,6 @@ bind_interrupts!(struct Irqs {
 });
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
-
-/// Address this image executes from (XIP flash or the RAM-bootstrap layout).
-fn code_addr() -> u32 {
-    code_addr as *const () as usize as u32
-}
-
-#[inline]
-fn running_from_xip() -> bool {
-    code_addr() >= 0xA000_0000
-}
 
 unsafe extern "C" {
     // Upload staging window, defined by the layout script (flash.x or ram-bootstrap.x).
@@ -117,124 +112,53 @@ unsafe fn rom_fn<F: Copy>(index: usize) -> F {
     unsafe { core::mem::transmute_copy(&addr) }
 }
 
-fn flash_identify(cfg: &mut [u8; 84]) -> u32 {
-    type FnAonSfReg = unsafe extern "C" fn() -> i32;
-    type FnSetSfClk = unsafe extern "C" fn(u8, u8, u8) -> i32;
-    type FnSFlashInit = unsafe extern "C" fn(*const u8, *const u8);
-    type FnIdentify = unsafe extern "C" fn(u8, u8, u8, *mut u8, u8, u8) -> u32;
-    type FnInitGpio = unsafe extern "C" fn(u8, u8) -> i32;
-    type FnGetJedec = unsafe extern "C" fn(*mut u8, *mut u8);
-    let from_xip = running_from_xip();
-    critical_section::with(|_| unsafe {
-        if !from_xip {
-            let f_aon: FnAonSfReg = rom_fn(ROM_API_AON_POWER_ON_SFREG);
-            let _ = f_aon();
-            // Ensure LDO18IO is powered on for embedded SiP flash (GLB_LDO18IO at 0x2000_0884).
-            let ldo18 = 0x2000_0884usize as *mut u32;
-            ldo18.write_volatile(ldo18.read_volatile() | 1);
-            for _ in 0..40_000 {
-                core::hint::spin_loop();
-            }
-            // Ungate SF_CTRL in GLB_CGEN_CFG1 (bit 11).
-            let cgen1 = 0x2000_0584usize as *mut u32;
-            cgen1.write_volatile(cgen1.read_volatile() | (1 << 11));
-            let f_clk: FnSetSfClk = rom_fn(ROM_API_GLB_SET_SF_CLK);
-            let _ = f_clk(1, 1, 0); // enable, GLB_SFLASH_CLK_XTAL (40 MHz), div 0
-            // BL616 sf_ctrl_cfg_type (8 bytes): owner=SAHB(0), en32b=0, clk_delay=1, clk_invert=1
-            let sf_cfg: [u8; 8] = [0, 0, 1, 1, 0, 0, 0, 0];
-            let f_init: FnSFlashInit = rom_fn(ROM_API_SFLASH_INIT);
-            f_init(sf_cfg.as_ptr(), core::ptr::null());
-        }
-        let f: FnIdentify = rom_fn(ROM_API_SF_CFG_FLASH_IDENTIFY);
-        let id = f(
-            u8::from(from_xip),
-            0x80,
-            u8::from(!from_xip),
-            cfg.as_mut_ptr(),
-            0,
-            0,
-        ) & 0x00FF_FFFF;
-        if id != 0 && id != 0x00FF_FFFF {
-            return id;
-        }
-        // Fallback: try explicit pin configs and read JEDEC ID directly
-        let f_gpio: FnInitGpio = rom_fn(ROM_API_SF_CFG_INIT_FLASH_GPIO);
-        let f_jedec: FnGetJedec = rom_fn(ROM_API_SFLASH_GET_JEDEC_ID);
-        for pin in [0u8, 1, 2, 3, 4, 8] {
-            let _ = f_gpio(pin, 1);
-            let mut jid = [0u8; 4];
-            f_jedec(cfg.as_mut_ptr(), jid.as_mut_ptr());
-            let v = u32::from_le_bytes(jid) & 0x00FF_FFFF;
-            if v != 0 && v != 0x00FF_FFFF {
-                return v;
-            }
-        }
-        0
-    })
+/// Flash access in the RAM bootstrap. The XIP image never programs flash: it runs from it.
+#[cfg(feature = "ram-bootstrap")]
+enum FlashPort<'d> {
+    Unprobed(Peri<'d, bl_hal::peripherals::FLASH>),
+    Ready(Flash<'d>),
 }
 
+#[cfg(feature = "ram-bootstrap")]
+impl<'d> FlashPort<'d> {
+    /// The flash driver, probing again until the flash identifies.
+    fn get(&mut self) -> Option<&mut Flash<'d>> {
+        if let Self::Unprobed(peri) = self {
+            // SAFETY: a failed probe drops its `Flash`, so at most one driver owns FLASH.
+            if let Ok(flash) = Flash::new(unsafe { peri.clone_unchecked() }) {
+                *self = Self::Ready(flash);
+            }
+        }
+        match self {
+            Self::Ready(flash) => Some(flash),
+            Self::Unprobed(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "ram-bootstrap")]
 fn flash_program_and_verify(
-    cfg: &mut [u8; 84],
+    flash: &mut Flash<'_>,
     offset: u32,
     src: &[u8],
     expected_crc: u32,
 ) -> Result<u32, u32> {
-    type FnErase = unsafe extern "C" fn(*mut u8, u32, i32, u8, u8) -> i32;
-    type FnWrite = unsafe extern "C" fn(*mut u8, u32, *const u8, u32, u8, u8) -> i32;
-    type FnRead = unsafe extern "C" fn(*mut u8, u32, *mut u8, u32, u8, u8) -> i32;
+    let erase_end = offset + (src.len() as u32).next_multiple_of(Flash::ERASE_SIZE as u32);
+    flash
+        .erase(offset, erase_end)
+        .map_err(|_| ERR_FLASH_ERASE)?;
+    flash.write(offset, src).map_err(|_| ERR_FLASH_WRITE)?;
 
-    let erase_len = (src.len() as u32 + 4095) & !4095;
-    let mut verify_crc = 0xFFFF_FFFFu32;
-
-    let res: Result<(), u32> = critical_section::with(|_| unsafe {
-        let f_erase: FnErase = rom_fn(ROM_API_XIP_SFLASH_ERASE_NEED_LOCK);
-        let f_write: FnWrite = rom_fn(ROM_API_XIP_SFLASH_WRITE_NEED_LOCK);
-        let f_read: FnRead = rom_fn(ROM_API_XIP_SFLASH_READ_NEED_LOCK);
-
-        if f_erase(cfg.as_mut_ptr(), offset, erase_len as i32, 0, 0) != 0 {
-            return Err(ERR_FLASH_ERASE);
-        }
-
-        let mut pos = 0usize;
-        while pos < src.len() {
-            let chunk = (src.len() - pos).min(4096);
-            if f_write(
-                cfg.as_mut_ptr(),
-                offset + pos as u32,
-                src.as_ptr().add(pos),
-                chunk as u32,
-                0,
-                0,
-            ) != 0
-            {
-                return Err(ERR_FLASH_WRITE);
-            }
-            pos += chunk;
-        }
-
-        let mut rbuf = [0u8; 256];
-        let mut rpos = 0usize;
-        while rpos < src.len() {
-            let chunk = (src.len() - rpos).min(rbuf.len());
-            if f_read(
-                cfg.as_mut_ptr(),
-                offset + rpos as u32,
-                rbuf.as_mut_ptr(),
-                chunk as u32,
-                0,
-                0,
-            ) != 0
-            {
-                return Err(ERR_FLASH_READ);
-            }
-            verify_crc = crc32_update(verify_crc, &rbuf[..chunk]);
-            rpos += chunk;
-        }
-        Ok(())
-    });
-
-    res?;
-    let actual = !verify_crc;
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut buf = [0u8; 256];
+    for (i, chunk) in src.chunks(buf.len()).enumerate() {
+        let rbuf = &mut buf[..chunk.len()];
+        flash
+            .read(offset + (i * 256) as u32, rbuf)
+            .map_err(|_| ERR_FLASH_READ)?;
+        crc = crc32_update(crc, rbuf);
+    }
+    let actual = !crc;
     if actual != expected_crc {
         return Err(ERR_FLASH_VERIFY);
     }
@@ -242,9 +166,7 @@ fn flash_program_and_verify(
 }
 
 fn disconnect_usb_and_quiesce() {
-    unsafe {
-        asm!("csrci mstatus, 8", options(nomem, nostack));
-    }
+    riscv::interrupt::disable();
     let usb = pac::USB;
     usb.dev_ctl().modify(|w| w.set_glint_en(false));
     usb.vdma_ctrl().modify(|w| w.set_en(false));
@@ -263,20 +185,20 @@ fn disconnect_usb_and_quiesce() {
 }
 
 fn jump_to_ram(entry: u32) -> ! {
+    use xuantie_riscv::asm::{dcache_ciall, icache_iall};
+    use xuantie_riscv::register::mhcr;
+
     disconnect_usb_and_quiesce();
     unsafe {
-        // Flush & invalidate D-cache, disable D-cache (MHCR bit 1) so RAM-loaded apps
-        // start with D-cache off (matching BootROM RAM boot), invalidate I-cache, and jump.
-        asm!(
-            ".word 0x0030000b", // dcache.ciall
-            "fence iorw, iorw",
-            "csrci 0x7c1, 2",   // clear MHCR.DE
-            ".word 0x0100000b", // icache.iall
-            "fence.i",
-            "jr {entry}",
-            entry = in(reg) entry,
-            options(noreturn)
-        );
+        // Write back and invalidate the D-cache, then turn it off so the loaded image starts
+        // like a BootROM RAM boot. Drop stale instructions before jumping.
+        dcache_ciall();
+        riscv::asm::fence();
+        mhcr::clear_de();
+        icache_iall();
+        riscv::asm::fence_i();
+        let start: extern "C" fn() -> ! = core::mem::transmute(entry as usize);
+        start()
     }
 }
 
@@ -405,8 +327,8 @@ async fn boot_task(p: bl_hal::Peripherals) {
     let mut class = CdcAcmClass::new(&mut builder, &mut state, 512);
     let mut usb = builder.build();
 
-    let mut flash_cfg = [0u8; 84];
-    let mut jedec_id = 0u32;
+    #[cfg(feature = "ram-bootstrap")]
+    let mut flash = FlashPort::Unprobed(p.FLASH);
 
     let usb_fut = usb.run();
     let proto_fut = async {
@@ -427,11 +349,11 @@ async fn boot_task(p: bl_hal::Peripherals) {
 
                 match cmd {
                     CMD_PING => {
-                        if !running_from_xip() && jedec_id == 0 {
-                            jedec_id = flash_identify(&mut flash_cfg);
-                        }
-                        let flags = u32::from(running_from_xip())
-                            | (u32::from(jedec_id != 0) << 1);
+                        #[cfg(feature = "ram-bootstrap")]
+                        let jedec_id = flash.get().map_or(0, |f| f.jedec_id());
+                        #[cfg(not(feature = "ram-bootstrap"))]
+                        let jedec_id = 0;
+                        let flags = u32::from(RUNS_FROM_XIP) | (u32::from(jedec_id != 0) << 1);
                         let max_len = ram_stage_limit() - ram_stage_base();
                         let _ = send_reply(&mut class, MAGIC_OK, flags, jedec_id, max_len).await;
                     }
@@ -447,8 +369,8 @@ async fn boot_task(p: bl_hal::Peripherals) {
                             || len == 0
                             || end.is_none_or(|e| e > limit)
                         {
-                            let _ = send_reply(&mut class, MAGIC_ERR, ERR_BAD_RANGE, addr, len)
-                                .await;
+                            let _ =
+                                send_reply(&mut class, MAGIC_ERR, ERR_BAD_RANGE, addr, len).await;
                             continue;
                         }
                         if reader
@@ -458,9 +380,8 @@ async fn boot_task(p: bl_hal::Peripherals) {
                         {
                             break;
                         }
-                        let slice = unsafe {
-                            core::slice::from_raw_parts(addr as *const u8, len as usize)
-                        };
+                        let slice =
+                            unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) };
                         let actual = crc32(slice);
                         if actual != want_crc {
                             let _ = send_reply(
@@ -477,11 +398,12 @@ async fn boot_task(p: bl_hal::Peripherals) {
                         Timer::after_millis(30).await;
                         jump_to_ram(addr);
                     }
+                    #[cfg(not(feature = "ram-bootstrap"))]
                     CMD_FLASH => {
-                        if running_from_xip() {
-                            let _ = send_reply(&mut class, MAGIC_ERR, ERR_XIP_MODE, 0, 0).await;
-                            continue;
-                        }
+                        let _ = send_reply(&mut class, MAGIC_ERR, ERR_XIP_MODE, 0, 0).await;
+                    }
+                    #[cfg(feature = "ram-bootstrap")]
+                    CMD_FLASH => {
                         let offset = arg0;
                         let len = arg1;
                         let want_crc = arg2;
@@ -493,8 +415,7 @@ async fn boot_task(p: bl_hal::Peripherals) {
                             || offset.checked_add(len).is_none()
                         {
                             let _ =
-                                send_reply(&mut class, MAGIC_ERR, ERR_BAD_RANGE, offset, len)
-                                    .await;
+                                send_reply(&mut class, MAGIC_ERR, ERR_BAD_RANGE, offset, len).await;
                             continue;
                         }
                         if reader
@@ -504,9 +425,8 @@ async fn boot_task(p: bl_hal::Peripherals) {
                         {
                             break;
                         }
-                        let slice = unsafe {
-                            core::slice::from_raw_parts(base as *const u8, len as usize)
-                        };
+                        let slice =
+                            unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
                         let actual = crc32(slice);
                         if actual != want_crc {
                             let _ = send_reply(
@@ -519,22 +439,17 @@ async fn boot_task(p: bl_hal::Peripherals) {
                             .await;
                             continue;
                         }
-                        if jedec_id == 0 {
-                            jedec_id = flash_identify(&mut flash_cfg);
-                        }
-                        if jedec_id == 0 {
-                            let _ =
-                                send_reply(&mut class, MAGIC_ERR, ERR_FLASH_IDENT, 0, 0).await;
+                        let Some(flash) = flash.get() else {
+                            let _ = send_reply(&mut class, MAGIC_ERR, ERR_FLASH_IDENT, 0, 0).await;
                             continue;
-                        }
-                        match flash_program_and_verify(&mut flash_cfg, offset, slice, want_crc) {
+                        };
+                        let jedec_id = flash.jedec_id();
+                        match flash_program_and_verify(flash, offset, slice, want_crc) {
                             Ok(vcrc) => {
-                                let _ =
-                                    send_reply(&mut class, MAGIC_OK, vcrc, jedec_id, len).await;
+                                let _ = send_reply(&mut class, MAGIC_OK, vcrc, jedec_id, len).await;
                             }
                             Err(code) => {
-                                let _ =
-                                    send_reply(&mut class, MAGIC_ERR, code, jedec_id, 0).await;
+                                let _ = send_reply(&mut class, MAGIC_ERR, code, jedec_id, 0).await;
                             }
                         }
                     }

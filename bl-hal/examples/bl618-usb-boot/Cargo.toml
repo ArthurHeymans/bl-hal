@@ -8,13 +8,19 @@ publish = false
 
 [dependencies]
 bl-hal = { path = "../..", features = ["bl618"] }
-critical-section = "1.2"
 embassy-executor = { version = "0.10", features = ["platform-riscv32", "executor-thread"] }
 embassy-futures = "0.1"
 embassy-time = "0.5"
 embassy-usb = "0.6"
+embedded-storage = "0.3"
+riscv = "0.16"
 riscv-rt = "0.18"
 static_cell = "2.1"
+xuantie-riscv = { git = "https://github.com/rustsbi/xuantie", rev = "b0837ce0dd373481f70deab30fb139da7f8cae06" }
+
+[features]
+## Build the one-time RAM bootstrap (ram-bootstrap.x) instead of the XIP image (flash.x).
+ram-bootstrap = []
 
 [profile.release]
 opt-level = "s"

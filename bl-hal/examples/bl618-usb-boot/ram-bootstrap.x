@@ -2,7 +2,7 @@
  * One-time RAM bootstrap layout (used with riscv-rt's link.x): runs from upper OCRAM
  * (0x62FE_8000..0x6301_0000) so 0x62FC_0400..0x62FE_8000 (159 KiB) stays free as the
  * flash-staging buffer. Build with:
- *   RUSTFLAGS="-C link-arg=-Tram-bootstrap.x -C link-arg=-Tlink.x" cargo build --release
+ *   cargo build --release --features ram-bootstrap
  */
 MEMORY {
     BOOT_RAM (rwx) : ORIGIN = 0x62fe8000, LENGTH = 0x28000
