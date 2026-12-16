@@ -5,6 +5,7 @@ use core::arch::asm;
 use core::fmt::Write as _;
 
 use bl_hal::bind_interrupts;
+use bl_hal::interrupt::InterruptExt as _;
 use bl_hal::pac;
 use bl_hal::usb::{self, Driver};
 use embassy_executor::Executor;
@@ -256,8 +257,8 @@ fn disconnect_usb_and_quiesce() {
     // Mask MTIME and USB in the CLIC and clear their CLIC pending bits; the loaded image
     // reinitializes both peripherals before unmasking them.
     for irq in [pac::Interrupt::MTIME, pac::Interrupt::USB] {
-        bl_hal::rt::disable_irq(irq);
-        bl_hal::rt::clear_irq_pending(irq);
+        irq.disable();
+        irq.unpend();
     }
 }
 

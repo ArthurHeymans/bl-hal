@@ -268,7 +268,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let spi = Self::new_inner(peri, sck, mosi, miso, config)?;
-        crate::rt::enable_irq(T::Interrupt::IRQ);
+        unsafe { T::Interrupt::enable() };
         Ok(spi)
     }
 

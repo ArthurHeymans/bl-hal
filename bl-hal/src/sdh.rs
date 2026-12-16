@@ -405,7 +405,7 @@ impl<'d> Sdh<'d, Bus1Bit> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, &[12, 13, 11], config)?;
-        crate::rt::enable_irq(SdhIrq::IRQ);
+        unsafe { SdhIrq::enable() };
         Ok(this)
     }
 }
@@ -426,7 +426,7 @@ impl<'d> Sdh<'d, Bus4Bit> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, &[12, 13, 11, 10, 15, 14], config)?;
-        crate::rt::enable_irq(SdhIrq::IRQ);
+        unsafe { SdhIrq::enable() };
         Ok(this)
     }
 }
@@ -953,7 +953,7 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
 
 impl<W: BusWidth> Drop for Sdh<'_, W> {
     fn drop(&mut self) {
-        crate::rt::disable_irq(SdhIrq::IRQ);
+        SdhIrq::disable();
         pac::SDH.int_signal_en().write_value(IntStatus(0));
         pac::SDH.clock_timeout_rst().modify(|w| {
             w.set_sd_clk_en(false);

@@ -949,7 +949,7 @@ impl embassy_usb_driver::Bus for Bus<'_> {
         });
         usb.dev_ctl().modify(|w| w.set_glint_en(true));
 
-        crate::rt::enable_irq(UsbIrq::IRQ);
+        unsafe { UsbIrq::enable() };
     }
 
     async fn disable(&mut self) {

@@ -330,7 +330,7 @@ impl<'d> Adc<'d, Async> {
         config: Config,
     ) -> Self {
         let adc = Self::new_inner(peri, config);
-        crate::rt::enable_irq(GPADC_DMA::IRQ);
+        unsafe { GPADC_DMA::enable() };
         adc
     }
 

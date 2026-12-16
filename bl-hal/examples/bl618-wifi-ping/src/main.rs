@@ -608,10 +608,10 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
     #[cfg(feature = "ht")]
     {
         use bl_hal::wifi::RxStorage;
-        // `.wram_bss` is zeroed at reset, which is a valid empty `StaticCell` but not a valid
-        // `RxStorage` (its empty slots are not all-zero), so initialize the storage here.
-        #[unsafe(link_section = ".wram_bss")]
-        static WINDOW: static_cell::StaticCell<RxStorage> = static_cell::StaticCell::new();
+        // WRAM keeps the 43 KiB window out of OCRAM; `init` builds it in place.
+        bl_hal::wram_bss! {
+            static WINDOW: RxStorage;
+        }
         wifi = wifi.with_rx_window(WINDOW.init(RxStorage::new()));
     }
     #[cfg(feature = "amsdu")]

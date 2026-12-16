@@ -282,7 +282,7 @@ impl<'d> I2s<'d, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, bclk.pin(), fs.pin(), dout.pin(), din.pin(), config)?;
-        crate::rt::enable_irq(I2sIrq::IRQ);
+        unsafe { I2sIrq::enable() };
         Ok(this)
     }
 
@@ -664,7 +664,7 @@ impl<'d, M: Mode> I2s<'d, M> {
 impl<M: Mode> Drop for I2s<'_, M> {
     fn drop(&mut self) {
         if M::IS_ASYNC {
-            crate::rt::disable_irq(I2sIrq::IRQ);
+            I2sIrq::disable();
         }
         self.stop_stream();
         pac::GLB.i2s_cfg0().modify(|w| w.set_ref_clk_en(false));

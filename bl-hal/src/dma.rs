@@ -333,7 +333,7 @@ impl<'d> DmaChannel<'d, Async> {
         ensure_dma_enabled();
         let num = ch.channel_number();
         stop_and_clear(usize::from(num));
-        crate::rt::enable_irq(DMA0_ALL::IRQ);
+        unsafe { DMA0_ALL::enable() };
         Self {
             ch: num,
             _lifetime: PhantomData,

@@ -28,6 +28,7 @@ pub mod flash;
 pub mod gpio;
 pub mod i2c;
 pub mod i2s;
+mod interrupt_ext;
 pub mod ir;
 pub mod m154;
 pub mod mjpeg;
@@ -47,6 +48,7 @@ pub mod uart;
 pub mod usb;
 pub mod wb;
 pub mod wifi;
+pub mod wram;
 mod wifi_agcmem;
 #[cfg(feature = "wifi-net")]
 mod wifi_wpa2;

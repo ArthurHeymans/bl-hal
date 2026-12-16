@@ -414,7 +414,7 @@ impl<'d> Auadc<'d, Async, Pdm> {
             },
             config,
         )?;
-        crate::rt::enable_irq(AUPDM::IRQ);
+        unsafe { AUPDM::enable() };
         Ok(this)
     }
 }
@@ -439,7 +439,7 @@ impl<'d> Auadc<'d, Async, Analog> {
             },
             config,
         )?;
-        crate::rt::enable_irq(AUPDM::IRQ);
+        unsafe { AUPDM::enable() };
         Ok(this)
     }
 
@@ -465,7 +465,7 @@ impl<'d> Auadc<'d, Async, Analog> {
             },
             config,
         )?;
-        crate::rt::enable_irq(AUPDM::IRQ);
+        unsafe { AUPDM::enable() };
         Ok(this)
     }
 }
@@ -778,7 +778,7 @@ impl<'d, M: Mode, I: InputMode> Auadc<'d, M, I> {
 impl<M: Mode, I: InputMode> Drop for Auadc<'_, M, I> {
     fn drop(&mut self) {
         if M::IS_ASYNC {
-            crate::rt::disable_irq(AUPDM::IRQ);
+            AUPDM::disable();
         }
         self.stop();
         if I::IS_ANALOG {

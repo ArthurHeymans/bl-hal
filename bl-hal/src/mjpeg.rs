@@ -545,7 +545,7 @@ impl<'d> Mjpeg<'d, Async> {
         config: Config,
     ) -> Self {
         let mjpeg = Self::new_inner(peri, config);
-        crate::rt::enable_irq(MJPEG_IRQ::IRQ);
+        unsafe { MJPEG_IRQ::enable() };
         mjpeg
     }
 

@@ -316,7 +316,7 @@ impl<'d> IrRx<'d, Async, Nec> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, pin.pin(), config, None)?;
-        crate::rt::enable_irq(IRRX::IRQ);
+        unsafe { IRRX::enable() };
         Ok(this)
     }
 }
@@ -330,7 +330,7 @@ impl<'d> IrRx<'d, Async, Rc5> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, pin.pin(), config, None)?;
-        crate::rt::enable_irq(IRRX::IRQ);
+        unsafe { IRRX::enable() };
         Ok(this)
     }
 }
@@ -345,7 +345,7 @@ impl<'d> IrRx<'d, Async, Swm> {
         swm: SwmConfig,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, pin.pin(), config, Some(swm))?;
-        crate::rt::enable_irq(IRRX::IRQ);
+        unsafe { IRRX::enable() };
         Ok(this)
     }
 }
@@ -661,7 +661,7 @@ fn drain_swm_fifo(buf: &mut [u16], written: &mut usize, discarded: &mut usize) {
 impl<M: Mode, P: Protocol> Drop for IrRx<'_, M, P> {
     fn drop(&mut self) {
         if M::IS_ASYNC {
-            crate::rt::disable_irq(IRRX::IRQ);
+            IRRX::disable();
         }
         pac::IR.irrx_config().modify(|w| w.set_en(false));
         mask_and_clear_irrx_int(false, false);

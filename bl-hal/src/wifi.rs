@@ -1055,7 +1055,7 @@ impl<'d> Wifi<'d> {
         // Unmask NXMAC TX/RX/GEN lines in Wi-Fi INTC (0x2491_0010/14) so they route to CLIC IRQ 70.
         rf::mmio_write(0x2491_0010, 0xFF00_0000);
         rf::mmio_write(0x2491_0014, 0x2010_0500);
-        crate::rt::enable_irq(crate::interrupt::typelevel::WIFI::IRQ);
+        unsafe { crate::interrupt::typelevel::WIFI::enable() };
     }
 
     /// True if the station is currently associated with an AP.
@@ -2669,11 +2669,11 @@ impl Drop for Wifi<'_> {
     fn drop(&mut self) {
         self.reset_link();
         if self.irqs != Irqs::Disabled {
-            crate::rt::disable_irq(crate::interrupt::typelevel::WIFI::IRQ);
+            crate::interrupt::typelevel::WIFI::disable();
         }
         #[cfg(feature = "wifi-ht")]
         if self.irqs == Irqs::RxTx {
-            crate::rt::disable_irq(crate::interrupt::typelevel::MAC_INT_TX_TRIGGER::IRQ);
+            crate::interrupt::typelevel::MAC_INT_TX_TRIGGER::disable();
         }
         let _ = machw_set_state(0);
         pac::WIFI.gen_int_enable().write_value(0);
@@ -2909,7 +2909,7 @@ mod embassy_net_impl {
             pac::WIFI
                 .txrx_int_enable()
                 .write_value(self.wifi.irqs.mask());
-            crate::rt::enable_irq(MAC_INT_TX_TRIGGER::IRQ);
+            unsafe { MAC_INT_TX_TRIGGER::enable() };
             self
         }
 

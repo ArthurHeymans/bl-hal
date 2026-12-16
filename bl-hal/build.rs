@@ -68,6 +68,7 @@ SECTIONS {
         . = ALIGN(32);
         __ewram_bss = .;
     } > WRAM
+    __wram_bss_zeroed = 1; /* marker required by bl_hal::wram::WramCell */
     .wifi_ram (NOLOAD) : ALIGN(32) {
         *(.wifi_ram .wifi_ram.*)
     } > WRAM

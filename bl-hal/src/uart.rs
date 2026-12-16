@@ -334,7 +334,7 @@ impl<'d, T: Instance> Uart<'d, T, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         configure_hardware::<T>(tx.pin_number(), rx.pin_number(), config)?;
-        crate::rt::enable_irq(T::Interrupt::IRQ);
+        unsafe { T::Interrupt::enable() };
         Ok(Self {
             tx: UartTx {
                 tx_dma: None,

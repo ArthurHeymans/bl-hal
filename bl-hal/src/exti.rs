@@ -121,7 +121,7 @@ impl<'d> ExtiInput<'d> {
             pin_mask_and_clear(usize::from(num));
             clear_armed(usize::from(num));
         });
-        crate::rt::enable_irq(GPIO_INT0::IRQ);
+        unsafe { GPIO_INT0::enable() };
         Self {
             pin: num,
             _lifetime: PhantomData,
