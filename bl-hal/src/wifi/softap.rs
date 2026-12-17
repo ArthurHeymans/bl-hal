@@ -1278,15 +1278,27 @@ impl SoftAp {
         if eth.len() < 14 || eth.len() > 1514 {
             return None;
         }
-        let dst = &eth[0..6];
+        let idx = self.find_station(&eth[0..6])?;
+        self.build_tx_ethernet_to(idx, eth, out_mpdu)
+    }
+
+    /// Encapsulate `eth` for the station in slot `idx`, addressed to that station
+    /// (`RA = DA = station`). For a unicast frame that is the frame's own
+    /// destination. For a group frame it sends the frame as unicast to one member.
+    fn build_tx_ethernet_to(
+        &mut self,
+        idx: usize,
+        eth: &[u8],
+        out_mpdu: &mut [u8],
+    ) -> Option<usize> {
+        let ra = self.stations[idx].mac;
         let src = &eth[6..12];
         let payload = &eth[12..];
-        let idx = self.find_station(dst)?;
         let seq = self.next_seq();
         let mut hdr = [0u8; 24];
         hdr[0] = 0x08;
         hdr[1] = 0x02; // FromDS=1
-        hdr[4..10].copy_from_slice(dst);
+        hdr[4..10].copy_from_slice(&ra);
         hdr[10..16].copy_from_slice(&self.bssid);
         hdr[16..22].copy_from_slice(src);
         hdr[22..24].copy_from_slice(&seq);
@@ -1409,14 +1421,191 @@ impl Wifi<'_> {
     }
 
     /// Transmit an Ethernet II frame from the SoftAP to an authorized client station.
+    ///
+    /// A broadcast or multicast frame goes out as one unicast copy per authorized
+    /// station, encrypted with that station's pairwise key, because there is no
+    /// group-key TX path yet. Returns `Ok(true)` if any copy was acknowledged.
     pub fn send_softap_ethernet(&mut self, ap: &mut SoftAp, eth: &[u8]) -> Result<bool, Error> {
         let mut mpdu = [0u8; 1600];
-        let Some(len) = ap.build_tx_ethernet(eth, &mut mpdu) else {
+        if eth.len() < 14 || eth[0] & 1 == 0 {
+            let Some(len) = ap.build_tx_ethernet(eth, &mut mpdu) else {
+                return Ok(false);
+            };
+            return self.send_raw_80211(&mpdu[..len], RATE_24M_OFDM);
+        }
+        if eth.len() > 1514 {
             return Ok(false);
-        };
-        self.send_raw_80211(&mpdu[..len], RATE_24M_OFDM)
+        }
+        let mut acked = false;
+        for idx in 0..MAX_STATIONS {
+            if let Some(len) = ap.build_tx_ethernet_to(idx, eth, &mut mpdu) {
+                acked |= self.send_raw_80211(&mpdu[..len], RATE_24M_OFDM)?;
+            }
+        }
+        Ok(acked)
     }
 }
+
+#[cfg(all(feature = "wifi-net", feature = "embassy"))]
+mod net {
+    use core::task::Context;
+
+    use embassy_net_driver::{Capabilities, Driver, HardwareAddress, LinkState, RxToken, TxToken};
+
+    use super::super::{InterruptHandler, NET_WAKER};
+    use super::{Error, SoftAp, Wifi, pac};
+    use crate::interrupt::typelevel::{Binding, WIFI};
+
+    /// `embassy-net` [`Driver`] for a running [`SoftAp`].
+    ///
+    /// The runner task drives the access point: each poll sends a due beacon,
+    /// retries pending EAPOL-Key messages, expires idle stations and handles at
+    /// most one received frame. The `WIFI` interrupt wakes it for received
+    /// frames and the embassy time driver wakes it for the next beacon.
+    pub struct SoftApNetDriver<'d> {
+        wifi: Wifi<'d>,
+        ap: SoftAp,
+        rx_buf: [u8; 1536],
+    }
+
+    impl<'d> SoftApNetDriver<'d> {
+        /// Put `wifi` into AP mode on the channel `ap` was configured with and
+        /// bind CLIC IRQ 70 (`WIFI`) for RX wakeups.
+        pub fn new(
+            mut wifi: Wifi<'d>,
+            ap: SoftAp,
+            irq: impl Binding<WIFI, InterruptHandler>,
+        ) -> Result<Self, Error> {
+            wifi.set_ap_mode(ap.channel)?;
+            wifi.enable_irq(irq);
+            Ok(Self {
+                wifi,
+                ap,
+                rx_buf: [0; 1536],
+            })
+        }
+
+        /// The access point state, for example to count authorized stations.
+        pub fn soft_ap(&self) -> &SoftAp {
+            &self.ap
+        }
+
+        /// Unwrap the radio and the access point state.
+        pub fn into_inner(self) -> (Wifi<'d>, SoftAp) {
+            (self.wifi, self.ap)
+        }
+    }
+
+    /// Receive token yielding one Ethernet II frame from an authorized station.
+    pub struct SoftApRxToken<'a> {
+        buf: &'a mut [u8],
+    }
+
+    impl RxToken for SoftApRxToken<'_> {
+        fn consume<R, F>(self, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            f(self.buf)
+        }
+    }
+
+    /// Transmit token sending one Ethernet II frame to the associated stations.
+    pub struct SoftApTxToken<'a, 'd> {
+        wifi: &'a mut Wifi<'d>,
+        ap: &'a mut SoftAp,
+    }
+
+    impl TxToken for SoftApTxToken<'_, '_> {
+        fn consume<R, F>(self, len: usize, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut buf = [0u8; 1514];
+            let len = len.min(buf.len());
+            let res = f(&mut buf[..len]);
+            // A frame for a station that has left is dropped, like a lost frame.
+            let _ = self.wifi.send_softap_ethernet(self.ap, &buf[..len]);
+            res
+        }
+    }
+
+    impl<'d> Driver for SoftApNetDriver<'d> {
+        type RxToken<'a>
+            = SoftApRxToken<'a>
+        where
+            Self: 'a;
+        type TxToken<'a>
+            = SoftApTxToken<'a, 'd>
+        where
+            Self: 'a;
+
+        fn receive(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            NET_WAKER.register(cx.waker());
+            // Management and EAPOL frames are consumed inside `poll_softap`, so
+            // keep draining until a data frame turns up or the rings are empty.
+            for _ in 0..16 {
+                if let Ok(Some(len)) = self.wifi.poll_softap(&mut self.ap, &mut self.rx_buf) {
+                    return Some((
+                        SoftApRxToken {
+                            buf: &mut self.rx_buf[..len],
+                        },
+                        SoftApTxToken {
+                            wifi: &mut self.wifi,
+                            ap: &mut self.ap,
+                        },
+                    ));
+                }
+                if !self.wifi.ingress_pending() {
+                    break;
+                }
+            }
+            if self.wifi.ingress_pending() {
+                cx.waker().wake_by_ref();
+            } else {
+                // The interrupt handler masks RX until the rings are drained.
+                pac::WIFI
+                    .txrx_int_enable()
+                    .write_value(self.wifi.irqs.mask());
+            }
+            // MTIME is both the embassy tick and the beacon clock.
+            let interval = u64::from(self.ap.beacon_interval_tu) * 1024;
+            embassy_time_driver::schedule_wake(
+                self.ap.last_beacon_us.saturating_add(interval),
+                cx.waker(),
+            );
+            None
+        }
+
+        fn transmit(&mut self, _cx: &mut Context<'_>) -> Option<Self::TxToken<'_>> {
+            Some(SoftApTxToken {
+                wifi: &mut self.wifi,
+                ap: &mut self.ap,
+            })
+        }
+
+        fn link_state(&mut self, _cx: &mut Context<'_>) -> LinkState {
+            LinkState::Up
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = Capabilities::default();
+            caps.max_transmission_unit = 1514;
+            caps.max_burst_size = Some(6);
+            caps
+        }
+
+        fn hardware_address(&self) -> HardwareAddress {
+            HardwareAddress::Ethernet(self.wifi.mac)
+        }
+    }
+}
+
+#[cfg(all(feature = "wifi-net", feature = "embassy"))]
+pub use net::{SoftApNetDriver, SoftApRxToken, SoftApTxToken};
 
 #[cfg(all(test, feature = "wifi-net"))]
 mod tests {
@@ -1595,6 +1784,33 @@ mod tests {
             .expect("decrypt AP->STA");
         assert!(sta_ccmp.release(pn).is_some());
         assert_eq!(&plain[6..12], &[0x08, 0x00, 0xCA, 0xFE, 0xBA, 0xBE]);
+
+        // A broadcast frame has no station of its own. It goes to each authorized
+        // station as unicast under that station's pairwise key.
+        ap_eth[0..6].copy_from_slice(&[0xFF; 6]);
+        ap_eth[12..18].copy_from_slice(&[0x08, 0x06, 0x00, 0x01, 0x08, 0x00]);
+        assert_eq!(ap.build_tx_ethernet(&ap_eth, &mut ap_mpdu), None);
+        let idx = ap.find_station(&sta).expect("joined station");
+        for empty in (0..MAX_STATIONS).filter(|&i| i != idx) {
+            assert_eq!(ap.build_tx_ethernet_to(empty, &ap_eth, &mut ap_mpdu), None);
+        }
+        let blen = ap
+            .build_tx_ethernet_to(idx, &ap_eth, &mut ap_mpdu)
+            .expect("encrypt broadcast copy");
+        let (bhdr, bbody) = ap_mpdu[..blen].split_at_mut(24);
+        assert_eq!(&bhdr[4..10], &sta);
+        assert_eq!(&bhdr[16..22], &bssid);
+        let (plain, pn) = sta_ccmp
+            .decrypt_data_mpdu(
+                bhdr,
+                bbody,
+                #[cfg(feature = "wifi-ht")]
+                super::super::RxStatus(0),
+                &mut SoftCrypto,
+            )
+            .expect("decrypt broadcast copy");
+        assert!(sta_ccmp.release(pn).is_some());
+        assert_eq!(&plain[6..12], &[0x08, 0x06, 0x00, 0x01, 0x08, 0x00]);
     }
 
     #[test]

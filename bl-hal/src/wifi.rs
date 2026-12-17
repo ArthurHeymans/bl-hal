@@ -31,6 +31,8 @@ pub use ba::{BssColor, HeMaxMcs};
 #[cfg(feature = "wifi-ht")]
 pub use ba::{Mode, RxSetup, RxStorage};
 pub use softap::{SoftAp, SoftApConfig, SoftApEntropy, SoftApEvent, SoftApSecurity};
+#[cfg(all(feature = "wifi-net", feature = "embassy"))]
+pub use softap::{SoftApNetDriver, SoftApRxToken, SoftApTxToken};
 
 /// Snapshot receive agreement negotiation separately from the traffic counters.
 #[cfg(feature = "wifi-ht")]
