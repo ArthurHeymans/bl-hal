@@ -11,11 +11,23 @@ use crate::peripherals::FLASH;
 const ROM_APITABLE: *const usize = 0x9001_5800 as *const usize;
 const ROM_API_AON_POWER_ON_SFREG: usize = 12;
 const ROM_API_GLB_SET_SF_CLK: usize = 152;
+const ROM_API_SF_CFG_GET_FLASH_CFG_NEED_LOCK: usize = 320;
 const ROM_API_SF_CFG_FLASH_IDENTIFY: usize = 325;
 const ROM_API_SFLASH_INIT: usize = 398;
 const ROM_API_XIP_SFLASH_ERASE_NEED_LOCK: usize = 440;
 const ROM_API_XIP_SFLASH_READ_NEED_LOCK: usize = 444;
 const ROM_API_XIP_SFLASH_WRITE_NEED_LOCK: usize = 448;
+
+/// `GLB_HW_RSV1`: the boot ROM leaves the flash JEDEC ID here, tagged with
+/// `0x5A` in bits 24..=30.
+const GLB_HW_RSV1: usize = 0x2000_05C4;
+/// `SF_CTRL_0` and `SF_IF_IO_DLY_1`: the clock and pad delays XIP runs with.
+const SF_CTRL_0: usize = 0x2000_B000;
+const SF_IF_IO_DLY_1: usize = 0x2000_B034;
+/// Byte offsets in the ROM's 84-byte `SPI_Flash_Cfg_Type`.
+const CFG_CLK_DELAY: usize = 2;
+const CFG_CLK_INVERT: usize = 3;
+const CFG_MID: usize = 15;
 
 /// SPI NOR flash error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +39,7 @@ pub enum Error {
     /// Flash initialization failed (no valid JEDEC ID detected).
     IdentifyFailed,
     /// Calling `Flash::new` while executing from XIP is not supported by auto-scan identify.
+    /// Use [`Flash::new_xip`] there instead.
     RunningFromXip,
     /// BootROM flash erase/write/read returned a non-zero error code.
     RomError,
@@ -61,6 +74,28 @@ fn capacity_from_jedec(jedec_id: u32) -> usize {
         return 0;
     };
     (1usize << level) * 512 * 1024
+}
+
+/// `clk_delay` as the SDK derives it from `SF_CTRL_0` and `SF_IF_IO_DLY_1`:
+/// bits 0..=3 hold the read delay plus one when it is enabled, bits 4..=6 the
+/// IO0 output delay.
+fn clk_delay(ctrl: u32, io_dly: u32) -> u8 {
+    let read = if ctrl & (1 << 11) != 0 {
+        ((ctrl >> 8) & 0x7) + 1
+    } else {
+        0
+    };
+    (read | (((io_dly >> 16) & 0x3) << 4)) as u8
+}
+
+/// `clk_invert` as the SDK derives it: bit 0 output clock invert, bit 1 RX
+/// clock invert, bits 2..=4 the IO0 input delay, bits 5..=7 the IO0 OE delay.
+fn clk_invert(ctrl: u32, io_dly: u32) -> u8 {
+    let out = (ctrl >> 4) & 1;
+    let rx = (ctrl >> 2) & 1;
+    let di = (io_dly >> 8) & 0x3;
+    let oe = io_dly & 0x3;
+    (out | (rx << 1) | (di << 2) | (oe << 5)) as u8
 }
 
 /// BL616/BL618 internal SPI NOR flash driver implementing `embedded-storage` `NorFlash`.
@@ -118,6 +153,58 @@ impl<'d> Flash<'d> {
         if jedec_id == 0 || capacity == 0 {
             return Err(Error::IdentifyFailed);
         }
+
+        Ok(Self {
+            _peri: peri,
+            cfg,
+            jedec_id,
+            capacity,
+        })
+    }
+
+    /// Take over the flash that the boot ROM already set up for XIP.
+    ///
+    /// Use this instead of [`Flash::new`] when the firmware runs from flash. It
+    /// does not touch the controller: it reads the JEDEC ID the boot ROM
+    /// recorded, asks the ROM for that chip's configuration and copies in the
+    /// clock and pad delays XIP is running with, so every erase, write and read
+    /// leaves XIP set up as it found it. Interrupts stay masked during each ROM
+    /// call because XIP fetches are not possible until it returns.
+    ///
+    /// The caller must not read through the XIP window a region it has just
+    /// erased or written: the cache may still hold the old contents.
+    pub fn new_xip(peri: Peri<'d, FLASH>) -> Result<Self, Error> {
+        // SAFETY: GLB_HW_RSV1 is a plain read-only-in-practice scratch register.
+        let rsv1 = unsafe { core::ptr::without_provenance::<u32>(GLB_HW_RSV1).read_volatile() };
+        if rsv1 & 0x7F00_0000 != 0x5A00_0000 {
+            return Err(Error::IdentifyFailed);
+        }
+        let jedec_id = rsv1 & 0x00FF_FFFF;
+        let capacity = capacity_from_jedec(jedec_id);
+        if capacity == 0 {
+            return Err(Error::IdentifyFailed);
+        }
+
+        type FnGetCfg = unsafe extern "C" fn(u32, *mut u8) -> i32;
+        let mut cfg = [0u8; 84];
+        let rc = critical_section::with(|_| unsafe {
+            let f: FnGetCfg = rom_fn(ROM_API_SF_CFG_GET_FLASH_CFG_NEED_LOCK);
+            f(jedec_id, cfg.as_mut_ptr())
+        });
+        if rc != 0 {
+            return Err(Error::IdentifyFailed);
+        }
+        cfg[CFG_MID] = jedec_id as u8;
+
+        // SAFETY: plain reads of SF_CTRL configuration registers.
+        let (ctrl, io_dly) = unsafe {
+            (
+                core::ptr::without_provenance::<u32>(SF_CTRL_0).read_volatile(),
+                core::ptr::without_provenance::<u32>(SF_IF_IO_DLY_1).read_volatile(),
+            )
+        };
+        cfg[CFG_CLK_DELAY] = clk_delay(ctrl, io_dly);
+        cfg[CFG_CLK_INVERT] = clk_invert(ctrl, io_dly);
 
         Ok(Self {
             _peri: peri,
@@ -237,5 +324,22 @@ impl NorFlash for Flash<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clk_delay, clk_invert};
+
+    #[test]
+    fn timing_fields_follow_the_sdk_layout() {
+        // Read delay disabled: only the IO0 output delay lands in bits 4..=6.
+        assert_eq!(clk_delay(0x0000_0700, 0x0002_0000), 0x20);
+        // Read delay enabled with N = 3 is stored as 4.
+        assert_eq!(clk_delay(0x0000_0B00, 0), 0x04);
+        assert_eq!(clk_invert(1 << 4, 0), 0b0000_0001);
+        assert_eq!(clk_invert(1 << 2, 0), 0b0000_0010);
+        assert_eq!(clk_invert(0, 0x0000_0300), 0b0000_1100);
+        assert_eq!(clk_invert(0, 0x0000_0003), 0b0110_0000);
     }
 }
