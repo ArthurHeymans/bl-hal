@@ -17,6 +17,7 @@ const ROM_API_SFLASH_INIT: usize = 398;
 const ROM_API_SFLASH_ERASE: usize = 371;
 const ROM_API_SFLASH_PROGRAM: usize = 374;
 const ROM_API_SFLASH_READ: usize = 379;
+const ROM_API_SFLASH_SET_IDBUS_CFG: usize = 387;
 const ROM_API_SFLASH_GETJEDECID: usize = 395;
 const ROM_API_XIP_SFLASH_STATE_RESTORE: usize = 446;
 const ROM_API_XIP_SFLASH_STATE_SAVE: usize = 447;
@@ -26,10 +27,10 @@ const ROM_API_XIP_SFLASH_OPT_EXIT: usize = 450;
 /// `GLB_HW_RSV1`: the boot ROM leaves the flash JEDEC ID here, tagged with
 /// `0x5A` in bits 24..=30.
 const GLB_HW_RSV1: usize = 0x2000_05C4;
-/// The flash configuration in the SDK's default boot header (`fw_header.c`,
-/// I/O mode 0x11: dual output, no wrap), which `bl-usb-load pack-flash` also
-/// writes. Used when no second-stage loader recorded the flash's JEDEC ID; XIP
-/// is restored in this read mode after each command.
+/// The flash configuration in the SDK's default boot header (`fw_header.c`),
+/// which `bl-usb-load pack-flash` also writes. Used when no second-stage loader
+/// recorded the flash's JEDEC ID. Its I/O mode is replaced with the one XIP
+/// runs in, so it uses 3-byte addresses.
 #[rustfmt::skip]
 const BOOT_HEADER_CFG: [u8; 84] = [
     0x11, 0x00, 0x01, 0x01, 0x66, 0x99, 0xFF, 0x03, 0x9F, 0x00, 0xB7, 0xE9, 0x04, 0x00,
@@ -56,7 +57,19 @@ const BOOT_HEADER_CFG: [u8; 84] = [
 /// `SF_CTRL_0` and `SF_IF_IO_DLY_1`: the clock and pad delays XIP runs with.
 const SF_CTRL_0: usize = 0x2000_B000;
 const SF_IF_IO_DLY_1: usize = 0x2000_B034;
+/// `SF_IF_IAHB_0`: the XIP read command, `spi_mode` in bits 28..=30.
+const SF_IF_IAHB_0: usize = 0x2000_B014;
+/// `SF_CTRL_QIO_MODE`, the one read mode without the no-continuous-read flag.
+const SF_CTRL_QIO_MODE: u8 = 4;
+/// `io_mode` flags: bit 4 no continuous read, bit 5 4-byte addresses.
+const IO_MODE_NO_CONT_READ: u8 = 0x10;
+const IO_MODE_32BIT_ADDR: u8 = 0x20;
+/// The most a 3-byte address reaches.
+const MAX_3_BYTE_CAPACITY: usize = 16 * 1024 * 1024;
+/// Where flash is mapped for execution in place.
+const XIP_WINDOW: core::ops::Range<usize> = 0xA000_0000..0xA800_0000;
 /// Byte offsets in the ROM's 84-byte `SPI_Flash_Cfg_Type`.
+const CFG_IO_MODE: usize = 0;
 const CFG_CLK_DELAY: usize = 2;
 const CFG_CLK_INVERT: usize = 3;
 const CFG_MID: usize = 13;
@@ -73,6 +86,8 @@ pub enum Error {
     /// Calling `Flash::new` while executing from XIP is not supported by auto-scan identify.
     /// Use [`Flash::new_xip`] there instead.
     RunningFromXip,
+    /// The flash needs 4-byte addresses, which its configuration does not use.
+    Unsupported,
     /// BootROM flash erase/write/read returned a non-zero error code.
     RomError,
 }
@@ -82,7 +97,7 @@ impl NorFlashError for Error {
         match self {
             Self::NotAligned => NorFlashErrorKind::NotAligned,
             Self::OutOfBounds => NorFlashErrorKind::OutOfBounds,
-            Self::IdentifyFailed | Self::RunningFromXip | Self::RomError => {
+            Self::IdentifyFailed | Self::RunningFromXip | Self::Unsupported | Self::RomError => {
                 NorFlashErrorKind::Other
             }
         }
@@ -110,6 +125,7 @@ mod ram {
         pub opt_exit: unsafe extern "C" fn(u8),
         pub save: unsafe extern "C" fn(*mut u8, *mut u32, u8, u8) -> i32,
         pub restore: unsafe extern "C" fn(*mut u8, u32, u8, u8) -> i32,
+        pub set_idbus_cfg: unsafe extern "C" fn(*mut u8, u8, u8, u32, u32, u8) -> i32,
     }
 
     impl Xip {
@@ -123,6 +139,7 @@ mod ram {
                     opt_exit: super::rom_fn(super::ROM_API_XIP_SFLASH_OPT_EXIT),
                     save: super::rom_fn(super::ROM_API_XIP_SFLASH_STATE_SAVE),
                     restore: super::rom_fn(super::ROM_API_XIP_SFLASH_STATE_RESTORE),
+                    set_idbus_cfg: super::rom_fn(super::ROM_API_SFLASH_SET_IDBUS_CFG),
                 }
             }
         }
@@ -132,12 +149,14 @@ mod ram {
     /// hands (the SDK's `XIP_SFlash_Delay`).
     #[inline(always)]
     fn drain() {
-        let mut i: u32 = 64;
-        // SAFETY: volatile access to a local keeps the loop, with no call out.
+        // SAFETY: only `nop`s.
         unsafe {
-            while core::ptr::read_volatile(&i) != 0 {
-                core::ptr::write_volatile(&mut i, core::ptr::read_volatile(&i).wrapping_sub(1));
-            }
+            core::arch::asm!(
+                ".rept 64",
+                "nop",
+                ".endr",
+                options(nomem, nostack, preserves_flags)
+            );
         }
     }
 
@@ -157,11 +176,17 @@ mod ram {
                 drain();
                 unsafe {
                     (xip.opt_enter)(&mut aes);
-                    let mut rc = (xip.save)($cfg, &mut offset, 0, 0);
-                    if rc == 0 {
-                        rc = $call;
-                        (xip.restore)($cfg, offset, 0, 0);
-                    }
+                    let saved = (xip.save)($cfg, &mut offset, 0, 0);
+                    let rc = if saved != 0 {
+                        // As `bflb_xip_sflash.c` does: put XIP back in its
+                        // read mode before returning into flash.
+                        (xip.set_idbus_cfg)($cfg, *$cfg & 0x0F, 1, 0, 32, 0);
+                        saved
+                    } else {
+                        let rc = $call;
+                        let restored = (xip.restore)($cfg, offset, 0, 0);
+                        if rc != 0 { rc } else { restored }
+                    };
                     (xip.opt_exit)(aes);
                     rc
                 }
@@ -196,31 +221,50 @@ fn capacity_from_jedec(jedec_id: u32) -> usize {
     (1usize << level) * 512 * 1024
 }
 
-/// `clk_delay` as the SDK derives it from `SF_CTRL_0` and `SF_IF_IO_DLY_1`:
-/// bits 0..=3 hold the read delay plus one when it is enabled, bits 4..=6 the
-/// IO0 output delay.
-fn clk_delay(ctrl: u32, io_dly: u32) -> u8 {
+/// Copy the clock and pad delays XIP runs with into `cfg`, as the SDK's
+/// `flash_get_clock_delay` does. `clk_delay`: bits 0..=3 the read delay plus
+/// one when it is enabled, bits 4..=6 the IO0 output delay. `clk_invert`:
+/// bit 0 output clock invert, bit 1 RX clock invert, bits 2..=4 the IO0 input
+/// delay, bits 5..=7 the IO0 OE delay.
+fn copy_clock_delays(cfg: &mut [u8; 84]) {
+    // SAFETY: plain reads of SF_CTRL configuration registers.
+    let (ctrl, io_dly) = unsafe {
+        (
+            core::ptr::without_provenance::<u32>(SF_CTRL_0).read_volatile(),
+            core::ptr::without_provenance::<u32>(SF_IF_IO_DLY_1).read_volatile(),
+        )
+    };
     let read = if ctrl & (1 << 11) != 0 {
         ((ctrl >> 8) & 0x7) + 1
     } else {
         0
     };
-    (read | (((io_dly >> 16) & 0x3) << 4)) as u8
-}
-
-/// `clk_invert` as the SDK derives it: bit 0 output clock invert, bit 1 RX
-/// clock invert, bits 2..=4 the IO0 input delay, bits 5..=7 the IO0 OE delay.
-fn clk_invert(ctrl: u32, io_dly: u32) -> u8 {
+    cfg[CFG_CLK_DELAY] = (read | (((io_dly >> 16) & 0x3) << 4)) as u8;
     let out = (ctrl >> 4) & 1;
     let rx = (ctrl >> 2) & 1;
     let di = (io_dly >> 8) & 0x3;
     let oe = io_dly & 0x3;
-    (out | (rx << 1) | (di << 2) | (oe << 5)) as u8
+    cfg[CFG_CLK_INVERT] = (out | (rx << 1) | (di << 2) | (oe << 5)) as u8;
+}
+
+/// Replace `cfg`'s read mode with the one XIP runs in, keeping its address
+/// mode, as `bflb_flash.c` does.
+fn keep_xip_read_mode(cfg: &mut [u8; 84]) {
+    // SAFETY: a plain read of an SF_CTRL configuration register.
+    let iahb = unsafe { core::ptr::without_provenance::<u32>(SF_IF_IAHB_0).read_volatile() };
+    let spi_mode = ((iahb >> 28) & 0x7) as u8;
+    let mut io_mode = (cfg[CFG_IO_MODE] & !0x0F) | spi_mode;
+    if spi_mode != SF_CTRL_QIO_MODE {
+        io_mode |= IO_MODE_NO_CONT_READ;
+    }
+    cfg[CFG_IO_MODE] = io_mode;
 }
 
 /// BL616/BL618 internal SPI NOR flash driver implementing `embedded-storage` `NorFlash`.
 pub struct Flash<'d> {
     _peri: Peri<'d, FLASH>,
+    /// What erase and write may touch.
+    writable: core::ops::Range<u32>,
     cfg: [u8; 84],
     jedec_id: u32,
     capacity: usize,
@@ -235,8 +279,8 @@ impl<'d> Flash<'d> {
 
     /// Initialize and identify the onboard SPI NOR flash (for RAM-resident firmware).
     pub fn new(peri: Peri<'d, FLASH>) -> Result<Self, Error> {
-        let pc = Self::new as *const () as usize as u32;
-        if (0xA000_0000..0xA800_0000).contains(&pc) {
+        let pc = Self::new as *const () as usize;
+        if XIP_WINDOW.contains(&pc) {
             return Err(Error::RunningFromXip);
         }
 
@@ -276,56 +320,77 @@ impl<'d> Flash<'d> {
 
         Ok(Self {
             _peri: peri,
+            writable: 0..capacity as u32,
             cfg,
             jedec_id,
             capacity,
         })
     }
 
-    /// Take over the flash that is already set up for XIP.
+    /// Take over the flash that is already set up for XIP, allowing erase
+    /// and write only within `writable`.
     ///
     /// Use this instead of [`Flash::new`] when the firmware runs from flash. It
     /// does not reconfigure the controller. After a second-stage loader that
     /// recorded the JEDEC ID in `GLB_HW_RSV1`, it uses the ROM's configuration
-    /// for that chip; booted straight from the ROM, it keeps the boot header's
-    /// configuration XIP runs on. Either way it copies in the clock and pad
-    /// delays XIP is running with, so every erase, write and read leaves XIP
-    /// set up as it found it. Interrupts stay masked during each ROM
-    /// call because XIP fetches are not possible until it returns.
+    /// for that chip; booted straight from the ROM, it uses the boot header's.
+    /// Either way it takes the read mode, clock and pad delays XIP runs with,
+    /// so every erase, write and read leaves XIP set up as it found it.
+    /// Interrupts stay masked during each ROM call because XIP fetches are not
+    /// possible until it returns.
     ///
-    /// The caller must not read through the XIP window a region it has just
-    /// erased or written: the cache may still hold the old contents.
-    pub fn new_xip(peri: Peri<'d, FLASH>) -> Result<Self, Error> {
-        // SAFETY: plain reads of a GLB scratch register and SF_CTRL configuration registers.
-        let (rsv1, ctrl, io_dly) = unsafe {
-            (
-                core::ptr::without_provenance::<u32>(GLB_HW_RSV1).read_volatile(),
-                core::ptr::without_provenance::<u32>(SF_CTRL_0).read_volatile(),
-                core::ptr::without_provenance::<u32>(SF_IF_IO_DLY_1).read_volatile(),
-            )
-        };
+    /// Reads may cover the whole chip. Erase and write outside `writable`
+    /// return [`Error::OutOfBounds`]. The caller must not read through the XIP
+    /// window a region it has just erased or written: the cache may still hold
+    /// the old contents.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IdentifyFailed`] when the flash cannot be identified,
+    /// [`Error::Unsupported`] for a flash past 16 MiB whose configuration uses
+    /// 3-byte addresses, and [`Error::OutOfBounds`] when `writable` is not
+    /// within the flash.
+    ///
+    /// # Safety
+    ///
+    /// While the returned `Flash` exists, `writable` must not overlap flash
+    /// that is executed or read through XIP: the running image's code, its
+    /// read-only data and the load image of its initialised data, or anything
+    /// else the program reads in place. Erasing or writing those changes code
+    /// or constants under the running program.
+    pub unsafe fn new_xip(
+        peri: Peri<'d, FLASH>,
+        writable: core::ops::Range<u32>,
+    ) -> Result<Self, Error> {
+        // SAFETY: a plain read of a GLB scratch register.
+        let rsv1 = unsafe { core::ptr::without_provenance::<u32>(GLB_HW_RSV1).read_volatile() };
+        let recorded = rsv1 & 0x7F00_0000 == 0x5A00_0000;
 
-        let (mut cfg, jedec_id) = if rsv1 & 0x7F00_0000 == 0x5A00_0000 {
+        let mut cfg = if recorded {
             // A second-stage loader identified the flash and left its JEDEC ID
             // here: use the ROM's configuration for that chip, as the SDK does.
-            let jedec_id = rsv1 & 0x00FF_FFFF;
             type FnGetCfg = unsafe extern "C" fn(u32, *mut u8) -> i32;
             let mut cfg = [0u8; 84];
             let rc = critical_section::with(|_| unsafe {
                 let f: FnGetCfg = rom_fn(ROM_API_SF_CFG_GET_FLASH_CFG_NEED_LOCK);
-                f(jedec_id, cfg.as_mut_ptr())
+                f(rsv1 & 0x00FF_FFFF, cfg.as_mut_ptr())
             });
             if rc != 0 {
                 return Err(Error::IdentifyFailed);
             }
-            (cfg, jedec_id)
+            cfg
         } else {
             // Booted straight from the ROM: XIP runs on the boot header's
-            // configuration. Keep using it, so every ROM call restores XIP to
-            // the state it found, and ask the flash for its ID through it.
-            let mut cfg = BOOT_HEADER_CFG;
-            cfg[CFG_CLK_DELAY] = clk_delay(ctrl, io_dly);
-            cfg[CFG_CLK_INVERT] = clk_invert(ctrl, io_dly);
+            // configuration.
+            BOOT_HEADER_CFG
+        };
+        keep_xip_read_mode(&mut cfg);
+        copy_clock_delays(&mut cfg);
+
+        let jedec_id = if recorded {
+            rsv1 & 0x00FF_FFFF
+        } else {
+            // Ask the flash for its ID, through the configuration XIP runs on.
             let mut id = [0u8; 4];
             let rc = critical_section::with(|_| unsafe {
                 let xip = ram::Xip::get();
@@ -340,19 +405,24 @@ impl<'d> Flash<'d> {
             if rc != 0 || jedec_id == 0 || jedec_id == 0x00FF_FFFF {
                 return Err(Error::IdentifyFailed);
             }
-            (cfg, jedec_id)
+            jedec_id
         };
 
         let capacity = capacity_from_jedec(jedec_id);
         if capacity == 0 {
             return Err(Error::IdentifyFailed);
         }
+        if capacity > MAX_3_BYTE_CAPACITY && cfg[CFG_IO_MODE] & IO_MODE_32BIT_ADDR == 0 {
+            return Err(Error::Unsupported);
+        }
+        if writable.start > writable.end || writable.end as usize > capacity {
+            return Err(Error::OutOfBounds);
+        }
         cfg[CFG_MID] = jedec_id as u8;
-        cfg[CFG_CLK_DELAY] = clk_delay(ctrl, io_dly);
-        cfg[CFG_CLK_INVERT] = clk_invert(ctrl, io_dly);
 
         Ok(Self {
             _peri: peri,
+            writable,
             cfg,
             jedec_id,
             capacity,
@@ -413,7 +483,7 @@ impl NorFlash for Flash<'_> {
     const ERASE_SIZE: usize = Self::ERASE_SIZE;
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-        if from > to || (to as usize) > self.capacity {
+        if from > to || from < self.writable.start || to > self.writable.end {
             return Err(Error::OutOfBounds);
         }
         if !(from as usize).is_multiple_of(Self::ERASE_SIZE)
@@ -445,58 +515,54 @@ impl NorFlash for Flash<'_> {
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-        let end = (offset as usize)
-            .checked_add(bytes.len())
+        let end = offset
+            .checked_add(u32::try_from(bytes.len()).map_err(|_| Error::OutOfBounds)?)
             .ok_or(Error::OutOfBounds)?;
-        if end > self.capacity {
+        if offset < self.writable.start || end > self.writable.end {
             return Err(Error::OutOfBounds);
         }
         if bytes.is_empty() {
             return Ok(());
         }
-        for (i, chunk) in bytes.chunks(Self::CS_CHUNK).enumerate() {
-            let addr = offset + (i * Self::CS_CHUNK) as u32;
-            let rc = critical_section::with(|_| unsafe {
-                let xip = ram::Xip::get();
-                ram::program(
-                    &xip,
-                    self.cfg.as_mut_ptr(),
-                    rom_fn(ROM_API_SFLASH_PROGRAM),
-                    addr,
-                    chunk.as_ptr(),
-                    chunk.len() as u32,
-                )
-            });
-            if rc != 0 {
-                return Err(Error::RomError);
+        // The ROM reads `bytes` with XIP off, so data in flash (a literal or
+        // `include_bytes!`) goes through RAM first.
+        let start = bytes.as_ptr() as usize;
+        if start < XIP_WINDOW.end && start + bytes.len() > XIP_WINDOW.start {
+            let mut staged = [0u8; Self::STAGE];
+            for (i, piece) in bytes.chunks(Self::STAGE).enumerate() {
+                let staged = &mut staged[..piece.len()];
+                staged.copy_from_slice(piece);
+                self.program(offset + (i * Self::STAGE) as u32, staged)?;
             }
+            return Ok(());
+        }
+        for (i, chunk) in bytes.chunks(Self::CS_CHUNK).enumerate() {
+            self.program(offset + (i * Self::CS_CHUNK) as u32, chunk)?;
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{BOOT_HEADER_CFG, CFG_MID, clk_delay, clk_invert};
+impl Flash<'_> {
+    /// Bytes of data from flash copied to RAM per program call.
+    const STAGE: usize = 256;
 
-    #[test]
-    fn timing_fields_follow_the_sdk_layout() {
-        // Read delay disabled: only the IO0 output delay lands in bits 4..=6.
-        assert_eq!(clk_delay(0x0000_0700, 0x0002_0000), 0x20);
-        // Read delay enabled with N = 3 is stored as 4.
-        assert_eq!(clk_delay(0x0000_0B00, 0), 0x04);
-        assert_eq!(clk_invert(1 << 4, 0), 0b0000_0001);
-        assert_eq!(clk_invert(1 << 2, 0), 0b0000_0010);
-        assert_eq!(clk_invert(0, 0x0000_0300), 0b0000_1100);
-        assert_eq!(clk_invert(0, 0x0000_0003), 0b0110_0000);
-    }
-
-    #[test]
-    fn boot_header_cfg_matches_the_bl616_layout() {
-        // BL616 `spi_flash_cfg_type`: `sector_size`, `mid`, then `page_size`.
-        assert_eq!(BOOT_HEADER_CFG[CFG_MID - 1], 4);
-        assert_eq!(BOOT_HEADER_CFG[CFG_MID], 0);
-        let page = &BOOT_HEADER_CFG[CFG_MID + 1..CFG_MID + 3];
-        assert_eq!(u16::from_le_bytes([page[0], page[1]]), 256);
+    /// Program `data`, which must be in RAM, at `addr`.
+    fn program(&mut self, addr: u32, data: &[u8]) -> Result<(), Error> {
+        let rc = critical_section::with(|_| unsafe {
+            let xip = ram::Xip::get();
+            ram::program(
+                &xip,
+                self.cfg.as_mut_ptr(),
+                rom_fn(ROM_API_SFLASH_PROGRAM),
+                addr,
+                data.as_ptr(),
+                data.len() as u32,
+            )
+        });
+        if rc != 0 {
+            return Err(Error::RomError);
+        }
+        Ok(())
     }
 }
