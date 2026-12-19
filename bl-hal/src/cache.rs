@@ -11,18 +11,17 @@
 /// loader, for instance) must invalidate the cache itself afterwards.
 pub fn enable_icache() {
     #[cfg(target_arch = "riscv32")]
-    // SAFETY: T-Head `fence`/`fence.i`, `icache.iall` and the `MHCR`
-    // read-modify-write only change cache state; the cache is invalidated
-    // before it is enabled, so no stale line can be fetched.
-    unsafe {
-        core::arch::asm!(
-            ".word 0x0ff0000f", // fence
-            ".word 0x0000100f", // fence.i
-            ".word 0x0100000b", // icache.iall
-            "csrsi 0x7c1, 1",   // MHCR.IE
-            ".word 0x0ff0000f",
-            ".word 0x0000100f",
-            options(nostack, preserves_flags),
-        );
+    {
+        riscv::asm::fence();
+        riscv::asm::fence_i();
+        // SAFETY: `icache.iall` and setting `MHCR.IE` only change cache state;
+        // the cache is invalidated before it is enabled, so no stale line can
+        // be fetched.
+        unsafe {
+            xuantie_riscv::asm::icache_iall();
+            xuantie_riscv::register::mhcr::set_ie();
+        }
+        riscv::asm::fence();
+        riscv::asm::fence_i();
     }
 }
