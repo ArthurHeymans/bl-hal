@@ -8,8 +8,9 @@ use crate::pac::hbn::vals::RootClkSel1;
 static XCLK_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
 static XCLK_IS_RC32M: AtomicBool = AtomicBool::new(false);
 static UART_HZ: AtomicU32 = AtomicU32::new(crate::XTAL_HZ);
-/// Packed AUPLL lease state: `(rate_code << 8) | refcount`.
+/// Packed AUPLL lease state: bit 16 = settling, bits 15..8 = rate code, bits 7..0 = refcount.
 static AUPLL_STATE: AtomicU32 = AtomicU32::new(0);
+const AUPLL_SETTLING: u32 = 1 << 16;
 
 /// Hardware-bounded UART clock divider (1..=8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -176,10 +177,11 @@ impl Drop for AudioPllLease {
         let mut cur = AUPLL_STATE.load(Ordering::Acquire);
         loop {
             let users = (cur & 0xFF) as u8;
+            // Clear `AUPLL_SETTLING` if the last lease drops so an unwind cannot leak it.
             let next = if users <= 1 {
                 0
             } else {
-                (cur & 0xFF00) | u32::from(users - 1)
+                (cur & (AUPLL_SETTLING | 0xFF00)) | u32::from(users - 1)
             };
             match AUPLL_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
@@ -195,12 +197,12 @@ fn claim_audio_pll_slot(rate: AudioPllRate, out_hz: u32) -> Result<AudioPllLease
     let mut cur = AUPLL_STATE.load(Ordering::Acquire);
     loop {
         let users = (cur & 0xFF) as u8;
-        let active_code = cur >> 8;
+        let active_code = (cur >> 8) & 0xFF;
         if users > 0 && active_code != code {
             return Err(AudioPllError::Conflict);
         }
         let next_users = users.checked_add(1).ok_or(AudioPllError::Conflict)?;
-        let next = (code << 8) | u32::from(next_users);
+        let next = (cur & AUPLL_SETTLING) | (code << 8) | u32::from(next_users);
         match AUPLL_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return Ok(AudioPllLease { out_hz }),
             Err(v) => cur = v,
@@ -233,6 +235,7 @@ pub(crate) fn acquire_audio_pll(rate: AudioPllRate) -> Result<AudioPllLease, Aud
     const POSTDIV: u8 = 20;
 
     let mut need_settle = false;
+    let mut wait_settle = false;
     let lease = critical_section::with(|_| {
         let lease = claim_audio_pll_slot(rate, out_hz)?;
         let cci = pac::CCI;
@@ -249,9 +252,11 @@ pub(crate) fn acquire_audio_pll(rate: AudioPllRate) -> Result<AudioPllLease, Aud
             && cfg8.en_div5()
             && cfg8.en_div6()
         {
+            wait_settle = (AUPLL_STATE.load(Ordering::Acquire) & AUPLL_SETTLING) != 0;
             return Ok(lease);
         }
 
+        AUPLL_STATE.fetch_or(AUPLL_SETTLING, Ordering::Release);
         cci.audio_pll_cfg0().modify(|w| {
             w.set_pu(false);
             w.set_pu_sfreg(false);
@@ -310,6 +315,12 @@ pub(crate) fn acquire_audio_pll(rate: AudioPllRate) -> Result<AudioPllLease, Aud
     })?;
 
     if need_settle {
+        let _clear = embassy_hal_internal::drop::OnDrop::new(|| {
+            AUPLL_STATE.fetch_and(!AUPLL_SETTLING, Ordering::Release);
+        });
+        pll_delay_us(75);
+    } else if wait_settle {
+        // Safe even if preempting the first configurator on a single-hart MCU.
         pll_delay_us(75);
     }
 
