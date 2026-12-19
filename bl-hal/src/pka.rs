@@ -147,14 +147,23 @@ impl<'d> Pka<'d> {
     /// Clear PKA working registers synchronously and disable the PKA engine so no secret
     /// coordinates remain in the register file or command queue.
     fn scrub_regs(&mut self) {
+        Self::scrub_regs_hw();
+    }
+
+    fn scrub_regs_hw() {
+        let mut this = Self {
+            _marker: PhantomData,
+        };
+        // Abort any hung op, flush the command FIFO, and clear stale `int` before zeroing.
+        this.reset();
         let zeros = [0u8; 32];
         for reg in [
             R_PX, R_PY, R_RX, R_RY, R_RZ, R_T1, R_T2, R_T3, R_T4, R_T5, R_T6, R_DX, R_DY, R_DZ,
         ] {
-            self.write_be(reg, &zeros);
+            this.write_be(reg, &zeros);
         }
         // Flush the PKA instruction queue synchronously before clearing `en`.
-        let _ = self.movdat(R_T6, R_T6, true);
+        let _ = this.movdat(R_T6, R_T6, true);
         pac::SEC_ENG
             .se_pka_0_ctrl_0()
             .write_value(pac::sec_eng::regs::SePkaCtrl0(0));
@@ -716,9 +725,11 @@ impl<'d> Pka<'d> {
         {
             return Err(Error::InvalidLength);
         }
+        // Scrub PKA registers and disable the engine even if init fails or future is cancelled.
+        let _scrub_guard = embassy_hal_internal::drop::OnDrop::new(Self::scrub_regs_hw);
         self.init_p256_constants()?;
 
-        let res = async {
+        async {
             self.write_be(R_T1, px_be);
             self.write_be(R_T2, py_be);
             self.mmul(R_PX, R_T1, R_R2, true)?;
@@ -761,9 +772,7 @@ impl<'d> Pka<'d> {
 
             Ok((self.read_be(R_T1)?, self.read_be(R_T2)?))
         }
-        .await;
-        self.scrub_regs();
-        res
+        .await
     }
 }
 
