@@ -68,6 +68,9 @@ const IO_MODE_32BIT_ADDR: u8 = 0x20;
 const MAX_3_BYTE_CAPACITY: usize = 16 * 1024 * 1024;
 /// Where flash is mapped for execution in place.
 const XIP_WINDOW: core::ops::Range<usize> = 0xA000_0000..0xA800_0000;
+/// `SF_ID0_OFFSET`: the flash offset mapped at the start of [`XIP_WINDOW`].
+#[cfg(all(feature = "rt", target_arch = "riscv32"))]
+const SF_ID0_OFFSET: usize = 0x2000_B0A0;
 /// Byte offsets in the ROM's 84-byte `SPI_Flash_Cfg_Type`.
 const CFG_IO_MODE: usize = 0;
 const CFG_CLK_DELAY: usize = 2;
@@ -247,6 +250,37 @@ fn copy_clock_delays(cfg: &mut [u8; 84]) {
     cfg[CFG_CLK_INVERT] = (out | (rx << 1) | (di << 2) | (oe << 5)) as u8;
 }
 
+/// The flash range the running image occupies: see
+/// [`Flash::new_xip_outside_image`]. Empty when it does not run from flash.
+#[cfg(all(feature = "rt", target_arch = "riscv32"))]
+fn running_image() -> core::ops::Range<u32> {
+    unsafe extern "C" {
+        static __etext: u8;
+        static __erodata: u8;
+        static __sdata: u8;
+        static __edata: u8;
+        static __sidata: u8;
+    }
+    let (etext, erodata, sdata, edata, sidata) = (
+        &raw const __etext as usize,
+        &raw const __erodata as usize,
+        &raw const __sdata as usize,
+        &raw const __edata as usize,
+        &raw const __sidata as usize,
+    );
+    let in_xip = |end: &usize| *end > XIP_WINDOW.start && *end <= XIP_WINDOW.end;
+    let Some(end) = [etext, erodata, sidata + (edata - sdata)]
+        .into_iter()
+        .filter(in_xip)
+        .max()
+    else {
+        return 0..0;
+    };
+    // SAFETY: a plain read of an SF_CTRL configuration register.
+    let offset = unsafe { core::ptr::without_provenance::<u32>(SF_ID0_OFFSET).read_volatile() };
+    offset..offset + (end - XIP_WINDOW.start) as u32
+}
+
 /// Replace `cfg`'s read mode with the one XIP runs in, keeping its address
 /// mode, as `bflb_flash.c` does.
 fn keep_xip_read_mode(cfg: &mut [u8; 84]) {
@@ -265,6 +299,8 @@ pub struct Flash<'d> {
     _peri: Peri<'d, FLASH>,
     /// What erase and write may touch.
     writable: core::ops::Range<u32>,
+    /// What erase and write must not touch, inside `writable`.
+    protected: core::ops::Range<u32>,
     cfg: [u8; 84],
     jedec_id: u32,
     capacity: usize,
@@ -321,6 +357,7 @@ impl<'d> Flash<'d> {
         Ok(Self {
             _peri: peri,
             writable: 0..capacity as u32,
+            protected: 0..0,
             cfg,
             jedec_id,
             capacity,
@@ -423,10 +460,33 @@ impl<'d> Flash<'d> {
         Ok(Self {
             _peri: peri,
             writable,
+            protected: 0..0,
             cfg,
             jedec_id,
             capacity,
         })
+    }
+
+    /// [`Flash::new_xip`] for the whole chip except the running image, which
+    /// erase and write refuse with [`Error::OutOfBounds`].
+    ///
+    /// The image is what riscv-rt's linker script places in flash: `.text`
+    /// up to `__etext`, `.rodata` up to `__erodata` and the load image of
+    /// `.data`, mapped from the offset XIP currently runs at. Everything safe
+    /// code can execute or read in place is in there, so this needs no
+    /// promise from the caller.
+    ///
+    /// # Errors
+    ///
+    /// As [`Flash::new_xip`].
+    #[cfg(all(feature = "rt", target_arch = "riscv32"))]
+    pub fn new_xip_outside_image(peri: Peri<'d, FLASH>) -> Result<Self, Error> {
+        // SAFETY: the whole chip is writable here, and `protected` is set to
+        // the running image below, before the `Flash` is handed out.
+        let mut flash = unsafe { Self::new_xip(peri, 0..0)? };
+        flash.writable = 0..flash.capacity as u32;
+        flash.protected = running_image();
+        Ok(flash)
     }
 
     /// 24-bit JEDEC ID (e.g. `0x1660c8` for GigaDevice GD25LQ32).
@@ -483,7 +543,7 @@ impl NorFlash for Flash<'_> {
     const ERASE_SIZE: usize = Self::ERASE_SIZE;
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-        if from > to || from < self.writable.start || to > self.writable.end {
+        if from > to || !self.may_write(from, to) {
             return Err(Error::OutOfBounds);
         }
         if !(from as usize).is_multiple_of(Self::ERASE_SIZE)
@@ -518,7 +578,7 @@ impl NorFlash for Flash<'_> {
         let end = offset
             .checked_add(u32::try_from(bytes.len()).map_err(|_| Error::OutOfBounds)?)
             .ok_or(Error::OutOfBounds)?;
-        if offset < self.writable.start || end > self.writable.end {
+        if !self.may_write(offset, end) {
             return Err(Error::OutOfBounds);
         }
         if bytes.is_empty() {
@@ -546,6 +606,13 @@ impl NorFlash for Flash<'_> {
 impl Flash<'_> {
     /// Bytes of data from flash copied to RAM per program call.
     const STAGE: usize = 256;
+
+    /// Whether erase and write may touch `from..to`.
+    fn may_write(&self, from: u32, to: u32) -> bool {
+        let inside = from >= self.writable.start && to <= self.writable.end;
+        let clear = from == to || to <= self.protected.start || from >= self.protected.end;
+        inside && clear
+    }
 
     /// Program `data`, which must be in RAM, at `addr`.
     fn program(&mut self, addr: u32, data: &[u8]) -> Result<(), Error> {
