@@ -1,7 +1,7 @@
 //! Statics in WRAM via [`crate::wram_bss!`].
 //!
-//! The `memory-x` layout zeroes `.wram_bss` at reset instead of loading initializers, so an
-//! initializer written on a static placed there is silently dropped. [`WramCell`] is valid as
+//! The `memory-x` and `rt` layout zeroes `.wram_bss` at reset instead of loading initializers, so
+//! an initializer written on a static placed there is silently dropped. [`WramCell`] is valid as
 //! all-zero bytes for every `T`. Its value is either the zeroed memory itself
 //! ([`WramCell::take_zeroed`], for `T: bytemuck::Zeroable`) or set at runtime with
 //! [`WramCell::init`].
@@ -20,12 +20,13 @@ pub struct WramCell<T> {
 unsafe impl<T: Send> Sync for WramCell<T> {}
 
 impl<T> WramCell<T> {
-    /// All-zero cell. Use [`crate::wram_bss!`], which also places it in `.wram_bss`.
+    /// Zero-initialized cell. Use [`crate::wram_bss!`], which places it in `.wram_bss` on
+    /// `riscv32`.
     #[doc(hidden)]
     pub const fn new() -> Self {
         Self {
             taken: AtomicBool::new(false),
-            value: UnsafeCell::new(MaybeUninit::uninit()),
+            value: UnsafeCell::new(MaybeUninit::zeroed()),
         }
     }
 
@@ -65,7 +66,7 @@ impl<T> WramCell<T> {
         {
             unsafe extern "C" {
                 // Defined only by layouts that place `.wram_bss` and zero it at reset (bl-hal's
-                // `memory-x` layout). Without it, `taken` could hold stale data.
+                // `memory-x` + `rt` layout). Without it, `taken` could hold stale data.
                 static __wram_bss_zeroed: u8;
             }
             core::hint::black_box(&raw const __wram_bss_zeroed);
@@ -78,7 +79,7 @@ impl<T> WramCell<T> {
     }
 }
 
-/// Declare a `static` [`WramCell`] in WRAM (`.wram_bss`, `memory-x` layout).
+/// Declare a `static` [`WramCell`] in WRAM (`.wram_bss`, `memory-x` + `rt` layout).
 ///
 /// ```ignore
 /// bl_hal::wram_bss! {
@@ -90,13 +91,15 @@ impl<T> WramCell<T> {
 /// ```
 ///
 /// The layout must place `.wram_bss`, zero it at reset and define `__wram_bss_zeroed`;
-/// `memory-x` does. Otherwise using a cell fails to link.
+/// `memory-x` with `rt` does. Otherwise using a cell fails to link on `riscv32`.
 #[macro_export]
 macro_rules! wram_bss {
     ($($(#[$m:meta])* $vis:vis static $name:ident: $ty:ty;)+) => {
         $(
             $(#[$m])*
-            #[unsafe(link_section = ".wram_bss")]
+            // SAFETY: on `riscv32`, `uninit()` references `__wram_bss_zeroed` so linking fails
+            // unless the layout zeroes `.wram_bss` at reset, matching `MaybeUninit::zeroed()`.
+            #[cfg_attr(target_arch = "riscv32", unsafe(link_section = ".wram_bss"))]
             $vis static $name: $crate::wram::WramCell<$ty> = $crate::wram::WramCell::new();
         )+
     };
