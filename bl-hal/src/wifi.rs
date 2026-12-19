@@ -1623,7 +1623,8 @@ impl<'d> Wifi<'d> {
         let start_us = mtime_now_us();
         while mtime_now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
-                if copied >= 30
+                // Need 30-byte header + 4-byte FCS before slicing `[30..copied - 4]`.
+                if copied >= 34
                     && rx_buf[0] == 0x10
                     && rx_buf[4..10] == self.mac
                     && rx_buf[10..16] == ap.bssid
@@ -1679,6 +1680,236 @@ impl<'d> Wifi<'d> {
     }
 
     #[cfg(feature = "wifi-net")]
+    #[allow(clippy::too_many_arguments)]
+    fn four_way_handshake(
+        &mut self,
+        ap: &ApInfo,
+        akm: FourWayAkm,
+        pmk: &[u8; 32],
+        snonce: &[u8; 32],
+        rsn_ie: &[u8],
+        rsnxe: Option<&[u8]>,
+        timeout_ms: u32,
+    ) -> Result<FourWayKeys, Error> {
+        use crate::wifi_wpa2::{
+            aes_key_unwrap, derive_ptk, eapol_key_mic, parse_gtk_kde, verify_eapol_key_mic,
+        };
+        #[cfg(feature = "wifi-wpa3")]
+        use crate::wifi_wpa3::{
+            IgtkSession, derive_ptk_sha256, eapol_key_mic_cmac, verify_eapol_key_mic_cmac,
+        };
+
+        const ETHERTYPE_EAPOL: u16 = 0x888E;
+        const EAPOL_KEY: u8 = 3;
+        const RSN_KEY_DESC: u8 = 2;
+        const KEY_INFO_PAIRWISE: u16 = 0x0008;
+        const KEY_INFO_INSTALL: u16 = 0x0040;
+        const KEY_INFO_ACK: u16 = 0x0080;
+        const KEY_INFO_MIC: u16 = 0x0100;
+        const KEY_INFO_SECURE: u16 = 0x0200;
+        const KEY_INFO_ENC_KEY_DATA: u16 = 0x1000;
+        const M1_REQUIRED: u16 = KEY_INFO_PAIRWISE | KEY_INFO_ACK;
+        const M1_MASK: u16 = M1_REQUIRED | KEY_INFO_MIC;
+        const M3_REQUIRED: u16 = KEY_INFO_PAIRWISE
+            | KEY_INFO_INSTALL
+            | KEY_INFO_ACK
+            | KEY_INFO_MIC
+            | KEY_INFO_SECURE
+            | KEY_INFO_ENC_KEY_DATA;
+
+        let (eapol_ver, key_desc_ver) = match akm {
+            FourWayAkm::Wpa2Psk => (1u8, 2u16),
+            #[cfg(feature = "wifi-wpa3")]
+            FourWayAkm::Wpa3Sae => (2u8, 0u16),
+        };
+
+        let mut eth_buf = [0u8; 512];
+        let start_us = mtime_now_us();
+        let dur_us = u64::from(timeout_ms).saturating_mul(1000);
+
+        // Wait for EAPOL-Key Message 1 (Pairwise + Ack, no MIC).
+        let (msg1_replay, anonce) = loop {
+            if mtime_now_us().wrapping_sub(start_us) >= dur_us {
+                return Err(Error::ConnectFailed);
+            }
+            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
+                if n >= 14 + 99
+                    && eth_buf[12..14] == ETHERTYPE_EAPOL.to_be_bytes()
+                    && eth_buf[14 + 1] == EAPOL_KEY
+                    && eth_buf[14 + 4] == RSN_KEY_DESC
+                {
+                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
+                    if (key_info & M1_MASK) == M1_REQUIRED {
+                        let mut replay = [0u8; 8];
+                        let mut nonce = [0u8; 32];
+                        replay.copy_from_slice(&eth_buf[14 + 9..14 + 17]);
+                        nonce.copy_from_slice(&eth_buf[14 + 17..14 + 49]);
+                        break (replay, nonce);
+                    }
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        };
+
+        let ptk = match akm {
+            FourWayAkm::Wpa2Psk => {
+                derive_ptk(pmk, &ap.bssid, &self.mac, &anonce, snonce, &mut self.crypto)
+            }
+            #[cfg(feature = "wifi-wpa3")]
+            FourWayAkm::Wpa3Sae => {
+                derive_ptk_sha256(pmk, &ap.bssid, &self.mac, &anonce, snonce, &mut self.crypto)
+            }
+        }
+        .map_err(|_| Error::ConnectFailed)?;
+
+        // Build & send EAPOL-Key Message 2 carrying the Association Request RSN IE (+ RSNXE).
+        let key_data_len = rsn_ie.len() + rsnxe.map_or(0, <[u8]>::len);
+        if key_data_len > 31 {
+            return Err(Error::ConnectFailed);
+        }
+        let eapol_body_len = 95 + key_data_len;
+        let m2_len = 14 + 4 + eapol_body_len;
+        let mut m2 = [0u8; 14 + 4 + 95 + 31];
+        m2[0..6].copy_from_slice(&ap.bssid);
+        m2[6..12].copy_from_slice(&self.mac);
+        m2[12..14].copy_from_slice(&ETHERTYPE_EAPOL.to_be_bytes());
+        let ep = &mut m2[14..m2_len];
+        ep[0] = eapol_ver;
+        ep[1] = EAPOL_KEY;
+        ep[2..4].copy_from_slice(&(eapol_body_len as u16).to_be_bytes());
+        ep[4] = RSN_KEY_DESC;
+        ep[5..7].copy_from_slice(&(KEY_INFO_PAIRWISE | KEY_INFO_MIC | key_desc_ver).to_be_bytes());
+        ep[7..9].copy_from_slice(&16u16.to_be_bytes());
+        ep[9..17].copy_from_slice(&msg1_replay);
+        ep[17..49].copy_from_slice(snonce);
+        ep[97..99].copy_from_slice(&(key_data_len as u16).to_be_bytes());
+        ep[99..99 + rsn_ie.len()].copy_from_slice(rsn_ie);
+        if let Some(xe) = rsnxe {
+            ep[99 + rsn_ie.len()..99 + key_data_len].copy_from_slice(xe);
+        }
+        let mic2 = match akm {
+            FourWayAkm::Wpa2Psk => eapol_key_mic(&ptk.kck, ep, &mut self.crypto),
+            #[cfg(feature = "wifi-wpa3")]
+            FourWayAkm::Wpa3Sae => eapol_key_mic_cmac(&ptk.kck, ep, &mut self.crypto),
+        }
+        .map_err(|_| Error::ConnectFailed)?;
+        ep[81..97].copy_from_slice(&mic2);
+        if !self.send_ethernet(&m2[..m2_len])? {
+            return Err(Error::ConnectFailed);
+        }
+
+        // Wait for EAPOL-Key Message 3 (Pairwise + Install + Ack + MIC + Secure + Encrypted).
+        // Construct `FourWayKeys` right inside the loop so GTK is scrubbed if M4 fails.
+        let (msg3_replay, keys) = loop {
+            if mtime_now_us().wrapping_sub(start_us) >= dur_us {
+                return Err(Error::ConnectFailed);
+            }
+            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
+                if n >= 14 + 99
+                    && eth_buf[12..14] == ETHERTYPE_EAPOL.to_be_bytes()
+                    && eth_buf[14 + 1] == EAPOL_KEY
+                    && eth_buf[14 + 4] == RSN_KEY_DESC
+                {
+                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
+                    if (key_info & M3_REQUIRED) == M3_REQUIRED {
+                        let body_len =
+                            u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
+                        if body_len < 95 || 4 + body_len > n - 14 {
+                            continue;
+                        }
+                        let eapol = &eth_buf[14..14 + 4 + body_len];
+                        if u16::from_be_bytes([eapol[7], eapol[8]]) != 16 {
+                            continue;
+                        }
+                        let replay = u64::from_be_bytes(eapol[9..17].try_into().unwrap());
+                        if replay <= u64::from_be_bytes(msg1_replay) {
+                            continue;
+                        }
+                        let mic_ok = match akm {
+                            FourWayAkm::Wpa2Psk => {
+                                verify_eapol_key_mic(&ptk.kck, eapol, &mut self.crypto)
+                            }
+                            #[cfg(feature = "wifi-wpa3")]
+                            FourWayAkm::Wpa3Sae => {
+                                verify_eapol_key_mic_cmac(&ptk.kck, eapol, &mut self.crypto)
+                            }
+                        };
+                        if !mic_ok {
+                            continue;
+                        }
+                        let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
+                        if 99 + kd_len > eapol.len() {
+                            continue;
+                        }
+                        let mut unwrapped = crate::crypto::SecretBuf::<400>::zeroed();
+                        let Some(ulen) = aes_key_unwrap(
+                            &ptk.kek,
+                            &eapol[99..99 + kd_len],
+                            &mut unwrapped[..],
+                            &mut self.crypto,
+                        ) else {
+                            continue;
+                        };
+                        let Some(parsed_gtk) = parse_gtk_kde(&unwrapped[..ulen]) else {
+                            continue;
+                        };
+                        #[cfg(feature = "wifi-wpa3")]
+                        let parsed_igtk = if matches!(akm, FourWayAkm::Wpa3Sae) {
+                            let Some(igtk) = IgtkSession::parse_igtk_kde(&unwrapped[..ulen]) else {
+                                continue;
+                            };
+                            Some(igtk)
+                        } else {
+                            None
+                        };
+                        let mut replay_bytes = [0u8; 8];
+                        replay_bytes.copy_from_slice(&eapol[9..17]);
+                        break (
+                            replay_bytes,
+                            FourWayKeys {
+                                tk: ptk.tk,
+                                gtk: parsed_gtk,
+                                #[cfg(feature = "wifi-wpa3")]
+                                igtk: parsed_igtk,
+                            },
+                        );
+                    }
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        };
+
+        // Build & send EAPOL-Key Message 4 (Pairwise, MIC, Secure).
+        let mut m4 = [0u8; 14 + 4 + 95];
+        m4[0..6].copy_from_slice(&ap.bssid);
+        m4[6..12].copy_from_slice(&self.mac);
+        m4[12..14].copy_from_slice(&ETHERTYPE_EAPOL.to_be_bytes());
+        let ep4 = &mut m4[14..];
+        ep4[0] = eapol_ver;
+        ep4[1] = EAPOL_KEY;
+        ep4[2..4].copy_from_slice(&95u16.to_be_bytes());
+        ep4[4] = RSN_KEY_DESC;
+        ep4[5..7].copy_from_slice(
+            &(KEY_INFO_PAIRWISE | KEY_INFO_MIC | KEY_INFO_SECURE | key_desc_ver).to_be_bytes(),
+        );
+        ep4[9..17].copy_from_slice(&msg3_replay);
+        let mic4 = match akm {
+            FourWayAkm::Wpa2Psk => eapol_key_mic(&ptk.kck, ep4, &mut self.crypto),
+            #[cfg(feature = "wifi-wpa3")]
+            FourWayAkm::Wpa3Sae => eapol_key_mic_cmac(&ptk.kck, ep4, &mut self.crypto),
+        }
+        .map_err(|_| Error::ConnectFailed)?;
+        ep4[81..97].copy_from_slice(&mic4);
+        if !self.send_ethernet(&m4)? {
+            return Err(Error::ConnectFailed);
+        }
+
+        Ok(keys)
+    }
+
+    #[cfg(feature = "wifi-net")]
     fn join_wpa2(
         &mut self,
         ap: &ApInfo,
@@ -1686,10 +1917,7 @@ impl<'d> Wifi<'d> {
         snonce: [u8; 32],
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        use crate::wifi_wpa2::{
-            CIPHER_CCMP, CcmpSession, aes_key_unwrap, build_rsn_ie, derive_pmk, derive_ptk,
-            eapol_key_mic, parse_gtk_kde, verify_eapol_key_mic,
-        };
+        use crate::wifi_wpa2::{CIPHER_CCMP, CcmpSession, build_rsn_ie, derive_pmk};
 
         self.reset_link();
 
@@ -1708,148 +1936,27 @@ impl<'d> Wifi<'d> {
 
         let aid = self.auth_and_assoc(ap, Some(&rsn_ie), timeout_ms)?;
 
-        // 4-way EAPOL-Key handshake over unencrypted EtherType 0x888E Data frames.
-        let mut eth_buf = [0u8; 512];
-        let start_us = mtime_now_us();
-        let dur_us = u64::from(timeout_ms).saturating_mul(1000);
-
-        // Wait for EAPOL-Key Message 1 (Pairwise + Ack, no MIC)
-        let mut msg1_replay = [0u8; 8];
-        let mut anonce = [0u8; 32];
-        let mut got_msg1 = false;
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
-            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
-                // Ethernet II: dst[6] src[6] ethertype[2] eapol[...]
-                if n >= 14 + 99
-                    && eth_buf[12] == 0x88
-                    && eth_buf[13] == 0x8E
-                    && eth_buf[14 + 1] == 3 // EAPOL-Key
-                    && eth_buf[14 + 4] == 2
-                // RSN Key Descriptor
-                {
-                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
-                    // Pairwise (0x0008) | Ack (0x0080), MIC (0x0100) == 0
-                    if (key_info & 0x0188) == 0x0088 {
-                        msg1_replay.copy_from_slice(&eth_buf[14 + 9..14 + 17]);
-                        anonce.copy_from_slice(&eth_buf[14 + 17..14 + 49]);
-                        got_msg1 = true;
-                        break;
-                    }
-                }
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        if !got_msg1 {
-            return Err(Error::ConnectFailed);
-        }
-
-        let ptk = derive_ptk(&pmk, &ap.bssid, &self.mac, &anonce, &snonce, &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
-
-        // Build & send EAPOL-Key Message 2 (Key Info = 0x010A: Version=2, Pairwise, MIC)
-        let eapol_body_len = 95 + rsn_ie.len();
-        let mut m2 = [0u8; 14 + 4 + 95 + 22];
-        m2[0..6].copy_from_slice(&ap.bssid);
-        m2[6..12].copy_from_slice(&self.mac);
-        m2[12..14].copy_from_slice(&0x888Eu16.to_be_bytes());
-        let ep = &mut m2[14..];
-        ep[0] = 1; // 802.1X version 1
-        ep[1] = 3; // EAPOL-Key
-        ep[2..4].copy_from_slice(&(eapol_body_len as u16).to_be_bytes());
-        ep[4] = 2; // RSN Key Descriptor
-        ep[5..7].copy_from_slice(&0x010Au16.to_be_bytes());
-        ep[7..9].copy_from_slice(&16u16.to_be_bytes()); // Key Length = 16 (CCMP)
-        ep[9..17].copy_from_slice(&msg1_replay);
-        ep[17..49].copy_from_slice(&snonce);
-        ep[97..99].copy_from_slice(&(rsn_ie.len() as u16).to_be_bytes());
-        ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
-        let mic2 = eapol_key_mic(&ptk.kck, ep, &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
-        ep[81..97].copy_from_slice(&mic2);
-
-        if !self.send_ethernet(&m2)? {
-            return Err(Error::ConnectFailed);
-        }
-
-        // Wait for EAPOL-Key Message 3 (Pairwise + Install + Ack + MIC + Secure + Encrypted)
-        let mut msg3_replay = [0u8; 8];
-        let mut gtk = None;
-        let mut got_msg3 = false;
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
-            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
-                if n >= 14 + 99
-                    && eth_buf[12] == 0x88
-                    && eth_buf[13] == 0x8E
-                    && eth_buf[14 + 1] == 3
-                    && eth_buf[14 + 4] == 2
-                {
-                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
-                    // Pairwise (0x0008) | Ack (0x0080) | MIC (0x0100)
-                    if (key_info & 0x0188) == 0x0188 {
-                        let body_len =
-                            u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
-                        let eapol_len = (4 + body_len).min(n - 14);
-                        let eapol = &eth_buf[14..14 + eapol_len];
-                        if !verify_eapol_key_mic(&ptk.kck, eapol, &mut self.crypto) {
-                            continue;
-                        }
-                        msg3_replay.copy_from_slice(&eapol[9..17]);
-                        let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
-                        if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
-                            let mut unwrapped = crate::crypto::SecretBuf::<256>::zeroed();
-                            if let Some(ulen) = aes_key_unwrap(
-                                &ptk.kek,
-                                &eapol[99..99 + kd_len],
-                                &mut unwrapped[..],
-                                &mut self.crypto,
-                            ) {
-                                gtk = parse_gtk_kde(&unwrapped[..ulen]);
-                            }
-                        }
-                        got_msg3 = true;
-                        break;
-                    }
-                }
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        if !got_msg3 {
-            return Err(Error::ConnectFailed);
-        }
-
-        // Build & send EAPOL-Key Message 4 (Key Info = 0x030A: Version=2, Pairwise, MIC, Secure)
-        let mut m4 = [0u8; 14 + 4 + 95];
-        m4[0..6].copy_from_slice(&ap.bssid);
-        m4[6..12].copy_from_slice(&self.mac);
-        m4[12..14].copy_from_slice(&0x888Eu16.to_be_bytes());
-        let ep4 = &mut m4[14..];
-        ep4[0] = 1;
-        ep4[1] = 3;
-        ep4[2..4].copy_from_slice(&95u16.to_be_bytes());
-        ep4[4] = 2;
-        ep4[5..7].copy_from_slice(&0x030Au16.to_be_bytes());
-        ep4[9..17].copy_from_slice(&msg3_replay);
-        let mic4 = eapol_key_mic(&ptk.kck, ep4, &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
-        ep4[81..97].copy_from_slice(&mic4);
-
-        if !self.send_ethernet(&m4)? {
-            return Err(Error::ConnectFailed);
-        }
+        let keys = self.four_way_handshake(
+            ap,
+            FourWayAkm::Wpa2Psk,
+            &pmk,
+            &snonce,
+            &rsn_ie,
+            None,
+            timeout_ms,
+        )?;
 
         // Install CCMP session keys for all subsequent Data frames.
         use crate::wifi_wpa2::Pairwise;
-        let pairwise = Pairwise::Host(ptk.tk);
+        let pairwise = Pairwise::Host(keys.tk);
         #[cfg(feature = "wifi-ht")]
         let pairwise = if self.mode != Mode::Legacy {
-            Self::program_peer(Some(self.bssid), Some(&ptk.tk))?;
+            Self::program_peer(Some(self.bssid), Some(&keys.tk))?;
             Pairwise::Nxmac
         } else {
             pairwise
         };
-        self.ccmp = Some(CcmpSession::new(pairwise, gtk));
+        self.ccmp = Some(CcmpSession::new(pairwise, Some(keys.gtk)));
         self.associated = true;
         self.last_rx_us = mtime_now_us();
         #[cfg(feature = "wifi-ht")]
@@ -1862,7 +1969,7 @@ impl<'d> Wifi<'d> {
 
     /// Connect to a WPA3-SAE (Group 19 NIST P-256 + PMF / BIP-CMAC-128) access point:
     /// SAE Commit/Confirm, Association with WPA3 RSN IE (AKM 8, MFPC+MFPR), AKM 8 4-way
-    /// EAPOL-Key handshake (`KDF-SHA256-384`, HMAC-SHA256-128 MIC, GTK + IGTK unwrap),
+    /// EAPOL-Key handshake (`KDF-SHA256-384`, AES-128-CMAC MIC, GTK + IGTK unwrap),
     /// and CCMP + PMF session installation.
     ///
     /// Pass fresh 32-byte random values from [`crate::trng::Trng`] for `rand_seed`,
@@ -1894,12 +2001,9 @@ impl<'d> Wifi<'d> {
         snonce: [u8; 32],
         timeout_ms: u32,
     ) -> Result<u16, Error> {
-        use crate::wifi_wpa2::{
-            CIPHER_CCMP, CcmpSession, Pairwise, aes_key_unwrap, parse_gtk_kde,
-        };
+        use crate::wifi_wpa2::{CIPHER_CCMP, CcmpSession, Pairwise};
         use crate::wifi_wpa3::{
-            IgtkSession, SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_pt_h2e,
-            derive_ptk_sha256, derive_pwe_hnp, eapol_key_mic_cmac, verify_eapol_key_mic_cmac,
+            SaeCommit, SaeSession, build_wpa3_rsn_ie, derive_pt_h2e, derive_pwe_hnp,
         };
 
         self.reset_link();
@@ -2045,152 +2149,26 @@ impl<'d> Wifi<'d> {
         let aid = self.assoc_with_rsn(ap, Some(&rsn_ie), rsnxe, timeout_ms)?;
 
         // 4. AKM 8 4-way EAPOL-Key handshake (KDF-SHA256-384, AES-128-CMAC MIC, Version 0)
-        let mut eth_buf = [0u8; 512];
-        let start_us = mtime_now_us();
-        let mut msg1_replay = [0u8; 8];
-        let mut anonce = [0u8; 32];
-        let mut got_msg1 = false;
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
-            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
-                if n >= 14 + 99
-                    && eth_buf[12] == 0x88
-                    && eth_buf[13] == 0x8E
-                    && eth_buf[14 + 1] == 3
-                    && eth_buf[14 + 4] == 2
-                {
-                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
-                    if (key_info & 0x0188) == 0x0088 {
-                        msg1_replay.copy_from_slice(&eth_buf[14 + 9..14 + 17]);
-                        anonce.copy_from_slice(&eth_buf[14 + 17..14 + 49]);
-                        got_msg1 = true;
-                        break;
-                    }
-                }
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        if !got_msg1 {
-            return Err(Error::ConnectFailed);
-        }
-
-        let ptk = derive_ptk_sha256(
+        let mut keys = self.four_way_handshake(
+            ap,
+            FourWayAkm::Wpa3Sae,
             &sae_keys.pmk,
-            &ap.bssid,
-            &self.mac,
-            &anonce,
             &snonce,
-            &mut self.crypto,
-        )
-        .map_err(|_| Error::ConnectFailed)?;
+            &rsn_ie,
+            rsnxe,
+            timeout_ms,
+        )?;
 
-        // EAPOL-Key Message 2 (Key Info = 0x0108: Version=0 for AKM 8, Pairwise, MIC).
-        // Per IEEE 802.11-2020 §12.7.6.3, Key Data must carry the exact RSN IE + RSNXE
-        // sent in the Association Request.
-        let key_data_len = rsn_ie.len() + rsnxe.map_or(0, |xe| xe.len());
-        let eapol_body_len = 95 + key_data_len;
-        let m2_len = 14 + 4 + eapol_body_len;
-        let mut m2 = [0u8; 14 + 4 + 95 + 28 + 3];
-        m2[0..6].copy_from_slice(&ap.bssid);
-        m2[6..12].copy_from_slice(&self.mac);
-        m2[12..14].copy_from_slice(&0x888Eu16.to_be_bytes());
-        let ep = &mut m2[14..m2_len];
-        ep[0] = 2; // 802.1X-2004
-        ep[1] = 3; // EAPOL-Key
-        ep[2..4].copy_from_slice(&(eapol_body_len as u16).to_be_bytes());
-        ep[4] = 2; // RSN Key Descriptor
-        ep[5..7].copy_from_slice(&0x0108u16.to_be_bytes());
-        ep[7..9].copy_from_slice(&16u16.to_be_bytes());
-        ep[9..17].copy_from_slice(&msg1_replay);
-        ep[17..49].copy_from_slice(&snonce);
-        ep[97..99].copy_from_slice(&(key_data_len as u16).to_be_bytes());
-        ep[99..99 + rsn_ie.len()].copy_from_slice(&rsn_ie);
-        if let Some(xe) = rsnxe {
-            ep[99 + rsn_ie.len()..99 + key_data_len].copy_from_slice(xe);
-        }
-        let mic2 = eapol_key_mic_cmac(&ptk.kck, ep, &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
-        ep[81..97].copy_from_slice(&mic2);
-        if !self.send_ethernet(&m2[..m2_len])? {
-            return Err(Error::ConnectFailed);
-        }
-
-        let mut msg3_replay = [0u8; 8];
-        let mut gtk = None;
-        let mut igtk = None;
-        let mut got_msg3 = false;
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
-            if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
-                if n >= 14 + 99
-                    && eth_buf[12] == 0x88
-                    && eth_buf[13] == 0x8E
-                    && eth_buf[14 + 1] == 3
-                    && eth_buf[14 + 4] == 2
-                {
-                    let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
-                    if (key_info & 0x0188) == 0x0188 {
-                        let body_len =
-                            u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
-                        let eapol_len = (4 + body_len).min(n - 14);
-                        let eapol = &eth_buf[14..14 + eapol_len];
-                        if !verify_eapol_key_mic_cmac(&ptk.kck, eapol, &mut self.crypto) {
-                            continue;
-                        }
-                        msg3_replay.copy_from_slice(&eapol[9..17]);
-                        let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
-                        if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
-                            let mut unwrapped = crate::crypto::SecretBuf::<256>::zeroed();
-                            if let Some(ulen) = aes_key_unwrap(
-                                &ptk.kek,
-                                &eapol[99..99 + kd_len],
-                                &mut unwrapped[..],
-                                &mut self.crypto,
-                            ) {
-                                gtk = parse_gtk_kde(&unwrapped[..ulen]);
-                                igtk = IgtkSession::parse_igtk_kde(&unwrapped[..ulen]);
-                            }
-                        }
-                        got_msg3 = true;
-                        break;
-                    }
-                }
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        if !got_msg3 {
-            return Err(Error::ConnectFailed);
-        }
-
-        // EAPOL-Key Message 4 (Key Info = 0x0308: Version=0, Pairwise, MIC, Secure)
-        let mut m4 = [0u8; 14 + 4 + 95];
-        m4[0..6].copy_from_slice(&ap.bssid);
-        m4[6..12].copy_from_slice(&self.mac);
-        m4[12..14].copy_from_slice(&0x888Eu16.to_be_bytes());
-        let ep4 = &mut m4[14..];
-        ep4[0] = 2;
-        ep4[1] = 3;
-        ep4[2..4].copy_from_slice(&95u16.to_be_bytes());
-        ep4[4] = 2;
-        ep4[5..7].copy_from_slice(&0x0308u16.to_be_bytes());
-        ep4[9..17].copy_from_slice(&msg3_replay);
-        let mic4 = eapol_key_mic_cmac(&ptk.kck, ep4, &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
-        ep4[81..97].copy_from_slice(&mic4);
-        if !self.send_ethernet(&m4)? {
-            return Err(Error::ConnectFailed);
-        }
-
-        let pairwise = Pairwise::Host(ptk.tk);
+        let pairwise = Pairwise::Host(keys.tk);
         #[cfg(feature = "wifi-ht")]
         let pairwise = if self.mode != Mode::Legacy {
-            Self::program_peer(Some(self.bssid), Some(&ptk.tk))?;
+            Self::program_peer(Some(self.bssid), Some(&keys.tk))?;
             Pairwise::Nxmac
         } else {
             pairwise
         };
-        self.ccmp = Some(CcmpSession::new(pairwise, gtk));
-        self.igtk = igtk;
+        self.ccmp = Some(CcmpSession::new(pairwise, Some(keys.gtk)));
+        self.igtk = keys.igtk.take();
         self.pmf = true;
         self.associated = true;
         self.last_rx_us = mtime_now_us();
@@ -3166,8 +3144,31 @@ pub(crate) use embassy_net_impl::RxBudget;
 #[cfg(feature = "wifi-net")]
 pub use embassy_net_impl::{WifiNetDriver, WifiRxToken, WifiTxToken};
 
+#[cfg(feature = "wifi-net")]
+#[derive(Clone, Copy)]
+enum FourWayAkm {
+    Wpa2Psk,
+    #[cfg(feature = "wifi-wpa3")]
+    Wpa3Sae,
+}
+
+#[cfg(feature = "wifi-net")]
+struct FourWayKeys {
+    tk: [u8; 16],
+    gtk: (u8, [u8; 16]),
+    #[cfg(feature = "wifi-wpa3")]
+    igtk: Option<crate::wifi_wpa3::IgtkSession>,
+}
+
+#[cfg(feature = "wifi-net")]
+impl Drop for FourWayKeys {
+    fn drop(&mut self) {
+        crate::crypto::scrub_bytes(&mut self.tk);
+        crate::crypto::scrub_bytes(&mut self.gtk.1);
+    }
+}
+
 /// Borrow complete tagged elements only. A truncated final element has no value.
-#[cfg(all(feature = "embassy", feature = "wifi-net"))]
 fn elements(mut ies: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     core::iter::from_fn(move || {
         let [id, n, rest @ ..] = ies else { return None };
@@ -3238,58 +3239,63 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
     let mut sae_h2e = false;
     let mut mfpc = false;
     let mut mfpr = false;
-    let mut idx = 36usize;
-    while idx + 2 <= frame.len() {
-        let id = frame[idx];
-        let len = frame[idx + 1] as usize;
-        if idx + 2 + len > frame.len() {
-            break;
-        }
+    for (id, body) in elements(&frame[36..]) {
         match id {
             0 => {
-                let take = len.min(32);
-                ssid[..take].copy_from_slice(&frame[idx + 2..idx + 2 + take]);
+                let take = body.len().min(32);
+                ssid[..take].copy_from_slice(&body[..take]);
                 ssid_len = take as u8;
             }
-            3 if len == 1 => {
-                let ds_ch = frame[idx + 2];
-                if (1..=14).contains(&ds_ch) {
+            3 => {
+                if let [ds_ch] = *body
+                    && (1..=14).contains(&ds_ch)
+                {
                     channel = ds_ch;
                 }
             }
-            48 if len >= 6 => {
-                // RSN IE: version[2] + group_cipher[4]
-                let mut gc = [0u8; 4];
-                gc.copy_from_slice(&frame[idx + 4..idx + 8]);
-                rsn_group_cipher = Some(gc);
-                // RSN capabilities follow pairwise cipher and AKM suite lists.
-                let mut rest = &frame[idx + 8..idx + 2 + len];
+            48 => {
+                // RSN IE: version[2] + group_cipher[4] + pairwise list + AKM list + capabilities[2]
+                let Some((hdr, mut rest)) = body.split_first_chunk::<6>() else {
+                    continue;
+                };
+                rsn_group_cipher = Some([hdr[2], hdr[3], hdr[4], hdr[5]]);
+                let mut truncated = false;
                 for list_idx in 0..2 {
                     if rest.is_empty() {
                         break;
                     }
-                    let count = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
+                    let Some(count_bytes) = rest.get(..2) else {
+                        truncated = true;
+                        break;
+                    };
+                    let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]);
                     let list_bytes = 4 * usize::from(count);
-                    let suites = rest.get(2..2 + list_bytes)?;
+                    let Some((suites, next)) = rest[2..].split_at_checked(list_bytes) else {
+                        truncated = true;
+                        break;
+                    };
                     if list_idx == 1 {
                         sae_supported |= suites
                             .as_chunks::<4>()
                             .0
                             .contains(&[0x00, 0x0F, 0xAC, 0x08]);
                     }
-                    rest = rest.get(2 + list_bytes..)?;
+                    rest = next;
                 }
-                mfpr |= rest.first().is_some_and(|b| b & 0x40 != 0);
-                mfpc |= rest.first().is_some_and(|b| b & 0x80 != 0);
-                spp_amsdu_required |= rest.get(1).is_some_and(|b| b & 8 != 0);
+                if !truncated && let [cap0, cap1, ..] = rest {
+                    mfpr |= cap0 & 0x40 != 0;
+                    mfpc |= cap0 & 0x80 != 0;
+                    spp_amsdu_required |= cap1 & 8 != 0;
+                }
             }
             // RSNXE (Element ID 244, IEEE 802.11-2020 §9.4.2.241): octet 0 bit 5 = SAE H2E.
-            244 if len >= 1 => {
-                sae_h2e |= (frame[idx + 2] & 0x20) != 0;
+            244 => {
+                if let [cap0, ..] = *body {
+                    sae_h2e |= (cap0 & 0x20) != 0;
+                }
             }
             _ => {}
         }
-        idx += 2 + len;
     }
 
     Some(ApInfo {
