@@ -14,6 +14,7 @@ pub mod audac;
 pub mod ble;
 #[cfg(feature = "ble-hci")]
 pub mod ble_hci;
+pub mod cache;
 pub mod cks;
 pub mod clocks;
 pub mod crypto;
