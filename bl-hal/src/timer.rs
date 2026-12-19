@@ -285,19 +285,40 @@ impl HardwareTimer<'_, 0> {
         impl Drop for Guard {
             fn drop(&mut self) {
                 critical_section::with(|_| {
-                    pac::TIMER0.tier0().modify(|w| w.set_m0(false));
+                    let regs = pac::TIMER0;
+                    regs.tier0().modify(|w| w.set_m0(false));
+                    regs.ticr0().write(|w| w.set_m0(true));
+                    let _ = regs.tier0().read();
+                    TIMER0_CH0::unpend();
                 });
             }
         }
         let _guard = Guard;
-        CH0_FIRED.store(false, Ordering::Release);
-        unsafe { TIMER0_CH0::enable() };
-        critical_section::with(|_| {
-            let target = regs.tcr0().read().wrapping_add(ticks);
-            regs.ticr0().write(|w| w.set_m0(true));
+        let already_elapsed = critical_section::with(|_| {
+            // Mask `tier`, overwrite `tmr(0)` before clearing `ticr` so no stale match latches,
+            // then unpend and reset `CH0_FIRED` before unmasking.
+            regs.tier0().modify(|w| w.set_m0(false));
+            let start = regs.tcr0().read();
+            let target = start.wrapping_add(ticks);
             regs.tmr0(0).write_value(target);
+            regs.ticr0().write(|w| w.set_m0(true));
+            TIMER0_CH0::unpend();
+            CH0_FIRED.store(false, Ordering::Release);
             regs.tier0().modify(|w| w.set_m0(true));
+            if regs.tcr0().read().wrapping_sub(start) >= ticks {
+                regs.tier0().modify(|w| w.set_m0(false));
+                regs.ticr0().write(|w| w.set_m0(true));
+                let _ = regs.tier0().read();
+                TIMER0_CH0::unpend();
+                true
+            } else {
+                unsafe { TIMER0_CH0::enable() };
+                false
+            }
         });
+        if already_elapsed {
+            return;
+        }
         poll_fn(|cx| {
             CH0_WAKER.register(cx.waker());
             if CH0_FIRED.load(Ordering::Acquire) {
@@ -325,19 +346,40 @@ impl HardwareTimer<'_, 1> {
         impl Drop for Guard {
             fn drop(&mut self) {
                 critical_section::with(|_| {
-                    pac::TIMER0.tier1().modify(|w| w.set_m0(false));
+                    let regs = pac::TIMER0;
+                    regs.tier1().modify(|w| w.set_m0(false));
+                    regs.ticr1().write(|w| w.set_m0(true));
+                    let _ = regs.tier1().read();
+                    TIMER0_CH1::unpend();
                 });
             }
         }
         let _guard = Guard;
-        CH1_FIRED.store(false, Ordering::Release);
-        unsafe { TIMER0_CH1::enable() };
-        critical_section::with(|_| {
-            let target = regs.tcr1().read().wrapping_add(ticks);
-            regs.ticr1().write(|w| w.set_m0(true));
+        let already_elapsed = critical_section::with(|_| {
+            // Mask `tier`, overwrite `tmr(0)` before clearing `ticr` so no stale match latches,
+            // then unpend and reset `CH1_FIRED` before unmasking.
+            regs.tier1().modify(|w| w.set_m0(false));
+            let start = regs.tcr1().read();
+            let target = start.wrapping_add(ticks);
             regs.tmr1(0).write_value(target);
+            regs.ticr1().write(|w| w.set_m0(true));
+            TIMER0_CH1::unpend();
+            CH1_FIRED.store(false, Ordering::Release);
             regs.tier1().modify(|w| w.set_m0(true));
+            if regs.tcr1().read().wrapping_sub(start) >= ticks {
+                regs.tier1().modify(|w| w.set_m0(false));
+                regs.ticr1().write(|w| w.set_m0(true));
+                let _ = regs.tier1().read();
+                TIMER0_CH1::unpend();
+                true
+            } else {
+                unsafe { TIMER0_CH1::enable() };
+                false
+            }
         });
+        if already_elapsed {
+            return;
+        }
         poll_fn(|cx| {
             CH1_WAKER.register(cx.waker());
             if CH1_FIRED.load(Ordering::Acquire) {
