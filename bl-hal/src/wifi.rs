@@ -32,7 +32,7 @@ pub use ba::{BssColor, HeMaxMcs};
 pub use ba::{Mode, RxSetup, RxStorage};
 pub use softap::{SoftAp, SoftApConfig, SoftApEntropy, SoftApEvent, SoftApSecurity};
 #[cfg(all(feature = "wifi-net", feature = "embassy"))]
-pub use softap::{SoftApNetDriver, SoftApRxToken, SoftApTxToken};
+pub use softap::{SoftApNetDriver, SoftApTxToken};
 
 /// Snapshot receive agreement negotiation separately from the traffic counters.
 #[cfg(feature = "wifi-ht")]
@@ -232,6 +232,9 @@ pub enum Error {
     TxTimeout,
     /// 802.11 Authentication or Association failed or timed out.
     ConnectFailed,
+    /// A soft AP's BSSID must be the radio's MAC address, which AP mode
+    /// programs as the BSSID.
+    BssidMismatch,
 }
 
 /// Discovered 802.11 access point from a Beacon or Probe Response frame.
@@ -2850,7 +2853,7 @@ mod embassy_net_impl {
     pub struct WifiNetDriver<'d> {
         wifi: Wifi<'d>,
         rx_buf: [u8; 1536],
-        rx_delivered: u8,
+        rx_budget: RxBudget,
         #[cfg(feature = "embassy")]
         recovery: Option<Recovery<'d>>,
         #[cfg(feature = "embassy")]
@@ -2868,7 +2871,7 @@ mod embassy_net_impl {
             Self {
                 wifi,
                 rx_buf: [0u8; 1536],
-                rx_delivered: 0,
+                rx_budget: RxBudget::default(),
                 #[cfg(feature = "embassy")]
                 recovery: None,
                 #[cfg(feature = "embassy")]
@@ -2941,6 +2944,48 @@ mod embassy_net_impl {
         buf: &'a mut [u8],
     }
 
+    impl<'a> WifiRxToken<'a> {
+        pub(crate) fn new(buf: &'a mut [u8]) -> Self {
+            Self { buf }
+        }
+    }
+
+    /// How many frames `receive` hands over before yielding. smoltcp polls
+    /// it until it returns `None`, so under sustained traffic the executor
+    /// gets to drain sockets after every few frames.
+    #[derive(Default)]
+    pub(crate) struct RxBudget(u8);
+
+    impl RxBudget {
+        const FRAMES: u8 = 8;
+
+        /// Whether to yield now. If so, the task is woken to carry on.
+        pub(crate) fn exhausted(&mut self, cx: &mut Context<'_>) -> bool {
+            if self.0 < Self::FRAMES {
+                return false;
+            }
+            self.0 = 0;
+            cx.waker().wake_by_ref();
+            true
+        }
+
+        pub(crate) fn delivered(&mut self) {
+            self.0 += 1;
+        }
+
+        /// The drain loop stopped without a frame: start a new budget, and
+        /// either poll again at once if frames are still queued or rearm RX,
+        /// which the interrupt handler masks until the rings are drained.
+        pub(crate) fn drained(&mut self, wifi: &Wifi<'_>, cx: &mut Context<'_>) {
+            self.0 = 0;
+            if wifi.ingress_pending() {
+                cx.waker().wake_by_ref();
+            } else {
+                pac::WIFI.txrx_int_enable().write_value(wifi.irqs.mask());
+            }
+        }
+    }
+
     impl RxToken for WifiRxToken<'_> {
         fn consume<R, F>(self, f: F) -> R
         where
@@ -3005,11 +3050,7 @@ mod embassy_net_impl {
             if matches!(self.power, Power::BufferedUntil(_)) {
                 return None;
             }
-            // smoltcp polls until receive returns None. Under sustained traffic
-            // let the executor drain sockets before processing another batch.
-            if self.rx_delivered == 8 {
-                self.rx_delivered = 0;
-                cx.waker().wake_by_ref();
+            if self.rx_budget.exhausted(cx) {
                 return None;
             }
             NET_WAKER.register(cx.waker());
@@ -3023,11 +3064,9 @@ mod embassy_net_impl {
                     if self.rx_buf[0] & 1 == 0 {
                         self.power.activity(&mut self.wifi);
                     }
-                    self.rx_delivered += 1;
+                    self.rx_budget.delivered();
                     return Some((
-                        WifiRxToken {
-                            buf: &mut self.rx_buf[..len],
-                        },
+                        WifiRxToken::new(&mut self.rx_buf[..len]),
                         WifiTxToken {
                             wifi: &mut self.wifi,
                             #[cfg(feature = "embassy")]
@@ -3039,18 +3078,11 @@ mod embassy_net_impl {
                     break;
                 }
             }
-            self.rx_delivered = 0;
             #[cfg(feature = "wifi-ht")]
             self.wifi.ba.arm(cx);
-            // If the 16-frame budget was exhausted with frames still queued, schedule an immediate
-            // re-poll so queued packets never stall waiting for another IRQ edge.
-            if self.wifi.ingress_pending() {
-                cx.waker().wake_by_ref();
-            } else {
-                pac::WIFI
-                    .txrx_int_enable()
-                    .write_value(self.wifi.irqs.mask());
-            }
+            // If the 16-frame drain loop ran out with frames still queued, poll
+            // again at once so they never wait for another IRQ edge.
+            self.rx_budget.drained(&self.wifi, cx);
             None
         }
 
@@ -3129,6 +3161,8 @@ mod embassy_net_impl {
 
 #[cfg(all(feature = "wifi-net", feature = "embassy"))]
 pub use embassy_net_impl::Reassociate;
+#[cfg(all(feature = "wifi-net", feature = "embassy"))]
+pub(crate) use embassy_net_impl::RxBudget;
 #[cfg(feature = "wifi-net")]
 pub use embassy_net_impl::{WifiNetDriver, WifiRxToken, WifiTxToken};
 
