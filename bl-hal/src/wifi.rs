@@ -1618,7 +1618,8 @@ impl<'d> Wifi<'d> {
         let start_us = mtime_now_us();
         while mtime_now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
-                if copied >= 30
+                // Need 30-byte header + 4-byte FCS before slicing `[30..copied - 4]`.
+                if copied >= 34
                     && rx_buf[0] == 0x10
                     && rx_buf[4..10] == self.mac
                     && rx_buf[10..16] == ap.bssid
@@ -1780,28 +1781,43 @@ impl<'d> Wifi<'d> {
                     && eth_buf[14 + 4] == 2
                 {
                     let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
-                    // Pairwise (0x0008) | Ack (0x0080) | MIC (0x0100)
-                    if (key_info & 0x0188) == 0x0188 {
+                    // Pairwise (0x0008) | Install (0x0040) | Ack (0x0080) | MIC (0x0100)
+                    // | Secure (0x0200) | EncryptedKeyData (0x1000)
+                    if (key_info & 0x13C8) == 0x13C8 {
                         let body_len =
                             u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
-                        let eapol_len = (4 + body_len).min(n - 14);
-                        let eapol = &eth_buf[14..14 + eapol_len];
+                        if body_len < 95 || 4 + body_len > n - 14 {
+                            continue;
+                        }
+                        let eapol = &eth_buf[14..14 + 4 + body_len];
+                        if u16::from_be_bytes([eapol[7], eapol[8]]) != 16 {
+                            continue;
+                        }
+                        let replay = u64::from_be_bytes(eapol[9..17].try_into().unwrap());
+                        if replay <= u64::from_be_bytes(msg1_replay) {
+                            continue;
+                        }
                         if !verify_eapol_key_mic(&ptk.kck, eapol, &mut self.crypto) {
                             continue;
                         }
-                        msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
-                        if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
-                            let mut unwrapped = crate::crypto::SecretBuf::<256>::zeroed();
-                            if let Some(ulen) = aes_key_unwrap(
-                                &ptk.kek,
-                                &eapol[99..99 + kd_len],
-                                &mut unwrapped[..],
-                                &mut self.crypto,
-                            ) {
-                                gtk = parse_gtk_kde(&unwrapped[..ulen]);
-                            }
+                        if 99 + kd_len > eapol.len() {
+                            continue;
                         }
+                        let mut unwrapped = crate::crypto::SecretBuf::<400>::zeroed();
+                        let Some(ulen) = aes_key_unwrap(
+                            &ptk.kek,
+                            &eapol[99..99 + kd_len],
+                            &mut unwrapped[..],
+                            &mut self.crypto,
+                        ) else {
+                            continue;
+                        };
+                        let Some(parsed_gtk) = parse_gtk_kde(&unwrapped[..ulen]) else {
+                            continue;
+                        };
+                        msg3_replay.copy_from_slice(&eapol[9..17]);
+                        gtk = Some(parsed_gtk);
                         got_msg3 = true;
                         break;
                     }
@@ -2123,28 +2139,48 @@ impl<'d> Wifi<'d> {
                     && eth_buf[14 + 4] == 2
                 {
                     let key_info = u16::from_be_bytes([eth_buf[14 + 5], eth_buf[14 + 6]]);
-                    if (key_info & 0x0188) == 0x0188 {
+                    // Pairwise (0x0008) | Install (0x0040) | Ack (0x0080) | MIC (0x0100)
+                    // | Secure (0x0200) | EncryptedKeyData (0x1000)
+                    if (key_info & 0x13C8) == 0x13C8 {
                         let body_len =
                             u16::from_be_bytes([eth_buf[14 + 2], eth_buf[14 + 3]]) as usize;
-                        let eapol_len = (4 + body_len).min(n - 14);
-                        let eapol = &eth_buf[14..14 + eapol_len];
+                        if body_len < 95 || 4 + body_len > n - 14 {
+                            continue;
+                        }
+                        let eapol = &eth_buf[14..14 + 4 + body_len];
+                        if u16::from_be_bytes([eapol[7], eapol[8]]) != 16 {
+                            continue;
+                        }
+                        let replay = u64::from_be_bytes(eapol[9..17].try_into().unwrap());
+                        if replay <= u64::from_be_bytes(msg1_replay) {
+                            continue;
+                        }
                         if !verify_eapol_key_mic_cmac(&ptk.kck, eapol, &mut self.crypto) {
                             continue;
                         }
-                        msg3_replay.copy_from_slice(&eapol[9..17]);
                         let kd_len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
-                        if 99 + kd_len <= eapol.len() && (key_info & 0x1000) != 0 {
-                            let mut unwrapped = crate::crypto::SecretBuf::<256>::zeroed();
-                            if let Some(ulen) = aes_key_unwrap(
-                                &ptk.kek,
-                                &eapol[99..99 + kd_len],
-                                &mut unwrapped[..],
-                                &mut self.crypto,
-                            ) {
-                                gtk = parse_gtk_kde(&unwrapped[..ulen]);
-                                igtk = IgtkSession::parse_igtk_kde(&unwrapped[..ulen]);
-                            }
+                        if 99 + kd_len > eapol.len() {
+                            continue;
                         }
+                        let mut unwrapped = crate::crypto::SecretBuf::<400>::zeroed();
+                        let Some(ulen) = aes_key_unwrap(
+                            &ptk.kek,
+                            &eapol[99..99 + kd_len],
+                            &mut unwrapped[..],
+                            &mut self.crypto,
+                        ) else {
+                            continue;
+                        };
+                        let Some(parsed_gtk) = parse_gtk_kde(&unwrapped[..ulen]) else {
+                            continue;
+                        };
+                        let Some(parsed_igtk) = IgtkSession::parse_igtk_kde(&unwrapped[..ulen])
+                        else {
+                            continue;
+                        };
+                        msg3_replay.copy_from_slice(&eapol[9..17]);
+                        gtk = Some(parsed_gtk);
+                        igtk = Some(parsed_igtk);
                         got_msg3 = true;
                         break;
                     }
@@ -3228,24 +3264,34 @@ fn parse_beacon_or_probe_resp(frame: &[u8], fallback_channel: u8, rssi_dbm: i8) 
                 rsn_group_cipher = Some(gc);
                 // RSN capabilities follow pairwise cipher and AKM suite lists.
                 let mut rest = &frame[idx + 8..idx + 2 + len];
+                let mut truncated = false;
                 for list_idx in 0..2 {
                     if rest.is_empty() {
                         break;
                     }
-                    let count = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
+                    let Some(count_bytes) = rest.get(..2) else {
+                        truncated = true;
+                        break;
+                    };
+                    let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]);
                     let list_bytes = 4 * usize::from(count);
-                    let suites = rest.get(2..2 + list_bytes)?;
+                    let Some((suites, next)) = rest[2..].split_at_checked(list_bytes) else {
+                        truncated = true;
+                        break;
+                    };
                     if list_idx == 1 {
                         sae_supported |= suites
                             .as_chunks::<4>()
                             .0
                             .contains(&[0x00, 0x0F, 0xAC, 0x08]);
                     }
-                    rest = rest.get(2 + list_bytes..)?;
+                    rest = next;
                 }
-                mfpr |= rest.first().is_some_and(|b| b & 0x40 != 0);
-                mfpc |= rest.first().is_some_and(|b| b & 0x80 != 0);
-                spp_amsdu_required |= rest.get(1).is_some_and(|b| b & 8 != 0);
+                if !truncated && let [cap0, cap1, ..] = rest {
+                    mfpr |= cap0 & 0x40 != 0;
+                    mfpc |= cap0 & 0x80 != 0;
+                    spp_amsdu_required |= cap1 & 8 != 0;
+                }
             }
             // RSNXE (Element ID 244, IEEE 802.11-2020 §9.4.2.241): octet 0 bit 5 = SAE H2E.
             244 if len >= 1 => {
