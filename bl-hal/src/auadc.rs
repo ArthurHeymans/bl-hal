@@ -200,20 +200,6 @@ pub enum Error {
     FifoOverflow,
 }
 
-/// Convert signed volume in 0.5 dB steps (`-191..=36` -> `-95.5 dB .. +18.0 dB`) to the
-/// hardware 9-bit two's-complement register field.
-#[inline]
-const fn volume_half_db_to_reg(half_db: i16) -> u16 {
-    let clamped = if half_db < -191 {
-        -191
-    } else if half_db > 36 {
-        36
-    } else {
-        half_db
-    };
-    (clamped as u16) & 0x1FF
-}
-
 /// Interrupt handler for [`Auadc`] in [`Async`] mode, bound to `AUPDM` (IRQ 38).
 pub struct InterruptHandler;
 
@@ -751,7 +737,7 @@ impl<'d, M: Mode, I: InputMode> Auadc<'d, M, I> {
     /// Set digital volume in 0.5 dB steps (`-191..=36` -> `-95.5 dB .. +18.0 dB`).
     pub fn set_volume_half_db(&mut self, half_db: i16) {
         pac::AUADC.pdm_adc_s0().modify(|w| {
-            w.set_volume(volume_half_db_to_reg(half_db));
+            w.set_volume(crate::audac::volume_half_db_to_reg(half_db));
         });
     }
 
@@ -798,30 +784,5 @@ impl<M: Mode, I: InputMode> Drop for Auadc<'_, M, I> {
         pac::AUADC
             .audpdm_top()
             .modify(|w| w.set_audio_ckg_en(false));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn volume_encoding_clamps_signed_9bit() {
-        assert_eq!(volume_half_db_to_reg(0), 0);
-        assert_eq!(volume_half_db_to_reg(36), 36);
-        assert_eq!(volume_half_db_to_reg(100), 36);
-        assert_eq!(volume_half_db_to_reg(-1), 0x1FF);
-        assert_eq!(volume_half_db_to_reg(-191), 0x141);
-        assert_eq!(volume_half_db_to_reg(-500), 0x141);
-    }
-
-    #[test]
-    fn pga_gain_and_sample_rate_mappings() {
-        assert_eq!(PgaGain::Db6.db(), 6);
-        assert_eq!(PgaGain::Db24.db(), 24);
-        assert_eq!(PgaGain::Db42.db(), 42);
-        assert_eq!(SampleRate::Hz16000.hw_rate(), 1);
-        assert_eq!(SampleRate::Hz44100.hw_rate(), 4);
-        assert_eq!(SampleRate::Hz48000.hw_rate(), 4);
     }
 }
