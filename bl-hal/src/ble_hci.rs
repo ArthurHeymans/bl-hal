@@ -591,15 +591,24 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
 
             let res = conn
                 .poll_event_async(sec, |llid, payload| {
-                    if rx_count < rx_frames.len() {
-                        let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
-                        rx_frames[rx_count] = encode_acl_rx(CONN_HANDLE, pb, payload);
+                    let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
+                    let acl = encode_acl_rx(CONN_HANDLE, pb, payload);
+                    if rx_count == 0 {
+                        if let Err(embassy_sync::channel::TrySendError::Full(acl)) =
+                            state.to_host.try_send(acl)
+                        {
+                            rx_frames[0] = acl;
+                            rx_count = 1;
+                        }
+                    } else if rx_count < rx_frames.len() {
+                        // Preserve FIFO order once an earlier PDU spilled into `rx_frames`.
+                        rx_frames[rx_count] = acl;
                         rx_count += 1;
                     }
                 })
                 .await;
 
-            // Forward all received ACL PDUs without silent drops.
+            // Flush any ACL PDUs that did not fit immediately into `to_host`.
             for frame in rx_frames.into_iter().take(rx_count) {
                 state.to_host.send(frame).await;
             }
@@ -984,6 +993,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                 let mut cipher = [0u8; 16];
                 key.copy_from_slice(&params[0..16]);
                 plain.copy_from_slice(&params[16..32]);
+                scrub_bytes(&mut frame.data[3..35]);
                 key.reverse();
                 plain.reverse();
                 let ok = sec.encrypt_ecb(&key, &plain, &mut cipher).is_ok();
