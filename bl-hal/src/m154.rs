@@ -10,6 +10,8 @@
 use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
+#[cfg(feature = "openthread")]
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
@@ -192,7 +194,9 @@ fn decode_tx_status(status: u32) -> Option<TxOutcome> {
 }
 
 struct SyncCell<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for SyncCell<T> {}
+// SAFETY: callers serialize access via critical sections; `T: Send` prevents smuggling `!Send`
+// values across execution contexts.
+unsafe impl<T: Send> Sync for SyncCell<T> {}
 
 const RX_RING_CAP: usize = 4;
 
@@ -204,8 +208,21 @@ const EMPTY_FRAME: RxFrame = RxFrame {
     crc_ok: false,
 };
 
+#[derive(Clone, Copy)]
+struct QueuedFrame {
+    frame: RxFrame,
+    #[cfg(feature = "openthread")]
+    channel: u8,
+}
+
+const EMPTY_QUEUED_FRAME: QueuedFrame = QueuedFrame {
+    frame: EMPTY_FRAME,
+    #[cfg(feature = "openthread")]
+    channel: 11,
+};
+
 struct RxRing {
-    buf: [RxFrame; RX_RING_CAP],
+    buf: [QueuedFrame; RX_RING_CAP],
     head: usize,
     tail: usize,
     len: usize,
@@ -215,7 +232,7 @@ struct RxRing {
 impl RxRing {
     const fn new() -> Self {
         Self {
-            buf: [EMPTY_FRAME; RX_RING_CAP],
+            buf: [EMPTY_QUEUED_FRAME; RX_RING_CAP],
             head: 0,
             tail: 0,
             len: 0,
@@ -229,9 +246,13 @@ impl RxRing {
         self.len = 0;
     }
 
-    fn push(&mut self, frame: RxFrame) {
+    fn push(&mut self, frame: RxFrame, #[cfg(feature = "openthread")] channel: u8) {
         if self.len < RX_RING_CAP {
-            self.buf[self.tail] = frame;
+            self.buf[self.tail] = QueuedFrame {
+                frame,
+                #[cfg(feature = "openthread")]
+                channel,
+            };
             self.tail = (self.tail + 1) % RX_RING_CAP;
             self.len += 1;
         } else {
@@ -239,7 +260,7 @@ impl RxRing {
         }
     }
 
-    fn pop(&mut self) -> Option<RxFrame> {
+    fn pop(&mut self) -> Option<QueuedFrame> {
         if self.len == 0 {
             return None;
         }
@@ -253,6 +274,8 @@ impl RxRing {
 static RX_WAKER: AtomicWaker = AtomicWaker::new();
 static TX_WAKER: AtomicWaker = AtomicWaker::new();
 static RX_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "openthread")]
+static ACTIVE_CHANNEL: AtomicU8 = AtomicU8::new(11);
 static RX_RING: SyncCell<RxRing> = SyncCell(UnsafeCell::new(RxRing::new()));
 /// 0 = pending, 1 = tx done, 2 = csma fail, 3 = aborted.
 static TX_RESULT: AtomicU32 = AtomicU32::new(0);
@@ -305,7 +328,11 @@ impl Handler<crate::interrupt::typelevel::M154_INT> for InterruptHandler {
 
                 if !captured_ack {
                     unsafe {
-                        (*RX_RING.0.get()).push(frame);
+                        (*RX_RING.0.get()).push(
+                            frame,
+                            #[cfg(feature = "openthread")]
+                            ACTIVE_CHANNEL.load(Ordering::Acquire),
+                        );
                     }
                     RX_WAKER.wake();
                 }
@@ -356,7 +383,7 @@ impl RxSession<'_, '_> {
             RX_WAKER.register(cx.waker());
             let frame = critical_section::with(|_| unsafe { (*RX_RING.0.get()).pop() });
             match frame {
-                Some(f) => Poll::Ready(f),
+                Some(f) => Poll::Ready(f.frame),
                 None => Poll::Pending,
             }
         })
@@ -551,9 +578,13 @@ impl<'d, M: Mode> Radio<'d, M> {
     /// Tune the radio to an IEEE 802.15.4 channel (`11..=26`).
     pub fn set_channel(&mut self, channel: Channel) {
         self.channel = channel;
-        pac::M154
-            .ctrl()
-            .modify(|w| w.set_freq_mhz(channel.freq_mhz()));
+        critical_section::with(|_| {
+            #[cfg(feature = "openthread")]
+            ACTIVE_CHANNEL.store(channel.number(), Ordering::Release);
+            pac::M154
+                .ctrl()
+                .modify(|w| w.set_freq_mhz(channel.freq_mhz()));
+        });
     }
 
     /// Set the 16-bit PAN ID used by hardware frame filtering (mirrors slot 2 when `rx_filter` bit 12 is clear).
@@ -596,7 +627,7 @@ impl<'d, M: Mode> Radio<'d, M> {
             if enable {
                 *v |= 0x70;
             } else {
-                *v &= !0x10;
+                *v &= !0x70;
             }
         });
     }
@@ -690,6 +721,8 @@ fn m154_init_hw(config: Config, wifi_coex: bool) {
     m.int_en().write_value(mask);
 
     // Apply user config (M154 hardware tunes the RF LO automatically from ctrl.freq_mhz).
+    #[cfg(feature = "openthread")]
+    ACTIVE_CHANNEL.store(config.channel.number(), Ordering::Release);
     m.ctrl()
         .modify(|w| w.set_freq_mhz(config.channel.freq_mhz()));
     m.pan_short().modify(|w| {
@@ -706,35 +739,41 @@ fn m154_init_hw(config: Config, wifi_coex: bool) {
 fn set_promiscuous_hw(enable: bool) {
     let m = pac::M154;
     let bits = if enable { 0x0600_0000 } else { 0x8F00_0000 };
-    m.rx_cfg().modify(|v| *v = (*v & 0x00FF_FFFF) | bits);
-    if enable {
-        m.rx_filter().modify(|v| *v |= 1 << 16);
-        m.int_en().modify(|v| *v |= INT_RX_RAW);
-    } else {
-        m.rx_filter().modify(|v| *v &= !(1 << 16));
-        m.int_en().modify(|v| *v &= !INT_RX_RAW);
-    }
+    critical_section::with(|_| {
+        m.rx_cfg().modify(|v| *v = (*v & 0x00FF_FFFF) | bits);
+        if enable {
+            m.rx_filter().modify(|v| *v |= 1 << 16);
+            m.int_en().modify(|v| *v |= INT_RX_RAW);
+        } else {
+            m.rx_filter().modify(|v| *v &= !(1 << 16));
+            m.int_en().modify(|v| *v &= !INT_RX_RAW);
+        }
+    });
 }
 
 fn rx_on_if_idle() {
-    let m = pac::M154;
-    let promisc = (m.rx_filter().read() & (1 << 16)) != 0;
-    let rxcfg = m.rx_cfg().read();
-    let already_on = if promisc {
-        (rxcfg & (1 << 19)) != 0 && (rxcfg & (1 << 18)) != 0
-    } else {
-        (rxcfg & (1 << 20)) != 0
-            && (rxcfg & (1 << 19)) != 0
-            && (rxcfg & (1 << 18)) != 0
-            && (m.mac_cfg0().read() & 0x7FF) != 1
-    };
-    if !already_on {
-        m.rx_cfg().modify(|v| *v |= 1 << 12);
-    }
+    critical_section::with(|_| {
+        let m = pac::M154;
+        let promisc = (m.rx_filter().read() & (1 << 16)) != 0;
+        let rxcfg = m.rx_cfg().read();
+        let already_on = if promisc {
+            (rxcfg & (1 << 19)) != 0 && (rxcfg & (1 << 18)) != 0
+        } else {
+            (rxcfg & (1 << 20)) != 0
+                && (rxcfg & (1 << 19)) != 0
+                && (rxcfg & (1 << 18)) != 0
+                && (m.mac_cfg0().read() & 0x7FF) != 1
+        };
+        if !already_on {
+            m.rx_cfg().modify(|v| *v |= 1 << 12);
+        }
+    });
 }
 
 fn rx_off() {
-    pac::M154.rx_cfg().modify(|v| *v |= 1 << 8);
+    critical_section::with(|_| {
+        pac::M154.rx_cfg().modify(|v| *v |= 1 << 8);
+    });
 }
 
 fn prepare_tx(mpdu: &[u8], csma: bool) -> Result<(), Error> {
@@ -919,11 +958,13 @@ mod openthread_impl {
 
         async fn set_receive(&mut self, channel: u8) -> Result<(), Self::Error> {
             let ch = Channel::new(channel).ok_or(Error::InvalidChannel)?;
-            if self.channel != ch {
-                self.set_channel(ch);
-            }
             critical_section::with(|_| {
+                RX_ACTIVE.store(false, Ordering::Release);
+                rx_off();
                 pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
+                if self.channel != ch {
+                    self.set_channel(ch);
+                }
                 RX_ACTIVE.store(true, Ordering::Release);
                 pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
                 pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
@@ -1044,6 +1085,10 @@ mod openthread_impl {
                     critical_section::with(|_| {
                         ACK_WAIT_SEQ.store(0, Ordering::Release);
                         ACK_READY.store(false, Ordering::Release);
+                        RX_ACTIVE.store(false, Ordering::Release);
+                        pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                        rx_off();
+                        pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
                         self.radio.csma = self.prev_csma;
                         if self.radio.channel != self.prev_ch {
                             self.radio.set_channel(self.prev_ch);
@@ -1052,10 +1097,6 @@ mod openthread_impl {
                             RX_ACTIVE.store(true, Ordering::Release);
                             pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
                             pac::M154.rx_cfg().modify(|v| *v |= 1 << 12);
-                        } else {
-                            RX_ACTIVE.store(false, Ordering::Release);
-                            pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
-                            rx_off();
                         }
                     });
                 }
@@ -1068,28 +1109,33 @@ mod openthread_impl {
                 was_rx,
             };
 
+            let ack_req = (psdu[0] & 0x20) != 0;
+            let tx_seq = psdu[2];
+            let mpdu_len = psdu.len() - 2; // M154 appends 2-byte hardware FCS
+
+            // Quiesce RX completely before switching channel or arming ACK capture so an
+            // in-flight frame cannot finish during `wait_tx_idle()` and re-arm RX or match ACK.
+            critical_section::with(|_| {
+                RX_ACTIVE.store(false, Ordering::Release);
+                pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
+                rx_off();
+            });
+            super::wait_tx_idle()?;
+
             if ch != prev_ch {
                 guard.radio.set_channel(ch);
             }
             // Note: cca_threshold enables/disables hardware CSMA-CA; per-frame power is fixed.
             guard.radio.csma = cca_threshold.is_some();
 
-            let ack_req = (psdu[0] & 0x20) != 0;
-            let tx_seq = psdu[2];
-            let mpdu_len = psdu.len() - 2; // M154 appends 2-byte hardware FCS
-
-            // Pre-arm ACK capture and rx_on_when_idle before TX so hardware turns around in <192 us
-            // without discarding any frames already queued in RX_RING.
             critical_section::with(|_| {
+                pac::M154.int_clr().write_value(INT_RX_GROUP | INT_RX_RAW);
                 if ack_req {
                     ACK_READY.store(false, Ordering::Release);
                     ACK_WAIT_SEQ.store(0x100 | u32::from(tx_seq), Ordering::Release);
                     RX_ACTIVE.store(true, Ordering::Release);
                     pac::M154.mac_cfg1().modify(|v| *v |= 0x2);
-                } else if was_rx {
-                    pac::M154.mac_cfg1().modify(|v| *v &= !0x2);
                 }
-                rx_off();
             });
 
             let tx_res = guard.radio.send(&psdu[..mpdu_len]).await;
@@ -1098,8 +1144,11 @@ mod openthread_impl {
                 Err(e) => Err(e),
                 Ok(()) if !ack_req => Ok(None),
                 Ok(()) => {
-                    // Wait up to 2 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ISR ACK,
-                    // registering ACK_WAKER and yielding between polls so other tasks can run.
+                    // Wait up to 2 ms (IEEE 802.15.4 macAckWaitDuration = 864 us + margin) for ISR ACK.
+                    #[cfg(feature = "embassy")]
+                    let deadline_ticks = embassy_time_driver::now()
+                        .saturating_add((2 * embassy_time_driver::TICK_HZ).div_ceil(1_000).max(1));
+                    #[cfg(not(feature = "embassy"))]
                     let start_us = mtime_now_us();
                     let ack_pkt = core::future::poll_fn(|cx| {
                         ACK_WAKER.register(cx.waker());
@@ -1114,10 +1163,20 @@ mod openthread_impl {
                         if let Some(pkt) = ready {
                             return Poll::Ready(Some(pkt));
                         }
-                        if mtime_now_us().wrapping_sub(start_us) >= 2000 {
-                            return Poll::Ready(None);
+                        #[cfg(feature = "embassy")]
+                        {
+                            if embassy_time_driver::now() >= deadline_ticks {
+                                return Poll::Ready(None);
+                            }
+                            embassy_time_driver::schedule_wake(deadline_ticks, cx.waker());
                         }
-                        cx.waker().wake_by_ref();
+                        #[cfg(not(feature = "embassy"))]
+                        {
+                            if mtime_now_us().wrapping_sub(start_us) >= 2000 {
+                                return Poll::Ready(None);
+                            }
+                            cx.waker().wake_by_ref();
+                        }
                         Poll::Pending
                     })
                     .await;
@@ -1148,12 +1207,12 @@ mod openthread_impl {
             })
             .await;
 
-            let bytes = pkt.psdu();
+            let bytes = pkt.frame.psdu();
             let n = bytes.len().min(psdu_buf.len());
             psdu_buf[..n].copy_from_slice(&bytes[..n]);
-            let mut info = PsduRxInfo::new(n, self.channel.number());
-            info.rssi = Some(pkt.rssi_dbm);
-            info.lqi = Some(pkt.lqi);
+            let mut info = PsduRxInfo::new(n, pkt.channel);
+            info.rssi = Some(pkt.frame.rssi_dbm);
+            info.lqi = Some(pkt.frame.lqi);
             Ok(RadioEvent::Rx(info))
         }
     }
