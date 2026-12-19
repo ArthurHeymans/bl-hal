@@ -96,8 +96,9 @@ const EM_CS_STRIDE: usize = 0x94;
 const EM_CS_WORD_BASE: u16 = (EM_CS_BASE / 4) as u16; // 0x0048
 
 /// Whitelist (`0x052C`, 9 entries × 12 bytes) and RAL (`0x0598`, 2 entries × 56 bytes).
+const EM_WL_COUNT: u32 = 9;
 const EM_WL_WORD_BASE: u16 = 0x014B; // 0x052C / 4
-const EM_RAL_WORD_BASE: u16 = 0x0166; // 0x0598 / 4
+const EM_RAL_WORD_BASE: u16 = EM_WL_WORD_BASE + (EM_WL_COUNT as u16) * (12 / 4); // 0x0166 (0x0598 / 4)
 
 /// RX descriptor ring (`0x0608`, 8 entries × 32 bytes = `0x20` each).
 const EM_RXDESC_BASE: usize = 0x0608;
@@ -548,9 +549,11 @@ impl<'d> Ble<'d> {
         pac::BLE.ble_cntl().write_value(pac::ble::regs::BleCntl(0x0050_0607));
         pac::BLE.ble_int_cntl0().write_value(0x0001_001E);
         pac::BLE.ble_timgen_cntl().write_value(0xFF96_02EE);
-        pac::BLE.ble_wl_cntl().write_value(0x0009_0000 | (EM_WL_WORD_BASE as u32));
+        pac::BLE
+            .ble_wl_cntl()
+            .write_value((EM_WL_COUNT << 16) | (EM_WL_WORD_BASE as u32));
         pac::BLE.ble_wl_ptr().write_value(EM_WL_WORD_BASE as u32);
-        pac::BLE.ble_wl_nbdev().write_value(0x10);
+        pac::BLE.ble_wl_nbdev().write_value(EM_WL_COUNT);
         pac::BLE.ble_ral_cntl().write_value(0x0002_0000 | (EM_RAL_WORD_BASE as u32));
         pac::BLE.ble_ral_ptr().write_value(EM_RAL_WORD_BASE as u32);
         pac::BLE.ble_curr_rx_desc_ptr().write_value(EM_RXDESC_WORD_BASE as u32);
@@ -1969,13 +1972,19 @@ impl BleConnection<'_, '_, Secured> {
             if em::read_u16(desc) & 0x8000 == 0 {
                 return Err(BleError::TxQueueFull);
             }
+            if sess.tx_pkt_cnt >= (1u64 << 39) {
+                self.remote_terminate_reason = Some(0x3D);
+                self.terminated = true;
+                return Err(BleError::CryptoFailed);
+            }
             let mut enc = [0u8; MAX_DATA_PDU_LEN];
             enc[..payload.len()].copy_from_slice(payload);
             let nonce = ble_ccm_nonce(sess.tx_pkt_cnt, false, &sess.iv);
+            // Match `queue_tx_raw` header encoding (`txphce = llid & 0x03`, RFU bits 5..7 are 0).
             let aad = [llid & 0x03];
             let mic = crypto.ccm_encrypt_tag4(&sess.sk.0, &nonce, &aad, &mut enc[..payload.len()])?;
             enc[payload.len()..payload.len() + 4].copy_from_slice(&mic);
-            sess.tx_pkt_cnt = sess.tx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
+            sess.tx_pkt_cnt += 1;
             if let Some(sent) = mark_sent {
                 *sent = true;
             }
@@ -2431,6 +2440,11 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
+                if sess.rx_pkt_cnt >= (1u64 << 39) {
+                    self.remote_terminate_reason = Some(0x3D);
+                    self.terminated = true;
+                    return;
+                }
                 let plain_len = buf.len() - 4;
                 let mut mic = [0u8; 4];
                 mic.copy_from_slice(&buf[plain_len..]);
@@ -2445,8 +2459,8 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
-                sess.rx_pkt_cnt = sess.rx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
-                if llid == LLID_CTRL && plain_len >= 1 && buf[0] == LL_START_ENC_RSP {
+                sess.rx_pkt_cnt += 1;
+                if llid == LLID_CTRL && plain_len == 1 && buf[0] == LL_START_ENC_RSP {
                     let prev = core::mem::replace(&mut self.enc, LinkSecurity::Paused);
                     let mut was_refresh = false;
                     if let LinkSecurity::Starting { sess, refresh } = prev {
@@ -2469,6 +2483,11 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
+                if sess.rx_pkt_cnt >= (1u64 << 39) {
+                    self.remote_terminate_reason = Some(0x3D);
+                    self.terminated = true;
+                    return;
+                }
                 let plain_len = buf.len() - 4;
                 let mut mic = [0u8; 4];
                 mic.copy_from_slice(&buf[plain_len..]);
@@ -2482,7 +2501,7 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
-                sess.rx_pkt_cnt = sess.rx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
+                sess.rx_pkt_cnt += 1;
                 if llid == LLID_CTRL {
                     self.handle_llcp_secured(&buf[..plain_len], crypto);
                 } else if llid == LLID_START || llid == LLID_CONT_OR_EMPTY {
@@ -2491,12 +2510,14 @@ impl BleConnection<'_, '_, Secured> {
             }
             LinkSecurity::Pausing { rsp_sent, .. } => {
                 // Core Spec Vol 6 Part B §5.1.3.2: only accept peer's unencrypted
-                // `LL_PAUSE_ENC_RSP` once our encrypted `LL_PAUSE_ENC_RSP` has actually been
-                // queued, then drop the old key and enter `Paused` (blocking ACL both ways).
-                if llid == LLID_CTRL && rsp_sent && buf.len() == 1 && buf[0] == LL_PAUSE_ENC_RSP {
-                    self.enc = LinkSecurity::Paused;
-                } else if llid == LLID_CTRL && buf.first() == Some(&LL_TERMINATE_IND) {
-                    self.handle_llcp_common(buf);
+                // `LL_PAUSE_ENC_RSP` or `LL_TERMINATE_IND` once our encrypted `LL_PAUSE_ENC_RSP`
+                // has been queued; before that RX is still ciphertext.
+                if llid == LLID_CTRL && rsp_sent {
+                    if buf.len() == 1 && buf[0] == LL_PAUSE_ENC_RSP {
+                        self.enc = LinkSecurity::Paused;
+                    } else if buf.len() == 2 && buf[0] == LL_TERMINATE_IND {
+                        self.handle_llcp_common(buf);
+                    }
                 }
             }
             LinkSecurity::Paused | LinkSecurity::WaitingLtk { refresh: true, .. } => {
