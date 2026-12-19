@@ -615,9 +615,9 @@ impl Drop for Pairwise {
 pub struct CcmpSession {
     pub(crate) pairwise: Pairwise,
     tx_pn: u64,
-    rx_ptk_pn: [u64; 17],
+    rx_ptk_pn: [u64; 18],
     gtk: Option<(u8, [u8; 16])>,
-    rx_gtk_pn: [u64; 17],
+    rx_gtk_pn: [u64; 18],
 }
 
 impl Drop for CcmpSession {
@@ -642,9 +642,9 @@ impl CcmpSession {
         Self {
             pairwise,
             tx_pn: 0,
-            rx_ptk_pn: [0; 17],
+            rx_ptk_pn: [0; 18],
             gtk,
-            rx_gtk_pn: [0; 17],
+            rx_gtk_pn: [0; 18],
         }
     }
 
@@ -791,7 +791,10 @@ impl CcmpSession {
             | (u64::from(ccmp[6]) << 32)
             | (u64::from(ccmp[7]) << 40);
 
-        let queue = if is_qos {
+        // Keep PMF management frames (17) separate from non-QoS data (16) and QoS TIDs (0..=15).
+        let queue = if is_mgmt {
+            17
+        } else if is_qos {
             usize::from(hdr[24] & 15)
         } else {
             16

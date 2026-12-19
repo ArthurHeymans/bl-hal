@@ -215,13 +215,9 @@ pub struct SaeSession {
 impl Drop for SaeSession {
     fn drop(&mut self) {
         use p256::elliptic_curve::zeroize::Zeroize;
-        self.pwe = ProjectivePoint::IDENTITY;
+        self.pwe.zeroize();
+        self.rand.zeroize();
         self.own_scalar.zeroize();
-        self.rand = NonZeroScalar::from_repr(p256::FieldBytes::from([
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 1,
-        ]))
-        .unwrap();
         scrub_bytes(&mut self.own_commit.scalar);
         scrub_bytes(&mut self.own_commit.element_x);
         scrub_bytes(&mut self.own_commit.element_y);
@@ -391,6 +387,9 @@ impl SaeSession {
             return false;
         }
         let peer_sc = u16::from_le_bytes([payload[0], payload[1]]);
+        if peer_sc == u16::MAX {
+            return false;
+        }
         let Ok(expected) = compute_confirm(kck, peer_sc, peer, &self.own_commit, crypto) else {
             return false;
         };
