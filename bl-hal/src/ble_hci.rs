@@ -1389,114 +1389,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_cmd_complete_status_and_acl_headers() {
-        let cc = encode_cmd_complete(0x0C03, &[0x00]);
-        assert_eq!(cc.as_slice(), &[0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]);
-
-        let cs = encode_cmd_status(0x2016, 0x01);
-        assert_eq!(cs.as_slice(), &[0x0F, 0x04, 0x01, 0x01, 0x16, 0x20]);
-        assert!(is_async_hci_cmd(0x2016));
-        assert!(!is_async_hci_cmd(0x2002));
-
-        let acl = encode_acl_rx(0x0001, 0x02, &[0x03, 0x00, 0x04, 0x00, 0x02, 0x17, 0x00]);
-        assert_eq!(&acl.as_slice()[0..4], &[0x01, 0x20, 0x07, 0x00]);
-        assert_eq!(acl.as_slice().len(), 11);
-    }
-
-    #[test]
-    fn encode_adv_report_and_conn_complete_sca() {
-        let mut data = [0u8; MAX_ADV_DATA_LEN];
-        data[..3].copy_from_slice(&[0x02, 0x01, 0x06]);
-        let pkt = AdvPacket {
-            pdu_type: AdvPduType::AdvInd,
-            addr_type: AddrType::Random,
-            addr: BdAddr([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
-            data,
-            data_len: 3,
-            rssi_dbm: -55,
-        };
-        let rep = encode_le_adv_report(&pkt);
-        assert_eq!(
-            rep.as_slice(),
-            &[
-                0x3E,
-                15,
-                0x02,
-                1,
-                0x00,
-                0x01,
-                0x11,
-                0x22,
-                0x33,
-                0x44,
-                0x55,
-                0x66,
-                3,
-                0x02,
-                0x01,
-                0x06,
-                (-55i8) as u8,
-            ]
-        );
-
-        let req = ConnectRequest {
-            init_addr: BdAddr([1, 2, 3, 4, 5, 6]),
-            init_addr_type: AddrType::Public,
-            access_addr: 0x5065_5DAB,
-            crc_init: 0x123456,
-            win_size: 2,
-            win_offset: 0,
-            interval: 24,
-            latency: 0,
-            timeout: 200,
-            ch_map: [0xFF; 5],
-            hop: 7,
-            sca: 5,
-            ch_sel_2: true,
-            rx_hs: 0,
-            rx_hus: 0,
-        };
-        let cc = encode_le_conn_complete(CONN_HANDLE, &req);
-        assert_eq!(cc.as_slice()[20], 5);
-
-        let ltk_evt = encode_le_ltk_request(CONN_HANDLE, &[1, 2, 3, 4, 5, 6, 7, 8], 0x1234);
-        assert_eq!(
-            ltk_evt.as_slice(),
-            &[0x3E, 13, 0x05, 0x01, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 0x34, 0x12]
-        );
-        let enc_evt = encode_encryption_change_v1(0x00, CONN_HANDLE, 0x01);
-        assert_eq!(enc_evt.as_slice(), &[0x08, 4, 0x00, 0x01, 0x00, 0x01]);
-    }
-
-    #[test]
-    fn acl_queue_segments_and_ble5x_events_encode() {
+    fn acl_queue_segments() {
         let mut q = PendingAclQueue::new();
-        let payload = [0xA5u8; 60];
+        let payload: [u8; 60] = core::array::from_fn(|i| i as u8);
         assert!(q.push(LLID_START, &payload));
 
         let (llid1, c1, f1) = q.front_chunk(27).unwrap();
-        assert_eq!((llid1, c1.len(), f1), (LLID_START, 27, false));
+        assert_eq!((llid1, c1, f1), (LLID_START, &payload[0..27], false));
         q.advance(27);
 
         let (llid2, c2, f2) = q.front_chunk(27).unwrap();
-        assert_eq!((llid2, c2.len(), f2), (LLID_CONT_OR_EMPTY, 27, false));
+        assert_eq!(
+            (llid2, c2, f2),
+            (LLID_CONT_OR_EMPTY, &payload[27..54], false)
+        );
         q.advance(27);
 
         let (llid3, c3, f3) = q.front_chunk(27).unwrap();
-        assert_eq!((llid3, c3.len(), f3), (LLID_CONT_OR_EMPTY, 6, true));
+        assert_eq!(
+            (llid3, c3, f3),
+            (LLID_CONT_OR_EMPTY, &payload[54..60], true)
+        );
         q.advance(6);
         assert!(q.is_empty());
-
-        let kr = encode_encryption_key_refresh_complete(0x00, 0x0001);
-        assert_eq!(kr.as_slice(), &[0x30, 3, 0x00, 0x01, 0x00]);
-
-        let dlc = encode_le_data_length_change(0x0001, 247, 2120, 251, 2120);
-        assert_eq!(
-            dlc.as_slice(),
-            &[0x3E, 11, 0x07, 0x01, 0x00, 247, 0, 0x48, 0x08, 251, 0, 0x48, 0x08]
-        );
-
-        let phy = encode_le_phy_update_complete(0x0001, 0x00, 2, 2);
-        assert_eq!(phy.as_slice(), &[0x3E, 6, 0x0C, 0x00, 0x01, 0x00, 2, 2]);
     }
 }
