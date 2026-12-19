@@ -47,7 +47,7 @@ static STAGE_BUFS: [StageBuf; NUM_CHANNELS] = [
 
 /// Order normal memory writes before MMIO DMA trigger (`fence w,o`).
 #[inline]
-fn fence_before_dma() {
+pub(crate) fn fence_before_dma() {
     compiler_fence(Ordering::SeqCst);
     #[cfg(target_arch = "riscv32")]
     unsafe {
@@ -57,7 +57,7 @@ fn fence_before_dma() {
 
 /// Order DMA completion / MMIO status reads before reading destination memory (`fence i,r`).
 #[inline]
-fn fence_after_dma() {
+pub(crate) fn fence_after_dma() {
     #[cfg(target_arch = "riscv32")]
     unsafe {
         core::arch::asm!("fence i, r", options(nostack, preserves_flags));
