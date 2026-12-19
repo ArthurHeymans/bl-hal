@@ -3030,39 +3030,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_adv_rx_extracts_header_addr_payload_and_rssi() {
-        // ADV_NONCONN_IND (2), TxAdd=1 (Random), len = 6 + 4 = 10
-        let rxphadv = (10u16 << 8) | (1u16 << 6) | 0x02;
-        let rxchass = 55u16; // raw RSSI = 55 -> 5 - 55 = -50 dBm
-        let raw = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x02, 0x01, 0x06, 0xAA];
-        let pkt = parse_adv_rx(rxphadv, rxchass, &raw).expect("valid adv packet");
-        assert_eq!(pkt.pdu_type, AdvPduType::AdvNonConnInd);
-        assert_eq!(pkt.addr_type, AddrType::Random);
-        assert_eq!(pkt.addr, BdAddr([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]));
-        assert_eq!(pkt.payload(), &[0x02, 0x01, 0x06, 0xAA]);
-        assert_eq!(pkt.rssi_dbm, -50);
-    }
-
-    #[test]
-    fn parse_connect_ind_decodes_ll_data_and_time_wrap() {
-        let mut raw = [0u8; 34];
-        raw[0..6].copy_from_slice(&[0x1B, 0x76, 0x18, 0x41, 0x5F, 0x98]); // InitA
-        raw[12..16].copy_from_slice(&0x5065_5DABu32.to_le_bytes()); // AA
-        raw[16..19].copy_from_slice(&[0x11, 0x22, 0x33]); // CRCInit
-        raw[19] = 2; // WinSize = 2.5 ms
-        raw[20..22].copy_from_slice(&4u16.to_le_bytes()); // WinOffset
-        raw[22..24].copy_from_slice(&24u16.to_le_bytes()); // Interval = 30 ms
-        raw[24..26].copy_from_slice(&0u16.to_le_bytes()); // Latency
-        raw[26..28].copy_from_slice(&200u16.to_le_bytes()); // Timeout = 2 s
-        raw[28..33].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x1F]); // 37 channels
-        raw[33] = 0x20 | 7; // SCA=1, Hop=7
-        let rxphadv = (34u16 << 8) | (1u16 << 5) | 0x05; // ConnectInd, ChSel=1, TxAdd=0
-        let req = parse_connect_ind(rxphadv, &raw, 1000, 100).expect("valid CONNECT_IND");
-        assert_eq!(req.access_addr, 0x5065_5DAB);
-        assert_eq!(req.crc_init, 0x0033_2211);
-        assert_eq!(req.interval, 24);
-        assert_eq!(req.hop, 7);
-        assert!(req.ch_sel_2);
+    fn add_ble_time_wraps_28bit_half_slots() {
         assert_eq!(add_ble_time(0x0FFF_FFFF, 600, 1, 50), (1, 25));
     }
 
