@@ -3,7 +3,25 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+const CHIPS: &[(&str, &str)] = &[
+    ("bl616", "CARGO_FEATURE_BL616"),
+    ("bl618", "CARGO_FEATURE_BL618"),
+];
+
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let enabled: Vec<&str> = CHIPS
+        .iter()
+        .filter(|(_, var)| env::var_os(var).is_some())
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        enabled.len() <= 1,
+        "bl-metapac: enable exactly one chip feature, got: {}",
+        enabled.join(", ")
+    );
+
     let mut files = Vec::new();
     if env::var_os("CARGO_FEATURE_MEMORY_X").is_some() {
         files.push("memory.x");
@@ -15,13 +33,12 @@ fn main() {
         return;
     }
 
-    let chip = env::vars()
-        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_BL").map(|s| format!("bl{}", s.to_ascii_lowercase())))
-        .next()
+    let chip = *enabled
+        .first()
         .expect("bl-metapac: enable a chip feature (e.g. bl618) when using memory-x or rt");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let chip_dir = manifest_dir.join("src/chips").join(&chip);
+    let chip_dir = manifest_dir.join("src/chips").join(chip);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     for file in files {
         let src = chip_dir.join(file);
