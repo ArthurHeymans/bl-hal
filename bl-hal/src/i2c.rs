@@ -375,15 +375,12 @@ fn prepare_packet(
 fn check_errors(regs: pac::i2c::I2c) -> Result<(), Error> {
     let sts = regs.int_sts().read();
     if sts.arb() {
-        stop_and_recover(regs);
         return Err(Error::ArbitrationLoss);
     }
     if sts.nack() {
-        stop_and_recover(regs);
         return Err(Error::Nack);
     }
     if sts.fer() {
-        stop_and_recover(regs);
         return Err(Error::FifoError);
     }
     Ok(())
@@ -711,7 +708,6 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
                 break;
             }
             if deadline.expired() {
-                stop_and_recover(regs);
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
@@ -730,7 +726,6 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
         while regs.fifo_config_1().read().tx_fifo_cnt() == 0 {
             check_errors(regs)?;
             if deadline.expired() {
-                stop_and_recover(regs);
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
@@ -749,6 +744,7 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
         total_len: usize,
         operations: &[Operation<'_>],
     ) -> Result<(), Error> {
+        let mut guard = CancelGuard::new(regs);
         prepare_packet(regs, addr, false, total_len, None);
         let mut started = false;
         let mut word = 0u32;
@@ -770,7 +766,9 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
         if byte_in_word > 0 {
             Self::push_tx_word_blocking(regs, word, &mut started)?;
         }
-        Self::wait_end_blocking(regs)
+        Self::wait_end_blocking(regs)?;
+        guard.disarm();
+        Ok(())
     }
 
     fn execute_read_blocking(
@@ -780,6 +778,7 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
         sub_addr: Option<(u32, u8)>,
         operations: &mut [Operation<'_>],
     ) -> Result<(), Error> {
+        let mut guard = CancelGuard::new(regs);
         prepare_packet(regs, addr, true, total_len, sub_addr);
         regs.config().modify(|w| w.set_m_en(true));
 
@@ -794,7 +793,6 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
                         while regs.fifo_config_1().read().rx_fifo_cnt() == 0 {
                             check_errors(regs)?;
                             if deadline.expired() {
-                                stop_and_recover(regs);
                                 return Err(Error::Timeout);
                             }
                             core::hint::spin_loop();
@@ -808,7 +806,9 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
                 }
             }
         }
-        Self::wait_end_blocking(regs)
+        Self::wait_end_blocking(regs)?;
+        guard.disarm();
+        Ok(())
     }
 
     /// Execute a blocking I2C transaction.

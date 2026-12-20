@@ -193,8 +193,11 @@ fn check_rx_errors(regs: pac::uart::Uart) -> Result<(), Error> {
         return Err(Error::Parity);
     }
     let fifo0 = regs.fifo_config_0().read();
-    if fifo0.rx_fifo_overflow() {
-        regs.fifo_config_0().modify(|w| w.set_rx_fifo_clr(true));
+    if fifo0.rx_fifo_overflow() || fifo0.rx_fifo_underflow() || sts.rx_fer() {
+        critical_section::with(|_| {
+            regs.fifo_config_0().modify(|w| w.set_rx_fifo_clr(true));
+        });
+        // Keep `Error::Overrun` for all `rx_fer` FIFO errors to avoid breaking the public enum.
         return Err(Error::Overrun);
     }
     Ok(())
