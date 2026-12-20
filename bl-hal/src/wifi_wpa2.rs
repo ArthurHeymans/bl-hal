@@ -611,13 +611,33 @@ impl Drop for Pairwise {
     }
 }
 
+/// Replay-counter slots: QoS TIDs `0..=15`, non-QoS data (`16`), and PMF management (`17`).
+const RX_QUEUES: usize = 18;
+
+#[derive(Clone, Copy)]
+enum RxQueue {
+    Qos(u8),
+    NonQosData,
+    Mgmt,
+}
+
+impl RxQueue {
+    fn index(self) -> usize {
+        match self {
+            Self::Qos(tid) => usize::from(tid & 15),
+            Self::NonQosData => 16,
+            Self::Mgmt => 17,
+        }
+    }
+}
+
 /// Active WPA2 AES-128-CCM (CCMP) encryption/decryption session state, scrubbed on drop.
 pub struct CcmpSession {
     pub(crate) pairwise: Pairwise,
     tx_pn: u64,
-    rx_ptk_pn: [u64; 17],
+    rx_ptk_pn: [u64; RX_QUEUES],
     gtk: Option<(u8, [u8; 16])>,
-    rx_gtk_pn: [u64; 17],
+    rx_gtk_pn: [u64; RX_QUEUES],
 }
 
 impl Drop for CcmpSession {
@@ -632,7 +652,7 @@ impl Drop for CcmpSession {
 #[derive(Clone, Copy)]
 pub(crate) struct RxPn {
     group: bool,
-    queue: usize,
+    queue: RxQueue,
     pn: u64,
 }
 
@@ -642,9 +662,9 @@ impl CcmpSession {
         Self {
             pairwise,
             tx_pn: 0,
-            rx_ptk_pn: [0; 17],
+            rx_ptk_pn: [0; RX_QUEUES],
             gtk,
-            rx_gtk_pn: [0; 17],
+            rx_gtk_pn: [0; RX_QUEUES],
         }
     }
 
@@ -791,20 +811,22 @@ impl CcmpSession {
             | (u64::from(ccmp[6]) << 32)
             | (u64::from(ccmp[7]) << 40);
 
-        let queue = if is_qos {
-            usize::from(hdr[24] & 15)
+        let queue = if is_mgmt {
+            RxQueue::Mgmt
+        } else if is_qos {
+            RxQueue::Qos(hdr[24])
         } else {
-            16
+            RxQueue::NonQosData
         };
         let is_group = (hdr[4] & 1) != 0;
         let key: Option<&[u8; 16]> = if is_group {
             let (gtk_id, gtk) = self.gtk.as_ref()?;
-            if key_id != *gtk_id || pn <= self.rx_gtk_pn[queue] {
+            if key_id != *gtk_id || pn <= self.rx_gtk_pn[queue.index()] {
                 return None;
             }
             Some(gtk)
         } else {
-            if key_id != 0 || pn <= self.rx_ptk_pn[queue] {
+            if key_id != 0 || pn <= self.rx_ptk_pn[queue.index()] {
                 return None;
             }
             match &self.pairwise {
@@ -856,7 +878,7 @@ impl CcmpSession {
         } else {
             &mut self.rx_ptk_pn
         };
-        let last = &mut counters[packet.queue];
+        let last = &mut counters[packet.queue.index()];
         if packet.pn <= *last {
             return None;
         }
