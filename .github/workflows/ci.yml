@@ -21,7 +21,7 @@ jobs:
 
       - name: Verify bl-data regeneration is up to date
         run: |
-          cargo run -p bl-data -- --data-dir bl-data/data --out-metadata bl-metadata --out-metapac bl-metapac
+          cargo run -p bl-data
           git diff --exit-code bl-metadata bl-metapac
 
       - name: Clippy bl-data and bl-metadata

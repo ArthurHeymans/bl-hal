@@ -9,11 +9,16 @@ members = [
 exclude = [
     "bl-hal/examples/bl618-ble-demo",
     "bl-hal/examples/bl618-ble-trouble",
+    "bl-hal/examples/bl618-crypto-kat",
     "bl-hal/examples/bl618-embassy",
+    "bl-hal/examples/bl618-openthread",
+    "bl-hal/examples/bl618-sdh",
     "bl-hal/examples/bl618-selftest",
+    "bl-hal/examples/bl618-soc-engines",
     "bl-hal/examples/bl618-usb-cdc",
     "bl-hal/examples/bl618-usb-boot",
     "bl-hal/examples/bl618-wifi-ble-coex",
+    "bl-hal/examples/bl618-wifi-ping",
     "tools/bl-usb-load",
 ]
 
