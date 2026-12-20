@@ -96,8 +96,9 @@ const EM_CS_STRIDE: usize = 0x94;
 const EM_CS_WORD_BASE: u16 = (EM_CS_BASE / 4) as u16; // 0x0048
 
 /// Whitelist (`0x052C`, 9 entries × 12 bytes) and RAL (`0x0598`, 2 entries × 56 bytes).
+const EM_WL_COUNT: u32 = 9;
 const EM_WL_WORD_BASE: u16 = 0x014B; // 0x052C / 4
-const EM_RAL_WORD_BASE: u16 = 0x0166; // 0x0598 / 4
+const EM_RAL_WORD_BASE: u16 = EM_WL_WORD_BASE + (EM_WL_COUNT as u16) * (12 / 4); // 0x0166 (0x0598 / 4)
 
 /// RX descriptor ring (`0x0608`, 8 entries × 32 bytes = `0x20` each).
 const EM_RXDESC_BASE: usize = 0x0608;
@@ -548,9 +549,11 @@ impl<'d> Ble<'d> {
         pac::BLE.ble_cntl().write_value(pac::ble::regs::BleCntl(0x0050_0607));
         pac::BLE.ble_int_cntl0().write_value(0x0001_001E);
         pac::BLE.ble_timgen_cntl().write_value(0xFF96_02EE);
-        pac::BLE.ble_wl_cntl().write_value(0x0009_0000 | (EM_WL_WORD_BASE as u32));
+        pac::BLE
+            .ble_wl_cntl()
+            .write_value((EM_WL_COUNT << 16) | (EM_WL_WORD_BASE as u32));
         pac::BLE.ble_wl_ptr().write_value(EM_WL_WORD_BASE as u32);
-        pac::BLE.ble_wl_nbdev().write_value(0x10);
+        pac::BLE.ble_wl_nbdev().write_value(EM_WL_COUNT);
         pac::BLE.ble_ral_cntl().write_value(0x0002_0000 | (EM_RAL_WORD_BASE as u32));
         pac::BLE.ble_ral_ptr().write_value(EM_RAL_WORD_BASE as u32);
         pac::BLE.ble_curr_rx_desc_ptr().write_value(EM_RXDESC_WORD_BASE as u32);
@@ -1442,10 +1445,12 @@ enum LinkSecurity {
     Starting { sess: LinkSession, refresh: bool },
     /// Both TX and RX are encrypted with AES-128-CCM (`M=4, L=2`).
     Encrypted(LinkSession),
-    /// `LL_PAUSE_ENC_REQ` received; all queued TX up to and including `LL_PAUSE_ENC_RSP`
-    /// are encrypted (`!rsp_sent`), then TX switches to plaintext while waiting for the
-    /// Central's unencrypted `LL_PAUSE_ENC_RSP`.
-    Pausing { sess: LinkSession, rsp_sent: bool },
+    /// `LL_PAUSE_ENC_REQ` received; queued TX up to and including `LL_PAUSE_ENC_RSP`
+    /// is encrypted with `LinkSession`.
+    PausingSendRsp(LinkSession),
+    /// Encrypted `LL_PAUSE_ENC_RSP` has been queued and the old session key dropped;
+    /// TX is plaintext while waiting for the Central's unencrypted `LL_PAUSE_ENC_RSP`.
+    PausingAwaitPeerRsp,
     /// Encryption has been paused for key refresh: ACL TX and RX are blocked both ways,
     /// and only `LL_ENC_REQ` or `LL_TERMINATE_IND` are accepted.
     Paused,
@@ -1475,14 +1480,15 @@ impl PendingCtrlQueue {
         self.len == 0
     }
 
-    fn push(&mut self, pdu: &[u8]) {
+    fn push(&mut self, pdu: &[u8]) -> bool {
         if self.len >= self.slots.len() || pdu.len() > 16 {
-            return;
+            return false;
         }
         let idx = (self.head + self.len) % self.slots.len();
         self.slots[idx].0 = pdu.len() as u8;
         self.slots[idx].1[..pdu.len()].copy_from_slice(pdu);
         self.len += 1;
+        true
     }
 
     fn front(&self) -> Option<&[u8]> {
@@ -1948,16 +1954,16 @@ impl BleConnection<'_, '_, Secured> {
         crypto: &mut impl BleCrypto,
     ) -> Result<usize, BleError> {
         let enc_sess = match &mut self.enc {
-            LinkSecurity::Encrypted(sess) => Some((sess, None)),
-            LinkSecurity::Pausing { sess, rsp_sent } if !*rsp_sent => {
+            LinkSecurity::Encrypted(sess) => Some((sess, false)),
+            LinkSecurity::PausingSendRsp(sess) => {
                 // Encrypt every pending TX PDU up to and including `LL_PAUSE_ENC_RSP` so
                 // previously deferred control replies never leak plaintext ahead of it.
-                let mark = (llid == LLID_CTRL && payload == [LL_PAUSE_ENC_RSP]).then_some(rsp_sent);
-                Some((sess, mark))
+                let finish = llid == LLID_CTRL && payload == [LL_PAUSE_ENC_RSP];
+                Some((sess, finish))
             }
             _ => None,
         };
-        if let Some((sess, mark_sent)) = enc_sess
+        if let Some((sess, finish_pause)) = enc_sess
             && !payload.is_empty()
         {
             if payload.len() + 4 > MAX_DATA_PDU_LEN {
@@ -1969,27 +1975,36 @@ impl BleConnection<'_, '_, Secured> {
             if em::read_u16(desc) & 0x8000 == 0 {
                 return Err(BleError::TxQueueFull);
             }
+            if sess.tx_pkt_cnt >= (1u64 << 39) {
+                self.remote_terminate_reason = Some(0x3D);
+                self.terminated = true;
+                return Err(BleError::CryptoFailed);
+            }
             let mut enc = [0u8; MAX_DATA_PDU_LEN];
             enc[..payload.len()].copy_from_slice(payload);
             let nonce = ble_ccm_nonce(sess.tx_pkt_cnt, false, &sess.iv);
+            // Match `queue_tx_raw` header encoding (`txphce = llid & 0x03`, RFU bits 5..7 are 0).
             let aad = [llid & 0x03];
             let mic = crypto.ccm_encrypt_tag4(&sess.sk.0, &nonce, &aad, &mut enc[..payload.len()])?;
             enc[payload.len()..payload.len() + 4].copy_from_slice(&mic);
-            sess.tx_pkt_cnt = sess.tx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
-            if let Some(sent) = mark_sent {
-                *sent = true;
+            sess.tx_pkt_cnt += 1;
+            let queued = self.queue_tx_raw(llid, &enc[..payload.len() + 4], is_acl)?;
+            if finish_pause {
+                // Drop and scrub `LinkSession` immediately once `LL_PAUSE_ENC_RSP` is queued.
+                self.enc = LinkSecurity::PausingAwaitPeerRsp;
             }
-            return self.queue_tx_raw(llid, &enc[..payload.len() + 4], is_acl);
+            return Ok(queued);
         }
         self.queue_tx_raw(llid, payload, is_acl)
     }
 
-    fn queue_ctrl_or_defer(&mut self, pdu: &[u8], crypto: &mut impl BleCrypto) {
+    fn queue_ctrl_or_defer(&mut self, pdu: &[u8], crypto: &mut impl BleCrypto) -> bool {
         if !self.pending_ctrl.is_empty()
             || self.queue_tx_secured(LLID_CTRL, pdu, false, crypto).is_err()
         {
-            self.pending_ctrl.push(pdu);
+            return self.pending_ctrl.push(pdu);
         }
+        true
     }
 
     fn flush_pending_ctrl(&mut self, crypto: &mut impl BleCrypto) {
@@ -2086,7 +2101,8 @@ impl BleConnection<'_, '_, Secured> {
             self.enc,
             LinkSecurity::WaitingLtk { .. }
                 | LinkSecurity::Starting { .. }
-                | LinkSecurity::Pausing { .. }
+                | LinkSecurity::PausingSendRsp(_)
+                | LinkSecurity::PausingAwaitPeerRsp
                 | LinkSecurity::Paused
         )
     }
@@ -2431,6 +2447,11 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
+                if sess.rx_pkt_cnt >= (1u64 << 39) {
+                    self.remote_terminate_reason = Some(0x3D);
+                    self.terminated = true;
+                    return;
+                }
                 let plain_len = buf.len() - 4;
                 let mut mic = [0u8; 4];
                 mic.copy_from_slice(&buf[plain_len..]);
@@ -2445,8 +2466,8 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
-                sess.rx_pkt_cnt = sess.rx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
-                if llid == LLID_CTRL && plain_len >= 1 && buf[0] == LL_START_ENC_RSP {
+                sess.rx_pkt_cnt += 1;
+                if llid == LLID_CTRL && plain_len == 1 && buf[0] == LL_START_ENC_RSP {
                     let prev = core::mem::replace(&mut self.enc, LinkSecurity::Paused);
                     let mut was_refresh = false;
                     if let LinkSecurity::Starting { sess, refresh } = prev {
@@ -2469,6 +2490,11 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
+                if sess.rx_pkt_cnt >= (1u64 << 39) {
+                    self.remote_terminate_reason = Some(0x3D);
+                    self.terminated = true;
+                    return;
+                }
                 let plain_len = buf.len() - 4;
                 let mut mic = [0u8; 4];
                 mic.copy_from_slice(&buf[plain_len..]);
@@ -2482,21 +2508,25 @@ impl BleConnection<'_, '_, Secured> {
                     self.terminated = true;
                     return;
                 }
-                sess.rx_pkt_cnt = sess.rx_pkt_cnt.wrapping_add(1) & 0x007F_FFFF_FFFF;
+                sess.rx_pkt_cnt += 1;
                 if llid == LLID_CTRL {
                     self.handle_llcp_secured(&buf[..plain_len], crypto);
                 } else if llid == LLID_START || llid == LLID_CONT_OR_EMPTY {
                     on_acl_rx(llid, &buf[..plain_len]);
                 }
             }
-            LinkSecurity::Pausing { rsp_sent, .. } => {
-                // Core Spec Vol 6 Part B §5.1.3.2: only accept peer's unencrypted
-                // `LL_PAUSE_ENC_RSP` once our encrypted `LL_PAUSE_ENC_RSP` has actually been
-                // queued, then drop the old key and enter `Paused` (blocking ACL both ways).
-                if llid == LLID_CTRL && rsp_sent && buf.len() == 1 && buf[0] == LL_PAUSE_ENC_RSP {
-                    self.enc = LinkSecurity::Paused;
-                } else if llid == LLID_CTRL && buf.first() == Some(&LL_TERMINATE_IND) {
-                    self.handle_llcp_common(buf);
+            LinkSecurity::PausingSendRsp(_) => {
+                // Before our encrypted `LL_PAUSE_ENC_RSP` is queued, peer RX is still ciphertext.
+            }
+            LinkSecurity::PausingAwaitPeerRsp => {
+                // Core Spec Vol 6 Part B §5.1.3.2: accept peer's unencrypted
+                // `LL_PAUSE_ENC_RSP` or `LL_TERMINATE_IND` once our response is queued.
+                if llid == LLID_CTRL {
+                    if buf.len() == 1 && buf[0] == LL_PAUSE_ENC_RSP {
+                        self.enc = LinkSecurity::Paused;
+                    } else if buf.len() == 2 && buf[0] == LL_TERMINATE_IND {
+                        self.handle_llcp_common(buf);
+                    }
                 }
             }
             LinkSecurity::Paused | LinkSecurity::WaitingLtk { refresh: true, .. } => {
@@ -2586,7 +2616,8 @@ impl BleConnection<'_, '_, Secured> {
                     }
                     LinkSecurity::Starting { .. }
                     | LinkSecurity::Encrypted(_)
-                    | LinkSecurity::Pausing { .. } => {
+                    | LinkSecurity::PausingSendRsp(_)
+                    | LinkSecurity::PausingAwaitPeerRsp => {
                         self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x0C], crypto);
                     }
                 }
@@ -2600,12 +2631,12 @@ impl BleConnection<'_, '_, Secured> {
                 if matches!(self.enc, LinkSecurity::Encrypted(_)) {
                     let prev = core::mem::replace(&mut self.enc, LinkSecurity::Paused);
                     if let LinkSecurity::Encrypted(sess) = prev {
-                        self.enc = LinkSecurity::Pausing {
-                            sess,
-                            rsp_sent: false,
-                        };
+                        self.enc = LinkSecurity::PausingSendRsp(sess);
                     }
-                    self.queue_ctrl_or_defer(&[LL_PAUSE_ENC_RSP], crypto);
+                    if !self.queue_ctrl_or_defer(&[LL_PAUSE_ENC_RSP], crypto) {
+                        // Do not remain paused indefinitely when the control queue cannot hold the reply.
+                        self.terminated = true;
+                    }
                 } else {
                     self.queue_ctrl_or_defer(&[LL_REJECT_IND, 0x0C], crypto);
                 }

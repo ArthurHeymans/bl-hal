@@ -274,13 +274,42 @@ impl ControllerConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum AclLlid {
+    Cont = LLID_CONT_OR_EMPTY,
+    Start = LLID_START,
+}
+
+impl AclLlid {
+    const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AclSlot {
+    llid: AclLlid,
+    off: u16,
+    len: u16,
+    data: [u8; MAX_DATA_PDU_LEN],
+}
+
+impl AclSlot {
+    const EMPTY: Self = Self {
+        llid: AclLlid::Cont,
+        off: 0,
+        len: 0,
+        data: [0u8; MAX_DATA_PDU_LEN],
+    };
+}
+
 /// Bounded FIFO of host ACL TX packets buffered while Link-Layer encryption is paused,
 /// when segmenting across the current Link-Layer TX PDU length, or when the hardware TX ring
 /// is temporarily full. Capacity exceeds `LE_ACL_BUFFER_COUNT` so `from_host` never stalls
 /// waiting on ACL backpressure (preventing `WaitingLtk` deadlock).
 struct PendingAclQueue {
-    // (llid, sent_offset, total_len, payload)
-    slots: [(u8, u16, u16, [u8; MAX_DATA_PDU_LEN]); 4],
+    slots: [AclSlot; 4],
     head: usize,
     len: usize,
 }
@@ -288,7 +317,7 @@ struct PendingAclQueue {
 impl PendingAclQueue {
     const fn new() -> Self {
         Self {
-            slots: [(0, 0, 0, [0u8; MAX_DATA_PDU_LEN]); 4],
+            slots: [AclSlot::EMPTY; 4],
             head: 0,
             len: 0,
         }
@@ -298,34 +327,31 @@ impl PendingAclQueue {
         self.len == 0
     }
 
-    fn push(&mut self, llid: u8, payload: &[u8]) -> bool {
+    fn push(&mut self, llid: AclLlid, payload: &[u8]) -> bool {
         if self.len >= self.slots.len() || payload.len() > MAX_DATA_PDU_LEN {
             return false;
         }
         let idx = (self.head + self.len) % self.slots.len();
-        self.slots[idx].0 = llid;
-        self.slots[idx].1 = 0;
-        self.slots[idx].2 = payload.len() as u16;
-        self.slots[idx].3[..payload.len()].copy_from_slice(payload);
+        let slot = &mut self.slots[idx];
+        slot.llid = llid;
+        slot.off = 0;
+        slot.len = payload.len() as u16;
+        slot.data[..payload.len()].copy_from_slice(payload);
         self.len += 1;
         true
     }
 
     /// Return `(llid, chunk, is_final)` for the next fragment of the front ACL packet.
-    fn front_chunk(&self, max_chunk: usize) -> Option<(u8, &[u8], bool)> {
+    fn front_chunk(&self, max_chunk: usize) -> Option<(AclLlid, &[u8], bool)> {
         if self.len == 0 {
             return None;
         }
-        let (orig_llid, off, total, ref buf) = self.slots[self.head];
-        let off = usize::from(off);
-        let total = usize::from(total);
+        let slot = &self.slots[self.head];
+        let off = usize::from(slot.off);
+        let total = usize::from(slot.len);
         let end = (off + max_chunk.max(1)).min(total);
-        let llid = if off == 0 {
-            orig_llid
-        } else {
-            LLID_CONT_OR_EMPTY
-        };
-        Some((llid, &buf[off..end], end == total))
+        let llid = if off == 0 { slot.llid } else { AclLlid::Cont };
+        Some((llid, &slot.data[off..end], end == total))
     }
 
     /// Advance the front slot by `consumed` bytes, popping and scrubbing when finished.
@@ -334,11 +360,11 @@ impl PendingAclQueue {
             return;
         }
         let slot = &mut self.slots[self.head];
-        slot.1 = slot.1.saturating_add(consumed as u16);
-        if slot.1 >= slot.2 {
-            scrub_bytes(&mut slot.3[..usize::from(slot.2)]);
-            slot.1 = 0;
-            slot.2 = 0;
+        slot.off = slot.off.saturating_add(consumed as u16);
+        if slot.off >= slot.len {
+            scrub_bytes(&mut slot.data[..usize::from(slot.len)]);
+            slot.off = 0;
+            slot.len = 0;
             self.head = (self.head + 1) % self.slots.len();
             self.len -= 1;
         }
@@ -347,9 +373,9 @@ impl PendingAclQueue {
     fn pop(&mut self) {
         if self.len > 0 {
             let slot = &mut self.slots[self.head];
-            scrub_bytes(&mut slot.3[..usize::from(slot.2)]);
-            slot.1 = 0;
-            slot.2 = 0;
+            scrub_bytes(&mut slot.data[..usize::from(slot.len)]);
+            slot.off = 0;
+            slot.len = 0;
             self.head = (self.head + 1) % self.slots.len();
             self.len -= 1;
         }
@@ -526,7 +552,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     break;
                 };
                 let chunk_len = chunk.len();
-                match conn.queue_acl_tx_chunk(llid, chunk, is_final, sec) {
+                match conn.queue_acl_tx_chunk(llid.as_u8(), chunk, is_final, sec) {
                     Ok(()) => pending_acl_tx.advance(chunk_len),
                     Err(BleError::TxQueueFull) => break,
                     Err(_) => {
@@ -591,15 +617,24 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
 
             let res = conn
                 .poll_event_async(sec, |llid, payload| {
-                    if rx_count < rx_frames.len() {
-                        let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
-                        rx_frames[rx_count] = encode_acl_rx(CONN_HANDLE, pb, payload);
+                    let pb = if llid == LLID_START { 0x02u16 } else { 0x01u16 };
+                    let acl = encode_acl_rx(CONN_HANDLE, pb, payload);
+                    if rx_count == 0 {
+                        if let Err(embassy_sync::channel::TrySendError::Full(acl)) =
+                            state.to_host.try_send(acl)
+                        {
+                            rx_frames[0] = acl;
+                            rx_count = 1;
+                        }
+                    } else if rx_count < rx_frames.len() {
+                        // Preserve FIFO order once an earlier PDU spilled into `rx_frames`.
+                        rx_frames[rx_count] = acl;
                         rx_count += 1;
                     }
                 })
                 .await;
 
-            // Forward all received ACL PDUs without silent drops.
+            // Flush any ACL PDUs that did not fit immediately into `to_host`.
             for frame in rx_frames.into_iter().take(rx_count) {
                 state.to_host.send(frame).await;
             }
@@ -711,9 +746,9 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     && body.len() >= 4 + len
                 {
                     let llid = if pb == 0x01 {
-                        LLID_CONT_OR_EMPTY
+                        AclLlid::Cont
                     } else {
-                        LLID_START
+                        AclLlid::Start
                     };
                     let payload = &body[4..4 + len];
                     if conn.is_encryption_paused()
@@ -727,7 +762,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                                 .await;
                         }
                     } else {
-                        match conn.queue_acl_tx_chunk(llid, payload, true, sec) {
+                        match conn.queue_acl_tx_chunk(llid.as_u8(), payload, true, sec) {
                             Ok(()) => {}
                             Err(BleError::TxQueueFull) => {
                                 if !pending_acl_tx.push(llid, payload) {
@@ -984,6 +1019,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                 let mut cipher = [0u8; 16];
                 key.copy_from_slice(&params[0..16]);
                 plain.copy_from_slice(&params[16..32]);
+                scrub_bytes(&mut frame.data[3..35]);
                 key.reverse();
                 plain.reverse();
                 let ok = sec.encrypt_ecb(&key, &plain, &mut cipher).is_ok();
@@ -1462,18 +1498,18 @@ mod tests {
     fn acl_queue_segments_and_ble5x_events_encode() {
         let mut q = PendingAclQueue::new();
         let payload = [0xA5u8; 60];
-        assert!(q.push(LLID_START, &payload));
+        assert!(q.push(AclLlid::Start, &payload));
 
         let (llid1, c1, f1) = q.front_chunk(27).unwrap();
-        assert_eq!((llid1, c1.len(), f1), (LLID_START, 27, false));
+        assert_eq!((llid1, c1.len(), f1), (AclLlid::Start, 27, false));
         q.advance(27);
 
         let (llid2, c2, f2) = q.front_chunk(27).unwrap();
-        assert_eq!((llid2, c2.len(), f2), (LLID_CONT_OR_EMPTY, 27, false));
+        assert_eq!((llid2, c2.len(), f2), (AclLlid::Cont, 27, false));
         q.advance(27);
 
         let (llid3, c3, f3) = q.front_chunk(27).unwrap();
-        assert_eq!((llid3, c3.len(), f3), (LLID_CONT_OR_EMPTY, 6, true));
+        assert_eq!((llid3, c3.len(), f3), (AclLlid::Cont, 6, true));
         q.advance(6);
         assert!(q.is_empty());
 
