@@ -147,6 +147,8 @@ impl<'d> Pka<'d> {
     /// Clear PKA working registers synchronously and disable the PKA engine so no secret
     /// coordinates remain in the register file or command queue.
     fn scrub_regs(&mut self) {
+        // Abort any hung op, flush the command FIFO, and clear stale `int` before zeroing.
+        self.reset();
         let zeros = [0u8; 32];
         for reg in [
             R_PX, R_PY, R_RX, R_RY, R_RZ, R_T1, R_T2, R_T3, R_T4, R_T5, R_T6, R_DX, R_DY, R_DZ,
@@ -716,54 +718,57 @@ impl<'d> Pka<'d> {
         {
             return Err(Error::InvalidLength);
         }
-        self.init_p256_constants()?;
-
-        let res = async {
-            self.write_be(R_T1, px_be);
-            self.write_be(R_T2, py_be);
-            self.mmul(R_PX, R_T1, R_R2, true)?;
-            self.mmul(R_PY, R_T2, R_R2, true)?;
-
-            self.msqr(R_T1, R_PY, true)?;
-            self.msqr(R_T2, R_PX, true)?;
-            self.mmul(R_T3, R_T2, R_PX, true)?;
-            self.mmul(R_T4, R_C3, R_PX, true)?;
-            self.msub(R_T3, R_T3, R_T4, true)?;
-            self.madd(R_T3, R_T3, R_B, true)?;
-            if self.read_be(R_T1)? != self.read_be(R_T3)? {
-                return Err(Error::InvalidLength);
+        // Scrub PKA registers and disable the engine even if init fails or future is cancelled.
+        struct PkaSession<'a, 'd>(&'a mut Pka<'d>);
+        impl Drop for PkaSession<'_, '_> {
+            fn drop(&mut self) {
+                self.0.scrub_regs();
             }
-
-            self.write_be(R_ONE_M, &P256_ONE_MONT_BE);
-            self.movdat(R_RX, R_PX, false)?;
-            self.movdat(R_RY, R_PY, false)?;
-            self.movdat(R_RZ, R_ONE_M, true)?;
-
-            let mut seen_one = 0u8;
-            for (byte_idx, &byte) in scalar_be.iter().enumerate() {
-                for shift in (0..8).rev() {
-                    let b = (byte >> shift) & 1;
-                    self.p256_ladder_step(b, seen_one)?;
-                    seen_one |= b;
-                }
-                if (byte_idx & 1) == 1 {
-                    embassy_futures::yield_now().await;
-                }
-            }
-
-            self.minv(R_T1, R_RZ, true)?;
-            self.msqr(R_T2, R_T1, true)?;
-            self.mmul(R_T3, R_T2, R_T1, true)?;
-            self.mmul(R_RX, R_RX, R_T2, true)?;
-            self.mmul(R_RY, R_RY, R_T3, true)?;
-            self.mmul(R_T1, R_RX, R_ONE, true)?;
-            self.mmul(R_T2, R_RY, R_ONE, true)?;
-
-            Ok((self.read_be(R_T1)?, self.read_be(R_T2)?))
         }
-        .await;
-        self.scrub_regs();
-        res
+        let pka = PkaSession(self);
+        pka.0.init_p256_constants()?;
+
+        pka.0.write_be(R_T1, px_be);
+        pka.0.write_be(R_T2, py_be);
+        pka.0.mmul(R_PX, R_T1, R_R2, true)?;
+        pka.0.mmul(R_PY, R_T2, R_R2, true)?;
+
+        pka.0.msqr(R_T1, R_PY, true)?;
+        pka.0.msqr(R_T2, R_PX, true)?;
+        pka.0.mmul(R_T3, R_T2, R_PX, true)?;
+        pka.0.mmul(R_T4, R_C3, R_PX, true)?;
+        pka.0.msub(R_T3, R_T3, R_T4, true)?;
+        pka.0.madd(R_T3, R_T3, R_B, true)?;
+        if pka.0.read_be(R_T1)? != pka.0.read_be(R_T3)? {
+            return Err(Error::InvalidLength);
+        }
+
+        pka.0.write_be(R_ONE_M, &P256_ONE_MONT_BE);
+        pka.0.movdat(R_RX, R_PX, false)?;
+        pka.0.movdat(R_RY, R_PY, false)?;
+        pka.0.movdat(R_RZ, R_ONE_M, true)?;
+
+        let mut seen_one = 0u8;
+        for (byte_idx, &byte) in scalar_be.iter().enumerate() {
+            for shift in (0..8).rev() {
+                let b = (byte >> shift) & 1;
+                pka.0.p256_ladder_step(b, seen_one)?;
+                seen_one |= b;
+            }
+            if (byte_idx & 1) == 1 {
+                embassy_futures::yield_now().await;
+            }
+        }
+
+        pka.0.minv(R_T1, R_RZ, true)?;
+        pka.0.msqr(R_T2, R_T1, true)?;
+        pka.0.mmul(R_T3, R_T2, R_T1, true)?;
+        pka.0.mmul(R_RX, R_RX, R_T2, true)?;
+        pka.0.mmul(R_RY, R_RY, R_T3, true)?;
+        pka.0.mmul(R_T1, R_RX, R_ONE, true)?;
+        pka.0.mmul(R_T2, R_RY, R_ONE, true)?;
+
+        Ok((pka.0.read_be(R_T1)?, pka.0.read_be(R_T2)?))
     }
 }
 

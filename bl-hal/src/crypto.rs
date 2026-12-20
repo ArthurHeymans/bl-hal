@@ -2,7 +2,7 @@
 
 use core::cell::{RefCell, UnsafeCell};
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU8, Ordering, compiler_fence};
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -87,10 +87,10 @@ pub(crate) fn scrub_bytes(buf: &mut [u8]) {
 }
 
 /// Fixed-size secret byte buffer that volatile-scrubs itself on every exit path (including `?`).
-#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 pub(crate) struct SecretBuf<const N: usize>([u8; N]);
 
-#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> SecretBuf<N> {
     pub(crate) const fn zeroed() -> Self {
         Self([0u8; N])
@@ -101,7 +101,7 @@ impl<const N: usize> SecretBuf<N> {
     }
 }
 
-#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> core::ops::Deref for SecretBuf<N> {
     type Target = [u8; N];
     fn deref(&self) -> &[u8; N] {
@@ -109,14 +109,14 @@ impl<const N: usize> core::ops::Deref for SecretBuf<N> {
     }
 }
 
-#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> core::ops::DerefMut for SecretBuf<N> {
     fn deref_mut(&mut self) -> &mut [u8; N] {
         &mut self.0
     }
 }
 
-#[cfg(any(feature = "wifi-net", feature = "wifi-wpa3"))]
+#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> Drop for SecretBuf<N> {
     fn drop(&mut self) {
         scrub_bytes(&mut self.0);
@@ -259,6 +259,7 @@ impl Sha256<'_> {
     fn cleanup_sha(&mut self) {
         pac::SEC_ENG.se_sha_0_ctrl().modify(|w| w.set_en(false));
         scrub_uncached(SHA_BLK.0.get().cast::<u8>(), 256);
+        scrub_bytes(&mut self.buf);
         self.mode = 0;
         self.buf_len = 0;
         self.total_bytes = 0;
@@ -484,10 +485,10 @@ impl Sha256<'_> {
         salt: &[u8],
         iterations: u32,
     ) -> Result<[u8; 32], Error> {
-        let mut k_block = [0u8; 64];
+        let mut k_block = SecretBuf::<64>::zeroed();
         if password.len() > 64 {
-            let h = self.digest_sha1(password)?;
-            k_block[..20].copy_from_slice(&h);
+            let h = SecretBuf::new(self.digest_sha1(password)?);
+            k_block[..20].copy_from_slice(&h[..]);
         } else {
             k_block[..password.len()].copy_from_slice(password);
         }
@@ -496,69 +497,80 @@ impl Sha256<'_> {
         let inner_ptr = base;
         let outer_ptr = unsafe { base.add(128) };
 
-        let mut salt_blk = [0u8; 68];
+        let mut salt_blk = SecretBuf::<68>::zeroed();
         let slen = salt.len().min(64);
         salt_blk[..slen].copy_from_slice(&salt[..slen]);
 
-        let mut out = [0u8; 32];
-        let res = async {
-            for block_idx in 1u32..=2 {
-                salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
-                let u0_bytes = self.hmac_sha1(password, &salt_blk[..slen + 4])?;
-                Self::fill_pbkdf2_pads(base, &k_block);
-                pac::SEC_ENG.se_sha_0_endian().write_value(1);
-
-                let mut u = [0u32; 5];
-                for i in 0..5 {
-                    u[i] = u32::from_le_bytes([
-                        u0_bytes[i * 4],
-                        u0_bytes[i * 4 + 1],
-                        u0_bytes[i * 4 + 2],
-                        u0_bytes[i * 4 + 3],
-                    ]);
-                }
-                let mut t = u;
-                let inner_msg = unsafe { inner_ptr.add(64) as *mut u32 };
-                let outer_msg = unsafe { outer_ptr.add(64) as *mut u32 };
-                let inner_addr = inner_ptr as u32;
-                let outer_addr = outer_ptr as u32;
-
-                for iter in 1..iterations {
-                    for (i, &w) in u.iter().enumerate() {
-                        unsafe { inner_msg.add(i).write_volatile(w) };
-                    }
-                    fence_before_dma();
-                    let inner_h = Self::sha1_two_blocks_raw(inner_addr)?;
-                    for (i, &w) in inner_h.iter().enumerate() {
-                        unsafe { outer_msg.add(i).write_volatile(w) };
-                    }
-                    fence_before_dma();
-                    u = Self::sha1_two_blocks_raw(outer_addr)?;
-                    for j in 0..5 {
-                        t[j] ^= u[j];
-                    }
-                    if (iter & 0x3F) == 0 {
-                        embassy_futures::yield_now().await;
-                    }
-                }
-
-                let mut t_bytes = [0u8; 20];
-                for i in 0..5 {
-                    t_bytes[i * 4..(i + 1) * 4].copy_from_slice(&t[i].to_le_bytes());
-                }
-                if block_idx == 1 {
-                    out[0..20].copy_from_slice(&t_bytes);
-                } else {
-                    out[20..32].copy_from_slice(&t_bytes[0..12]);
-                }
-                scrub_bytes(&mut t_bytes);
+        // Disable SHA hardware and scrub DMA scratchpad/buffer on return, `?`, or cancellation.
+        struct ShaSession<'a, 'd>(&'a mut Sha256<'d>);
+        impl Drop for ShaSession<'_, '_> {
+            fn drop(&mut self) {
+                self.0.cleanup_sha();
             }
-            Ok(out)
         }
-        .await;
-        scrub_bytes(&mut k_block);
-        self.cleanup_sha();
-        res
+        struct SecretWords([u32; 5]);
+        impl Drop for SecretWords {
+            fn drop(&mut self) {
+                for w in &mut self.0 {
+                    unsafe { core::ptr::write_volatile(w, 0) };
+                }
+                compiler_fence(Ordering::SeqCst);
+            }
+        }
+
+        let sha = ShaSession(self);
+        let mut out = SecretBuf::<32>::zeroed();
+        for block_idx in 1u32..=2 {
+            salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
+            let u0_bytes = SecretBuf::new(sha.0.hmac_sha1(password, &salt_blk[..slen + 4])?);
+            Self::fill_pbkdf2_pads(base, &k_block);
+            pac::SEC_ENG.se_sha_0_endian().write_value(1);
+
+            let mut u = SecretWords([0u32; 5]);
+            for i in 0..5 {
+                u.0[i] = u32::from_le_bytes([
+                    u0_bytes[i * 4],
+                    u0_bytes[i * 4 + 1],
+                    u0_bytes[i * 4 + 2],
+                    u0_bytes[i * 4 + 3],
+                ]);
+            }
+            let mut t = SecretWords(u.0);
+            let inner_msg = unsafe { inner_ptr.add(64) as *mut u32 };
+            let outer_msg = unsafe { outer_ptr.add(64) as *mut u32 };
+            let inner_addr = inner_ptr as u32;
+            let outer_addr = outer_ptr as u32;
+
+            for iter in 1..iterations {
+                for (i, &w) in u.0.iter().enumerate() {
+                    unsafe { inner_msg.add(i).write_volatile(w) };
+                }
+                fence_before_dma();
+                let inner_h = Self::sha1_two_blocks_raw(inner_addr)?;
+                for (i, &w) in inner_h.iter().enumerate() {
+                    unsafe { outer_msg.add(i).write_volatile(w) };
+                }
+                fence_before_dma();
+                u.0 = Self::sha1_two_blocks_raw(outer_addr)?;
+                for j in 0..5 {
+                    t.0[j] ^= u.0[j];
+                }
+                if (iter & 0x3F) == 0 {
+                    embassy_futures::yield_now().await;
+                }
+            }
+
+            let mut t_bytes = SecretBuf::<20>::zeroed();
+            for i in 0..5 {
+                t_bytes[i * 4..(i + 1) * 4].copy_from_slice(&t.0[i].to_le_bytes());
+            }
+            if block_idx == 1 {
+                out[0..20].copy_from_slice(&t_bytes[..]);
+            } else {
+                out[20..32].copy_from_slice(&t_bytes[0..12]);
+            }
+        }
+        Ok(*out)
     }
 
     /// Feed arbitrary bytes into the running SHA-256 hash.
@@ -805,10 +817,13 @@ impl Aes<'_> {
             first = false;
         }
 
-        // Disable engine and scrub key registers + DMA buffers on exit (success or error).
+        // Disable engine and scrub key/IV registers + DMA buffers on exit (success or error).
         regs.se_aes_0_ctrl().modify(|w| w.set_en(false));
         for i in 0..8 {
             regs.se_aes_0_key(i).write_value(0);
+        }
+        for i in 0..4 {
+            regs.se_aes_0_iv(i).write_value(0);
         }
         scrub_uncached(AES_IN.0.get().cast::<u8>(), 256);
         scrub_uncached(AES_OUT.0.get().cast::<u8>(), 256);
@@ -992,7 +1007,7 @@ impl Aes<'_> {
             diff |= (calc[i] ^ s0[i]) ^ tag[i];
         }
         if diff != 0 {
-            payload.fill(0);
+            scrub_bytes(payload);
             return Ok(false);
         }
         Ok(true)
@@ -1095,7 +1110,7 @@ impl Aes<'_> {
             diff |= (calc[i] ^ s0[i]) ^ tag[i];
         }
         if diff != 0 {
-            payload.fill(0);
+            scrub_bytes(payload);
             return Ok(false);
         }
         Ok(true)
@@ -1298,7 +1313,7 @@ impl Aes<'_> {
         }
         scrub_bytes(&mut s);
         if diff != 0 {
-            payload.fill(0);
+            scrub_bytes(payload);
             return Ok(false);
         }
         let mut s2 = self.gcm_apply_ctr(key, nonce, payload)?;
@@ -1316,61 +1331,74 @@ static SHARED_AES: Mutex<CriticalSectionRawMutex, RefCell<Option<Aes<'static>>>>
 static SHARED_TRNG: Mutex<CriticalSectionRawMutex, RefCell<Option<Trng<'static>>>> =
     Mutex::new(RefCell::new(None));
 
-struct BusyGuard<'a>(&'a AtomicBool);
+#[repr(u8)]
+enum SlotState {
+    Empty = 0,
+    Installing = 1,
+    Idle = 2,
+    Busy = 3,
+}
 
-impl Drop for BusyGuard<'_> {
+struct SlotGuard<'a>(&'a AtomicU8);
+
+impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(SlotState::Idle as u8, Ordering::Release);
     }
 }
 
 struct SharedInterruptibleSlot<T> {
-    installed: AtomicBool,
-    busy: AtomicBool,
+    state: AtomicU8,
     inner: UnsafeCell<Option<T>>,
 }
 
-// Safety: `inner` is written once in `install()` before `installed` is published with
-// Release, and subsequently only accessed exclusively while `busy` is held via Acquire/Release CAS.
+// Safety: `inner` is written once during `Empty -> Installing -> Idle`, and subsequently accessed
+// exclusively while `state` is `Busy` via `Idle -> Busy` Acquire CAS.
 unsafe impl<T: Send> Sync for SharedInterruptibleSlot<T> {}
 
 impl<T> SharedInterruptibleSlot<T> {
     const fn new() -> Self {
         Self {
-            installed: AtomicBool::new(false),
-            busy: AtomicBool::new(false),
+            state: AtomicU8::new(SlotState::Empty as u8),
             inner: UnsafeCell::new(None),
         }
     }
 
     fn install(&self, value: T) {
         assert!(
-            !self.installed.load(Ordering::Acquire),
+            self.state
+                .compare_exchange(
+                    SlotState::Empty as u8,
+                    SlotState::Installing as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                )
+                .is_ok(),
             "crypto::install_shared called twice"
         );
-        // Safety: `installed` is false, so no reader can access `self.inner`.
+        // Safety: only the caller that transitioned `Empty -> Installing` may write `self.inner`.
         unsafe {
             *self.inner.get() = Some(value);
         }
-        self.installed.store(true, Ordering::Release);
+        self.state.store(SlotState::Idle as u8, Ordering::Release);
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut T) -> Result<R, Error>) -> Result<R, Error> {
-        assert!(
-            self.installed.load(Ordering::Acquire),
-            "crypto::install_shared must be called before use"
-        );
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return Err(Error::Busy);
+        match self.state.compare_exchange(
+            SlotState::Idle as u8,
+            SlotState::Busy as u8,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let _guard = SlotGuard(&self.state);
+                // Safety: `Idle -> Busy` grants exclusive access until `_guard` drops.
+                let engine = unsafe { (*self.inner.get()).as_mut().unwrap() };
+                f(engine)
+            }
+            Err(cur) if cur == SlotState::Busy as u8 => Err(Error::Busy),
+            Err(_) => panic!("crypto::install_shared must be called before use"),
         }
-        let _guard = BusyGuard(&self.busy);
-        // Safety: `installed` is true and `busy` CAS gives us exclusive access until `_guard` drops.
-        let engine = unsafe { (*self.inner.get()).as_mut().unwrap() };
-        f(engine)
     }
 }
 
