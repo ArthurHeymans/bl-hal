@@ -9,13 +9,13 @@
 use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU8, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
-use crate::dma::uncached_addr;
+use crate::dma::{fence_after_dma, fence_before_dma, uncached_addr};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _, MJPEG as MJPEG_IRQ};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
@@ -29,24 +29,6 @@ static WAKER: AtomicWaker = AtomicWaker::new();
 static IRQ_FLAGS: AtomicU8 = AtomicU8::new(0);
 const IRQ_FLAG_NORMAL: u8 = 1 << 0;
 const IRQ_FLAG_MEM_OVF: u8 = 1 << 1;
-
-#[inline]
-fn fence_before_dma() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
-    }
-}
-
-#[inline]
-fn fence_after_dma() {
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence i, r", options(nostack, preserves_flags));
-    }
-    compiler_fence(Ordering::SeqCst);
-}
 
 /// 32-byte-aligned RAM buffer accessed exclusively through the BL616/BL618 uncached alias
 /// (`0x2xxx_xxxx`) so CPU pixel writes and JPEG bitstream reads are always D-cache coherent
@@ -346,13 +328,17 @@ fn quiesce_mjpeg_dma() {
         w.set_int_mem_en(false);
     });
     regs.control_1().modify(|w| w.set_mjpeg_enable(false));
+    let mut idle = false;
     for _ in 0..TIMEOUT_SPINS {
         let st = regs.control_3().read();
-        if st.idle() && st.axi_write_idle() {
+        if st.idle() && st.axi_read_idle() && st.axi_write_idle() {
+            idle = true;
             break;
         }
         core::hint::spin_loop();
     }
+    // Never release caller buffers while the MJPEG AXI master may still be reading or writing.
+    assert!(idle, "MJPEG AXI DMA did not quiesce");
     for _ in 0..4 {
         if regs.control_3().read().frame_valid_cnt() == 0 {
             break;
@@ -596,9 +582,9 @@ impl<'d> Mjpeg<'d, Async> {
         out_len: usize,
     ) -> Result<usize, Error> {
         IRQ_FLAGS.store(0, Ordering::Release);
-        let guard = embassy_hal_internal::drop::OnDrop::new(quiesce_mjpeg_dma);
-        // Prepare buffers and clear stale FIFO/interrupt flags before enabling IRQs.
+        // Prepare buffers and clear stale FIFO/interrupt flags before arming the drop guard.
         self.prepare_buffers(y_addr, y_len, uv_addr, uv_len, out_addr, out_len)?;
+        let guard = embassy_hal_internal::drop::OnDrop::new(quiesce_mjpeg_dma);
         pac::MJPEG.control_3().modify(|w| {
             w.set_int_normal_en(true);
             w.set_int_mem_en(true);
@@ -606,31 +592,23 @@ impl<'d> Mjpeg<'d, Async> {
         Self::trigger_sw_frame();
 
         let overflow = poll_fn(|cx| {
-            let flags = IRQ_FLAGS.load(Ordering::Acquire);
-            let st = pac::MJPEG.control_3().read();
-            if (flags & IRQ_FLAG_MEM_OVF) != 0 || st.sts_mem_int() {
-                pac::MJPEG.control_3().modify(|w| {
-                    w.set_int_normal_en(false);
-                    w.set_int_mem_en(false);
-                });
-                return Poll::Ready(true);
-            }
-            if (flags & IRQ_FLAG_NORMAL) != 0 || st.sts_normal_int() || st.frame_valid_cnt() > 0 {
-                pac::MJPEG.control_3().modify(|w| {
-                    w.set_int_normal_en(false);
-                    w.set_int_mem_en(false);
-                });
-                return Poll::Ready(false);
-            }
             WAKER.register(cx.waker());
             let flags = IRQ_FLAGS.load(Ordering::Acquire);
             let st = pac::MJPEG.control_3().read();
             if (flags & IRQ_FLAG_MEM_OVF) != 0 || st.sts_mem_int() {
+                pac::MJPEG.control_3().modify(|w| {
+                    w.set_int_normal_en(false);
+                    w.set_int_mem_en(false);
+                });
                 Poll::Ready(true)
             } else if (flags & IRQ_FLAG_NORMAL) != 0
                 || st.sts_normal_int()
                 || st.frame_valid_cnt() > 0
             {
+                pac::MJPEG.control_3().modify(|w| {
+                    w.set_int_normal_en(false);
+                    w.set_int_mem_en(false);
+                });
                 Poll::Ready(false)
             } else {
                 Poll::Pending
@@ -638,8 +616,11 @@ impl<'d> Mjpeg<'d, Async> {
         })
         .await;
 
+        if overflow {
+            return Err(Error::OutputOverflow);
+        }
         guard.defuse();
-        self.finish_frame(overflow, out_len)
+        self.finish_frame(false, out_len)
     }
 }
 
@@ -947,10 +928,7 @@ impl<'d, M: Mode> Mjpeg<'d, M> {
         fence_after_dma();
 
         if overflow {
-            regs.frame_fifo_pop().write(|w| {
-                w.set_int_mem_clr(true);
-                w.set_int_normal_clr(true);
-            });
+            quiesce_mjpeg_dma();
             return Err(Error::OutputOverflow);
         }
 
@@ -1035,6 +1013,7 @@ impl<'d, M: Mode> Mjpeg<'d, M> {
 
 impl<M: Mode> Drop for Mjpeg<'_, M> {
     fn drop(&mut self) {
+        MJPEG_IRQ::disable();
         quiesce_mjpeg_dma();
     }
 }
