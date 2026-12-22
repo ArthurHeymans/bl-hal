@@ -6,6 +6,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
@@ -18,9 +19,7 @@ const NUM_PINS: usize = 35;
 
 static ARMED_PINS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
-#[allow(clippy::declare_interior_mutable_const)]
-const NEW_WAKER: AtomicWaker = AtomicWaker::new();
-static WAKERS: [AtomicWaker; NUM_PINS] = [NEW_WAKER; NUM_PINS];
+static WAKERS: [AtomicWaker; NUM_PINS] = [const { AtomicWaker::new() }; NUM_PINS];
 
 #[inline]
 fn pin_mask_and_clear(pin: usize) {
@@ -76,32 +75,6 @@ impl Handler<GPIO_INT0> for InterruptHandler {
     }
 }
 
-struct ExtiGuard {
-    pin: usize,
-    active: bool,
-}
-
-impl ExtiGuard {
-    fn new(pin: usize) -> Self {
-        Self { pin, active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for ExtiGuard {
-    fn drop(&mut self) {
-        if self.active {
-            critical_section::with(|_| {
-                pin_mask_and_clear(self.pin);
-                clear_armed(self.pin);
-            });
-        }
-    }
-}
-
 /// GPIO input driver with async edge/level interrupt waiting (`embedded-hal-async::digital::Wait`).
 pub struct ExtiInput<'d> {
     pin: u8,
@@ -147,7 +120,12 @@ impl<'d> ExtiInput<'d> {
 
     async fn wait_for_mode(&mut self, mode: GpioIntMode) {
         let pin = usize::from(self.pin);
-        let mut guard = ExtiGuard::new(pin);
+        let guard = OnDrop::new(|| {
+            critical_section::with(|_| {
+                pin_mask_and_clear(pin);
+                clear_armed(pin);
+            });
+        });
         let mut armed = false;
 
         poll_fn(|cx| {
@@ -176,7 +154,7 @@ impl<'d> ExtiInput<'d> {
         })
         .await;
 
-        guard.disarm();
+        guard.defuse();
     }
 
     /// Wait until the pin is high. Returns immediately if already high.

@@ -8,13 +8,14 @@
 //!   and RGB565 pixel streaming (`write_cmd_pixels_rgb565` / `blocking_write_cmd_pixels_rgb565`)
 //!   with interrupt-driven async completion on `DBI_END_INT` + `DBI_TXF_INT`.
 
-use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
 use embassy_hal_internal::Peri;
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::fifo;
 use crate::gpio::Pin;
 use crate::interrupt::typelevel::{Binding, DBI as DbiIrq, Handler, Interrupt};
 use crate::mode::{Async, Blocking, Mode};
@@ -155,48 +156,48 @@ fn mask_and_clear_dbi_int(txf_en: bool) {
     });
 }
 
-struct TxDropGuard {
-    active: bool,
+/// Stop the current transfer and clear its interrupt state.
+fn stop() {
+    pac::DBI.config().modify(|w| w.set_en(false));
+    mask_and_clear_dbi_int(false);
 }
 
-impl TxDropGuard {
-    fn new() -> Self {
-        Self { active: true }
+/// Push words until the TX FIFO is full. Returns true once all are queued.
+fn push(words: &mut impl ExactSizeIterator<Item = u32>) -> bool {
+    fifo::pump(
+        words,
+        || pac::DBI.fifo_config_1().read().tx_fifo_cnt() > 0,
+        |word| pac::DBI.fifo_wdata().write_value(word),
+    )
+}
+
+/// Pack bytes in little-endian order into 32-bit FIFO words.
+fn byte_words(data: &[u8]) -> impl ExactSizeIterator<Item = u32> {
+    data.chunks(4).map(|chunk| {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        u32::from_le_bytes(word)
+    })
+}
+
+/// Pack RGB565 pixels in pairs into 32-bit FIFO words (`[p0_lo, p0_hi, p1_lo, p1_hi]`).
+fn pixel_words(pixels: &[u16]) -> impl ExactSizeIterator<Item = u32> {
+    pixels.chunks(2).map(|pair| {
+        let second = pair.get(1).copied().unwrap_or(0);
+        u32::from(pair[0]) | (u32::from(second) << 16)
+    })
+}
+
+fn route_pads(pins: &[u8]) {
+    for &pin in pins {
+        crate::gpio::configure_pad_with_drive(
+            pin,
+            GpioFunc::DBI_C,
+            crate::gpio::Pull::Up,
+            crate::gpio::PadDirection::Alternate,
+            2,
+        );
     }
-
-    fn defuse(mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for TxDropGuard {
-    fn drop(&mut self) {
-        if self.active {
-            pac::DBI.config().modify(|w| w.set_en(false));
-            mask_and_clear_dbi_int(false);
-        }
-    }
-}
-
-/// Pack up to 4 bytes starting at `offset` in little-endian order into a 32-bit FIFO word.
-#[inline]
-fn pack_bytes_word(data: &[u8], offset: usize) -> u32 {
-    let mut b = [0u8; 4];
-    let avail = data.len().saturating_sub(offset).min(4);
-    b[..avail].copy_from_slice(&data[offset..offset + avail]);
-    u32::from_le_bytes(b)
-}
-
-/// Pack 1 or 2 RGB565 pixels into a 32-bit FIFO word (`[p0_lo, p0_hi, p1_lo, p1_hi]`).
-#[inline]
-fn pack_rgb565_word(pixels: &[u16], offset: usize) -> u32 {
-    let p0 = u32::from(pixels[offset]);
-    let p1 = if offset + 1 < pixels.len() {
-        u32::from(pixels[offset + 1])
-    } else {
-        0
-    };
-    p0 | (p1 << 16)
 }
 
 /// MIPI Display Bus Interface (DBI-C) driver.
@@ -217,15 +218,7 @@ impl<'d> Dbi<'d, Blocking> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_4WIRE, config)?;
-        for pin in [cs.pin(), scl.pin(), dc.pin(), sda.pin()] {
-            crate::gpio::configure_pad_with_drive(
-                pin,
-                GpioFunc::DBI_C,
-                crate::gpio::Pull::Up,
-                crate::gpio::PadDirection::Alternate,
-                2,
-            );
-        }
+        route_pads(&[cs.pin(), scl.pin(), dc.pin(), sda.pin()]);
         Ok(this)
     }
 
@@ -238,15 +231,7 @@ impl<'d> Dbi<'d, Blocking> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_3WIRE, config)?;
-        for pin in [cs.pin(), scl.pin(), sda.pin()] {
-            crate::gpio::configure_pad_with_drive(
-                pin,
-                GpioFunc::DBI_C,
-                crate::gpio::Pull::Up,
-                crate::gpio::PadDirection::Alternate,
-                2,
-            );
-        }
+        route_pads(&[cs.pin(), scl.pin(), sda.pin()]);
         Ok(this)
     }
 }
@@ -263,15 +248,7 @@ impl<'d> Dbi<'d, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_4WIRE, config)?;
-        for pin in [cs.pin(), scl.pin(), dc.pin(), sda.pin()] {
-            crate::gpio::configure_pad_with_drive(
-                pin,
-                GpioFunc::DBI_C,
-                crate::gpio::Pull::Up,
-                crate::gpio::PadDirection::Alternate,
-                2,
-            );
-        }
+        route_pads(&[cs.pin(), scl.pin(), dc.pin(), sda.pin()]);
         unsafe { DbiIrq::enable() };
         Ok(this)
     }
@@ -286,134 +263,55 @@ impl<'d> Dbi<'d, Async> {
         config: Config,
     ) -> Result<Self, ConfigError> {
         let this = Self::new_inner(peri, DbiMode::TYPE_C_3WIRE, config)?;
-        for pin in [cs.pin(), scl.pin(), sda.pin()] {
-            crate::gpio::configure_pad_with_drive(
-                pin,
-                GpioFunc::DBI_C,
-                crate::gpio::Pull::Up,
-                crate::gpio::PadDirection::Alternate,
-                2,
-            );
-        }
+        route_pads(&[cs.pin(), scl.pin(), sda.pin()]);
         unsafe { DbiIrq::enable() };
         Ok(this)
     }
 
     /// Asynchronously send an 8-bit command followed by `0..=256` data bytes.
     pub async fn write_cmd_data(&mut self, cmd: u8, data: &[u8]) -> Result<(), Error> {
-        if data.len() > MAX_CMD_DATA_BYTES {
-            return Err(Error::DataTooLong);
-        }
-        let total_words = data.len().div_ceil(4);
-        let mut word_idx = 0usize;
-
-        self.prepare_cmd_data(cmd, data.len());
-        let guard = TxDropGuard::new();
-
-        // Pre-fill FIFO before triggering transfer (matches bflb_dbi_send_cmd_data).
-        while word_idx < total_words && pac::DBI.fifo_config_1().read().tx_fifo_cnt() > 0 {
-            pac::DBI
-                .fifo_wdata()
-                .write_value(pack_bytes_word(data, word_idx * 4));
-            word_idx += 1;
-        }
-        pac::DBI.config().modify(|w| w.set_en(true));
-
-        poll_fn(|cx| {
-            WAKER.register(cx.waker());
-            while word_idx < total_words && pac::DBI.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                pac::DBI
-                    .fifo_wdata()
-                    .write_value(pack_bytes_word(data, word_idx * 4));
-                word_idx += 1;
-            }
-            if pac::DBI.int_sts().read().end_int() {
-                return Poll::Ready(());
-            }
-            critical_section::with(|_| {
-                pac::DBI.int_sts().modify(|w| {
-                    w.set_end_clr(false);
-                    w.set_end_mask(false);
-                    w.set_txf_mask(word_idx >= total_words);
-                });
-            });
-            if pac::DBI.int_sts().read().end_int() {
-                critical_section::with(|_| {
-                    pac::DBI.int_sts().modify(|w| {
-                        w.set_end_clr(false);
-                        w.set_end_mask(true);
-                        w.set_txf_mask(true);
-                    });
-                });
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-
-        pac::DBI.config().modify(|w| w.set_en(false));
-        mask_and_clear_dbi_int(false);
-        guard.defuse();
+        self.prepare_cmd_data(cmd, data)?;
+        self.send(byte_words(data)).await;
         Ok(())
     }
 
     /// Asynchronously send an 8-bit command followed by RGB565 pixel data.
     pub async fn write_cmd_pixels_rgb565(&mut self, cmd: u8, pixels: &[u16]) -> Result<(), Error> {
-        if pixels.is_empty() || pixels.len() > MAX_PIXELS {
-            return Err(Error::InvalidPixelCount);
-        }
-        let total_words = pixels.len().div_ceil(2);
-        let mut word_idx = 0usize;
+        self.prepare_cmd_pixels_rgb565(cmd, pixels)?;
+        self.send(pixel_words(pixels)).await;
+        Ok(())
+    }
 
-        self.prepare_cmd_pixels_rgb565(cmd, pixels.len());
-        let guard = TxDropGuard::new();
-
-        while word_idx < total_words && pac::DBI.fifo_config_1().read().tx_fifo_cnt() > 0 {
-            pac::DBI
-                .fifo_wdata()
-                .write_value(pack_rgb565_word(pixels, word_idx * 2));
-            word_idx += 1;
-        }
+    async fn send(&mut self, mut words: impl ExactSizeIterator<Item = u32>) {
+        let _stop = OnDrop::new(stop);
+        // Fill the FIFO before triggering the transfer (matches bflb_dbi_send_cmd_data).
+        push(&mut words);
         pac::DBI.config().modify(|w| w.set_en(true));
 
-        poll_fn(|cx| {
-            WAKER.register(cx.waker());
-            while word_idx < total_words && pac::DBI.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                pac::DBI
-                    .fifo_wdata()
-                    .write_value(pack_rgb565_word(pixels, word_idx * 2));
-                word_idx += 1;
-            }
-            if pac::DBI.int_sts().read().end_int() {
-                return Poll::Ready(());
-            }
-            critical_section::with(|_| {
-                pac::DBI.int_sts().modify(|w| {
-                    w.set_end_clr(false);
-                    w.set_end_mask(false);
-                    w.set_txf_mask(word_idx >= total_words);
-                });
-            });
-            if pac::DBI.int_sts().read().end_int() {
+        fifo::wait_irq(
+            &WAKER,
+            &mut words,
+            |words| {
+                push(words);
+                if pac::DBI.int_sts().read().end_int() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            },
+            |words| {
                 critical_section::with(|_| {
                     pac::DBI.int_sts().modify(|w| {
                         w.set_end_clr(false);
-                        w.set_end_mask(true);
-                        w.set_txf_mask(true);
+                        w.set_end_mask(false);
+                        w.set_txf_mask(words.len() == 0);
                     });
                 });
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
+            },
+            // `stop` masks and clears everything on return.
+            || (),
+        )
         .await;
-
-        pac::DBI.config().modify(|w| w.set_en(false));
-        mask_and_clear_dbi_int(false);
-        guard.defuse();
-        Ok(())
     }
 }
 
@@ -485,7 +383,11 @@ impl<'d, M: Mode> Dbi<'d, M> {
         self.scl_hz
     }
 
-    fn prepare_cmd_data(&mut self, cmd: u8, data_len: usize) {
+    fn prepare_cmd_data(&mut self, cmd: u8, data: &[u8]) -> Result<(), Error> {
+        let data_len = data.len();
+        if data_len > MAX_CMD_DATA_BYTES {
+            return Err(Error::DataTooLong);
+        }
         pac::DBI.config().modify(|w| {
             w.set_en(false);
             w.set_cmd_en(true);
@@ -501,9 +403,14 @@ impl<'d, M: Mode> Dbi<'d, M> {
         pac::DBI.cmd().write(|w| w.set_cmd(cmd));
         pac::DBI.fifo_config_0().modify(|w| w.set_tx_fifo_clr(true));
         mask_and_clear_dbi_int(data_len > 32);
+        Ok(())
     }
 
-    fn prepare_cmd_pixels_rgb565(&mut self, cmd: u8, pixel_count: usize) {
+    fn prepare_cmd_pixels_rgb565(&mut self, cmd: u8, pixels: &[u16]) -> Result<(), Error> {
+        let pixel_count = pixels.len();
+        if !(1..=MAX_PIXELS).contains(&pixel_count) {
+            return Err(Error::InvalidPixelCount);
+        }
         pac::DBI.config().modify(|w| {
             w.set_en(false);
             w.set_cmd_en(true);
@@ -518,39 +425,13 @@ impl<'d, M: Mode> Dbi<'d, M> {
         });
         pac::DBI.fifo_config_0().modify(|w| w.set_tx_fifo_clr(true));
         mask_and_clear_dbi_int(pixel_count > 16);
+        Ok(())
     }
 
     /// Blocking send of an 8-bit command followed by `0..=256` data bytes.
     pub fn blocking_write_cmd_data(&mut self, cmd: u8, data: &[u8]) -> Result<(), Error> {
-        if data.len() > MAX_CMD_DATA_BYTES {
-            return Err(Error::DataTooLong);
-        }
-        let total_words = data.len().div_ceil(4);
-        let mut word_idx = 0usize;
-
-        self.prepare_cmd_data(cmd, data.len());
-        while word_idx < total_words && pac::DBI.fifo_config_1().read().tx_fifo_cnt() > 0 {
-            pac::DBI
-                .fifo_wdata()
-                .write_value(pack_bytes_word(data, word_idx * 4));
-            word_idx += 1;
-        }
-        pac::DBI.config().modify(|w| w.set_en(true));
-
-        while word_idx < total_words {
-            while pac::DBI.fifo_config_1().read().tx_fifo_cnt() == 0 {
-                core::hint::spin_loop();
-            }
-            pac::DBI
-                .fifo_wdata()
-                .write_value(pack_bytes_word(data, word_idx * 4));
-            word_idx += 1;
-        }
-        while !pac::DBI.int_sts().read().end_int() {
-            core::hint::spin_loop();
-        }
-        pac::DBI.config().modify(|w| w.set_en(false));
-        mask_and_clear_dbi_int(false);
+        self.prepare_cmd_data(cmd, data)?;
+        self.blocking_send(byte_words(data));
         Ok(())
     }
 
@@ -560,36 +441,18 @@ impl<'d, M: Mode> Dbi<'d, M> {
         cmd: u8,
         pixels: &[u16],
     ) -> Result<(), Error> {
-        if pixels.is_empty() || pixels.len() > MAX_PIXELS {
-            return Err(Error::InvalidPixelCount);
-        }
-        let total_words = pixels.len().div_ceil(2);
-        let mut word_idx = 0usize;
+        self.prepare_cmd_pixels_rgb565(cmd, pixels)?;
+        self.blocking_send(pixel_words(pixels));
+        Ok(())
+    }
 
-        self.prepare_cmd_pixels_rgb565(cmd, pixels.len());
-        while word_idx < total_words && pac::DBI.fifo_config_1().read().tx_fifo_cnt() > 0 {
-            pac::DBI
-                .fifo_wdata()
-                .write_value(pack_rgb565_word(pixels, word_idx * 2));
-            word_idx += 1;
-        }
+    fn blocking_send(&mut self, mut words: impl ExactSizeIterator<Item = u32>) {
+        push(&mut words);
         pac::DBI.config().modify(|w| w.set_en(true));
-
-        while word_idx < total_words {
-            while pac::DBI.fifo_config_1().read().tx_fifo_cnt() == 0 {
-                core::hint::spin_loop();
-            }
-            pac::DBI
-                .fifo_wdata()
-                .write_value(pack_rgb565_word(pixels, word_idx * 2));
-            word_idx += 1;
-        }
-        while !pac::DBI.int_sts().read().end_int() {
+        while !push(&mut words) || !pac::DBI.int_sts().read().end_int() {
             core::hint::spin_loop();
         }
-        pac::DBI.config().modify(|w| w.set_en(false));
-        mask_and_clear_dbi_int(false);
-        Ok(())
+        stop();
     }
 }
 
@@ -598,8 +461,7 @@ impl<M: Mode> Drop for Dbi<'_, M> {
         if M::IS_ASYNC {
             DbiIrq::disable();
         }
-        pac::DBI.config().modify(|w| w.set_en(false));
-        mask_and_clear_dbi_int(false);
+        stop();
         pac::GLB.dbi_cfg0().modify(|w| w.set_clk_en(false));
     }
 }

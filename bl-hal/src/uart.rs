@@ -442,7 +442,7 @@ impl<T: Instance, M: Mode> UartTx<'_, T, M> {
             let res = unsafe {
                 dma.blocking_write_to_periph(
                     T::tx_dma_request(),
-                    regs.fifo_wdata().as_ptr().cast(),
+                    regs.fifo_wdata().as_ptr() as u32,
                     buf,
                 )
                 .map_err(Error::Dma)
@@ -509,7 +509,7 @@ impl<T: Instance, M: Mode> UartRx<'_, T, M> {
             let res = unsafe {
                 dma.blocking_read_from_periph(
                     T::rx_dma_request(),
-                    regs.fifo_rdata().as_ptr().cast(),
+                    regs.fifo_rdata().as_ptr() as u32,
                     buf,
                 )
                 .map_err(Error::Dma)
@@ -551,7 +551,7 @@ impl<T: Instance> UartTx<'_, T, Async> {
             });
             let _guard = TxDmaGuard(regs);
             unsafe {
-                dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr().cast(), buf)
+                dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr() as u32, buf)
                     .await
                     .map_err(Error::Dma)?;
             }
@@ -721,7 +721,7 @@ impl<T: Instance> UartRx<'_, T, Async> {
             });
             let _guard = RxDmaGuard(regs);
             unsafe {
-                dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr().cast(), buf)
+                dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr() as u32, buf)
                     .await
                     .map_err(Error::Dma)?;
             }

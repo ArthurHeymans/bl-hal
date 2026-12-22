@@ -5,6 +5,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
@@ -171,75 +172,106 @@ fn stop_and_clear(ch: usize) {
     fence_after_dma();
 }
 
-struct TransferConfig {
-    src_addr: u32,
-    dst_addr: u32,
-    count: u16,
-    width: DataWidth,
-    src_inc: bool,
-    dst_inc: bool,
-    direction: Direction,
-    src_req: Option<Request>,
-    dst_req: Option<Request>,
+/// How the memory side of a peripheral transfer advances.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Memory {
+    /// One buffer element per word.
+    Increment,
+    /// The same element for every word: a repeated TX value or an RX sink.
+    Fixed,
 }
 
-fn launch_chunk(ch: usize, cfg: &TransferConfig, async_irq: bool) {
-    let dma = pac::DMA0;
-    let bit = 1u32 << ch;
+/// One hardware transfer between a channel's staging buffer and a peripheral or itself.
+///
+/// Holds bus addresses, not pointers, so a future keeping one across an await stays `Send`.
+#[derive(Clone, Copy)]
+enum Transfer {
+    Copy {
+        src: u32,
+        dst: u32,
+    },
+    ToPeriph {
+        req: Request,
+        src: u32,
+        fifo: u32,
+        memory: Memory,
+    },
+    FromPeriph {
+        req: Request,
+        fifo: u32,
+        dst: u32,
+        memory: Memory,
+    },
+}
+
+/// Whether completion raises `DMA0_ALL`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    Interrupt,
+    Polled,
+}
+
+fn launch<T: Word>(ch: usize, transfer: Transfer, count: usize, completion: Completion) {
+    debug_assert!(count <= MAX_TRANSFER_WORDS);
     stop_and_clear(ch);
 
-    let c = dma.ch(ch);
-    c.src_addr().write_value(cfg.src_addr);
-    c.dst_addr().write_value(cfg.dst_addr);
+    let c = pac::DMA0.ch(ch);
+    let (src, dst, src_step, dst_step) = match transfer {
+        Transfer::Copy { src, dst } => (src, dst, Memory::Increment, Memory::Increment),
+        Transfer::ToPeriph {
+            src, fifo, memory, ..
+        } => (src, fifo, memory, Memory::Fixed),
+        Transfer::FromPeriph {
+            fifo, dst, memory, ..
+        } => (fifo, dst, Memory::Fixed, memory),
+    };
+    c.src_addr().write_value(src);
+    c.dst_addr().write_value(dst);
     c.lli().write_value(0);
     c.control().write(|w| {
-        w.set_transfer_size(cfg.count);
+        w.set_transfer_size(count as u16);
         w.set_sbsize(BurstSize::INCR1);
         w.set_dbsize(BurstSize::INCR1);
-        w.set_swidth(cfg.width);
-        w.set_dwidth(cfg.width);
-        w.set_si(cfg.src_inc);
-        w.set_di(cfg.dst_inc);
+        w.set_swidth(T::WIDTH);
+        w.set_dwidth(T::WIDTH);
+        w.set_si(src_step == Memory::Increment);
+        w.set_di(dst_step == Memory::Increment);
         w.set_i(true);
     });
     c.config().write(|w| {
-        w.set_e(false);
-        w.set_src_peripheral(cfg.src_req.map_or(0, |r| r as u8));
-        w.set_dst_peripheral(cfg.dst_req.map_or(0, |r| r as u8));
-        w.set_flow_cntrl(cfg.direction);
+        match transfer {
+            Transfer::Copy { .. } => w.set_flow_cntrl(Direction::MEM_TO_MEM),
+            Transfer::ToPeriph { req, .. } => {
+                w.set_flow_cntrl(Direction::MEM_TO_PERIPH);
+                w.set_dst_peripheral(req as u8);
+            }
+            Transfer::FromPeriph { req, .. } => {
+                w.set_flow_cntrl(Direction::PERIPH_TO_MEM);
+                w.set_src_peripheral(req as u8);
+            }
+        }
         // ITC and IE are active-low masks: true = masked, false = unmasked.
-        w.set_itc(!async_irq);
-        w.set_ie(!async_irq);
+        w.set_itc(completion == Completion::Polled);
+        w.set_ie(completion == Completion::Polled);
     });
 
-    if async_irq {
-        ACTIVE_MASK.fetch_or(bit, Ordering::Release);
+    if completion == Completion::Interrupt {
+        ACTIVE_MASK.fetch_or(1 << ch, Ordering::Release);
     }
     fence_before_dma();
     c.config().modify(|w| w.set_e(true));
 }
 
-struct CancelGuard {
-    ch: usize,
-    active: bool,
+/// Staged elements per hardware transfer.
+const fn stage_words<T>() -> usize {
+    STAGE_BYTES / size_of::<T>()
 }
 
-impl CancelGuard {
-    fn new(ch: usize) -> Self {
-        Self { ch, active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if self.active {
-            stop_and_clear(self.ch);
-        }
-    }
+/// Split `count` words into hardware transfers that need no staging.
+fn unstaged(count: usize) -> impl Iterator<Item = usize> {
+    (0..count)
+        .step_by(MAX_TRANSFER_WORDS)
+        .map(move |done| (count - done).min(MAX_TRANSFER_WORDS))
 }
 
 /// DMA channel driver, parameterized by [`Blocking`] or [`Async`] mode.
@@ -280,16 +312,16 @@ impl<'d> DmaChannel<'d, Async> {
         }
     }
 
-    async fn run_chunk_async(&mut self, cfg: &TransferConfig) -> Result<(), Error> {
+    async fn run<T: Word>(&mut self, transfer: Transfer, count: usize) -> Result<(), Error> {
         let ch = usize::from(self.ch);
         let bit = 1u32 << ch;
-        let mut guard = CancelGuard::new(ch);
+        let guard = OnDrop::new(|| stop_and_clear(ch));
 
         let mut launched = false;
         poll_fn(|cx| {
             WAKERS[ch].register(cx.waker());
             if !launched {
-                launch_chunk(ch, cfg, true);
+                launch::<T>(ch, transfer, count, Completion::Interrupt);
                 launched = true;
             }
             if (ACTIVE_MASK.load(Ordering::Acquire) & bit) == 0 {
@@ -301,7 +333,7 @@ impl<'d> DmaChannel<'d, Async> {
 
         fence_after_dma();
         let had_err = (ERROR_MASK.fetch_and(!bit, Ordering::AcqRel) & bit) != 0;
-        guard.disarm();
+        guard.defuse();
         if had_err {
             Err(Error::BusError)
         } else {
@@ -311,32 +343,11 @@ impl<'d> DmaChannel<'d, Async> {
 
     /// Async memory-to-memory DMA copy via uncached channel staging (D-cache coherent).
     pub async fn memcpy<T: Word>(&mut self, src: &[T], dst: &mut [T]) -> Result<(), Error> {
-        if src.len() != dst.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let ch = usize::from(self.ch);
-        let half_bytes = STAGE_BYTES / 2;
-        let max_words = (half_bytes / core::mem::size_of::<T>()).max(1);
-        let mut offset = 0usize;
-        while offset < src.len() {
-            let chunk = (src.len() - offset).min(max_words);
-            let src_addr = STAGE_BUFS[ch].addr();
-            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
-            let dst_addr = STAGE_BUFS[ch].addr() + half_bytes as u32;
-            let cfg = TransferConfig {
-                src_addr,
-                dst_addr,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: true,
-                dst_inc: true,
-                direction: Direction::MEM_TO_MEM,
-                src_req: None,
-                dst_req: None,
-            };
-            self.run_chunk_async(&cfg).await?;
-            STAGE_BUFS[ch].read(half_bytes, dst[offset..offset + chunk].as_mut_bytes());
-            offset += chunk;
+        for (transfer, src, dst) in self.copies(src, dst)? {
+            let stage = self.stage();
+            stage.write(0, src.as_bytes());
+            self.run::<T>(transfer, src.len()).await?;
+            stage.read(COPY_DST, dst.as_mut_bytes());
         }
         Ok(())
     }
@@ -344,34 +355,17 @@ impl<'d> DmaChannel<'d, Async> {
     /// Async memory-to-peripheral DMA transfer via uncached channel staging.
     ///
     /// # Safety
-    /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
+    /// `fifo` must be the address of a peripheral TX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA TX enable bit set.
     pub(crate) async unsafe fn write_to_periph<T: Word>(
         &mut self,
         req: Request,
-        periph_addr: *mut u32,
+        fifo: u32,
         src: &[T],
     ) -> Result<(), Error> {
-        let ch = usize::from(self.ch);
-        let max_words = (STAGE_BYTES / core::mem::size_of::<T>()).max(1);
-        let mut offset = 0usize;
-        while offset < src.len() {
-            let chunk = (src.len() - offset).min(max_words);
-            let src_addr = STAGE_BUFS[ch].addr();
-            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
-            let cfg = TransferConfig {
-                src_addr,
-                dst_addr: periph_addr as u32,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: true,
-                dst_inc: false,
-                direction: Direction::MEM_TO_PERIPH,
-                src_req: None,
-                dst_req: Some(req),
-            };
-            self.run_chunk_async(&cfg).await?;
-            offset += chunk;
+        for chunk in src.chunks(stage_words::<T>()) {
+            let transfer = self.stage_tx(req, fifo, chunk, Memory::Increment);
+            self.run::<T>(transfer, chunk.len()).await?;
         }
         Ok(())
     }
@@ -381,34 +375,17 @@ impl<'d> DmaChannel<'d, Async> {
     /// Useful for clocking out dummy bytes during DMA-backed SPI reads.
     ///
     /// # Safety
-    /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
-    /// with the peripheral's DMA TX enable bit set.
+    /// As for [`Self::write_to_periph`].
     pub(crate) async unsafe fn write_repeat_to_periph<T: Word>(
         &mut self,
         req: Request,
-        periph_addr: *mut u32,
+        fifo: u32,
         word: T,
         count: usize,
     ) -> Result<(), Error> {
-        let ch = usize::from(self.ch);
-        let src_addr = STAGE_BUFS[ch].addr();
-        STAGE_BUFS[ch].write(0, word.as_bytes());
-        let mut remaining = count;
-        while remaining > 0 {
-            let chunk = remaining.min(MAX_TRANSFER_WORDS);
-            let cfg = TransferConfig {
-                src_addr,
-                dst_addr: periph_addr as u32,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: false,
-                dst_inc: false,
-                direction: Direction::MEM_TO_PERIPH,
-                src_req: None,
-                dst_req: Some(req),
-            };
-            self.run_chunk_async(&cfg).await?;
-            remaining -= chunk;
+        let transfer = self.stage_tx(req, fifo, &[word], Memory::Fixed);
+        for count in unstaged(count) {
+            self.run::<T>(transfer, count).await?;
         }
         Ok(())
     }
@@ -416,34 +393,18 @@ impl<'d> DmaChannel<'d, Async> {
     /// Async peripheral-to-memory DMA transfer via uncached channel staging.
     ///
     /// # Safety
-    /// `periph_addr` must be a valid peripheral RX FIFO register matching `req` and `T::WIDTH`,
+    /// `fifo` must be the address of a peripheral RX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA RX enable bit set.
     pub(crate) async unsafe fn read_from_periph<T: Word>(
         &mut self,
         req: Request,
-        periph_addr: *const u32,
+        fifo: u32,
         dst: &mut [T],
     ) -> Result<(), Error> {
-        let ch = usize::from(self.ch);
-        let max_words = (STAGE_BYTES / core::mem::size_of::<T>()).max(1);
-        let dst_addr = STAGE_BUFS[ch].addr();
-        let mut offset = 0usize;
-        while offset < dst.len() {
-            let chunk = (dst.len() - offset).min(max_words);
-            let cfg = TransferConfig {
-                src_addr: periph_addr as u32,
-                dst_addr,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: false,
-                dst_inc: true,
-                direction: Direction::PERIPH_TO_MEM,
-                src_req: Some(req),
-                dst_req: None,
-            };
-            self.run_chunk_async(&cfg).await?;
-            STAGE_BUFS[ch].read(0, dst[offset..offset + chunk].as_mut_bytes());
-            offset += chunk;
+        let transfer = self.stage_rx(req, fifo, Memory::Increment);
+        for chunk in dst.chunks_mut(stage_words::<T>()) {
+            self.run::<T>(transfer, chunk.len()).await?;
+            self.stage().read(0, chunk.as_mut_bytes());
         }
         Ok(())
     }
@@ -451,47 +412,85 @@ impl<'d> DmaChannel<'d, Async> {
     /// Async peripheral-to-memory DMA drain into an uncached non-incrementing sink slot.
     ///
     /// # Safety
-    /// `periph_addr` must be a valid peripheral RX FIFO register matching `req` and `T::WIDTH`,
-    /// with the peripheral's DMA RX enable bit set.
+    /// As for [`Self::read_from_periph`].
     pub(crate) async unsafe fn read_discard_from_periph<T: Word>(
         &mut self,
         req: Request,
-        periph_addr: *const u32,
+        fifo: u32,
         count: usize,
     ) -> Result<(), Error> {
-        let ch = usize::from(self.ch);
-        let dst_addr = STAGE_BUFS[ch].addr();
-        let mut remaining = count;
-        while remaining > 0 {
-            let chunk = remaining.min(MAX_TRANSFER_WORDS);
-            let cfg = TransferConfig {
-                src_addr: periph_addr as u32,
-                dst_addr,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: false,
-                dst_inc: false,
-                direction: Direction::PERIPH_TO_MEM,
-                src_req: Some(req),
-                dst_req: None,
-            };
-            self.run_chunk_async(&cfg).await?;
-            remaining -= chunk;
+        let transfer = self.stage_rx(req, fifo, Memory::Fixed);
+        for count in unstaged(count) {
+            self.run::<T>(transfer, count).await?;
         }
         Ok(())
     }
 }
 
+/// A copy stages its source in the first half of the buffer and its result in the second.
+const COPY_DST: usize = STAGE_BYTES / 2;
+
 impl<M: Mode> DmaChannel<'_, M> {
-    fn run_chunk_blocking(
+    fn stage(&self) -> &'static DmaBuf<STAGE_BYTES> {
+        &STAGE_BUFS[usize::from(self.ch)]
+    }
+
+    fn stage_tx<T: Word>(
         &mut self,
-        cfg: &TransferConfig,
+        req: Request,
+        fifo: u32,
+        words: &[T],
+        memory: Memory,
+    ) -> Transfer {
+        self.stage().write(0, words.as_bytes());
+        Transfer::ToPeriph {
+            req,
+            src: self.stage().addr(),
+            fifo,
+            memory,
+        }
+    }
+
+    fn stage_rx(&mut self, req: Request, fifo: u32, memory: Memory) -> Transfer {
+        Transfer::FromPeriph {
+            req,
+            fifo,
+            dst: self.stage().addr(),
+            memory,
+        }
+    }
+
+    /// Pair up the chunks of a memory-to-memory copy.
+    fn copies<'s, T: Word>(
+        &self,
+        src: &'s [T],
+        dst: &'s mut [T],
+    ) -> Result<impl Iterator<Item = (Transfer, &'s [T], &'s mut [T])> + use<'s, T, M>, Error> {
+        if src.len() != dst.len() {
+            return Err(Error::LengthMismatch);
+        }
+        let base = self.stage().addr();
+        let transfer = Transfer::Copy {
+            src: base,
+            dst: base + COPY_DST as u32,
+        };
+        let words = stage_words::<T>() / 2;
+        Ok(src
+            .chunks(words)
+            .zip(dst.chunks_mut(words))
+            .map(move |(src, dst)| (transfer, src, dst)))
+    }
+
+    fn run_blocking<T: Word>(
+        &mut self,
+        transfer: Transfer,
+        count: usize,
         timeout_spins: Option<u32>,
     ) -> Result<(), Error> {
         let ch = usize::from(self.ch);
         let bit = 1u32 << ch;
         let dma = pac::DMA0;
-        launch_chunk(ch, cfg, false);
+        launch::<T>(ch, transfer, count, Completion::Polled);
 
         let mut spins = 0u32;
         loop {
@@ -517,32 +516,11 @@ impl<M: Mode> DmaChannel<'_, M> {
 
     /// Blocking memory-to-memory DMA copy via uncached channel staging (D-cache coherent).
     pub fn blocking_memcpy<T: Word>(&mut self, src: &[T], dst: &mut [T]) -> Result<(), Error> {
-        if src.len() != dst.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let ch = usize::from(self.ch);
-        let half_bytes = STAGE_BYTES / 2;
-        let max_words = (half_bytes / core::mem::size_of::<T>()).max(1);
-        let mut offset = 0usize;
-        while offset < src.len() {
-            let chunk = (src.len() - offset).min(max_words);
-            let src_addr = STAGE_BUFS[ch].addr();
-            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
-            let dst_addr = STAGE_BUFS[ch].addr() + half_bytes as u32;
-            let cfg = TransferConfig {
-                src_addr,
-                dst_addr,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: true,
-                dst_inc: true,
-                direction: Direction::MEM_TO_MEM,
-                src_req: None,
-                dst_req: None,
-            };
-            self.run_chunk_blocking(&cfg, Some(MEMCPY_TIMEOUT_SPINS))?;
-            STAGE_BUFS[ch].read(half_bytes, dst[offset..offset + chunk].as_mut_bytes());
-            offset += chunk;
+        for (transfer, src, dst) in self.copies(src, dst)? {
+            let stage = self.stage();
+            stage.write(0, src.as_bytes());
+            self.run_blocking::<T>(transfer, src.len(), Some(MEMCPY_TIMEOUT_SPINS))?;
+            stage.read(COPY_DST, dst.as_mut_bytes());
         }
         Ok(())
     }
@@ -552,34 +530,17 @@ impl<M: Mode> DmaChannel<'_, M> {
     /// Waits for peripheral-paced completion without an arbitrary spin timeout.
     ///
     /// # Safety
-    /// `periph_addr` must be a valid peripheral TX FIFO register matching `req` and `T::WIDTH`,
+    /// `fifo` must be the address of a peripheral TX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA TX enable bit set.
     pub(crate) unsafe fn blocking_write_to_periph<T: Word>(
         &mut self,
         req: Request,
-        periph_addr: *mut u32,
+        fifo: u32,
         src: &[T],
     ) -> Result<(), Error> {
-        let ch = usize::from(self.ch);
-        let max_words = (STAGE_BYTES / core::mem::size_of::<T>()).max(1);
-        let mut offset = 0usize;
-        while offset < src.len() {
-            let chunk = (src.len() - offset).min(max_words);
-            let src_addr = STAGE_BUFS[ch].addr();
-            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
-            let cfg = TransferConfig {
-                src_addr,
-                dst_addr: periph_addr as u32,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: true,
-                dst_inc: false,
-                direction: Direction::MEM_TO_PERIPH,
-                src_req: None,
-                dst_req: Some(req),
-            };
-            self.run_chunk_blocking(&cfg, None)?;
-            offset += chunk;
+        for chunk in src.chunks(stage_words::<T>()) {
+            let transfer = self.stage_tx(req, fifo, chunk, Memory::Increment);
+            self.run_blocking::<T>(transfer, chunk.len(), None)?;
         }
         Ok(())
     }
@@ -589,34 +550,18 @@ impl<M: Mode> DmaChannel<'_, M> {
     /// Waits for peripheral-paced completion without an arbitrary spin timeout.
     ///
     /// # Safety
-    /// `periph_addr` must be a valid peripheral RX FIFO register matching `req` and `T::WIDTH`,
+    /// `fifo` must be the address of a peripheral RX FIFO register matching `req` and `T::WIDTH`,
     /// with the peripheral's DMA RX enable bit set.
     pub(crate) unsafe fn blocking_read_from_periph<T: Word>(
         &mut self,
         req: Request,
-        periph_addr: *const u32,
+        fifo: u32,
         dst: &mut [T],
     ) -> Result<(), Error> {
-        let ch = usize::from(self.ch);
-        let max_words = (STAGE_BYTES / core::mem::size_of::<T>()).max(1);
-        let dst_addr = STAGE_BUFS[ch].addr();
-        let mut offset = 0usize;
-        while offset < dst.len() {
-            let chunk = (dst.len() - offset).min(max_words);
-            let cfg = TransferConfig {
-                src_addr: periph_addr as u32,
-                dst_addr,
-                count: chunk as u16,
-                width: T::WIDTH,
-                src_inc: false,
-                dst_inc: true,
-                direction: Direction::PERIPH_TO_MEM,
-                src_req: Some(req),
-                dst_req: None,
-            };
-            self.run_chunk_blocking(&cfg, None)?;
-            STAGE_BUFS[ch].read(0, dst[offset..offset + chunk].as_mut_bytes());
-            offset += chunk;
+        let transfer = self.stage_rx(req, fifo, Memory::Increment);
+        for chunk in dst.chunks_mut(stage_words::<T>()) {
+            self.run_blocking::<T>(transfer, chunk.len(), None)?;
+            self.stage().read(0, chunk.as_mut_bytes());
         }
         Ok(())
     }

@@ -4,9 +4,11 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
+use crate::fifo;
 use crate::interrupt::typelevel::{Binding, GPADC_DMA, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
 use crate::mtime::delay_us;
@@ -178,27 +180,12 @@ fn enable_adc_clock() {
     });
 }
 
-struct CancelGuard {
-    active: bool,
-}
-
-impl CancelGuard {
-    fn new() -> Self {
-        Self { active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if self.active {
-            pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
-            pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
-        }
-    }
+fn set_ready_irq(enabled: bool) {
+    critical_section::with(|_| {
+        pac::GPIP
+            .gpadc_config()
+            .modify(|w| w.set_rdy_mask(!enabled))
+    });
 }
 
 /// Restores GPADC analog configuration registers after a TSEN measurement (even on timeout/cancel).
@@ -317,31 +304,31 @@ impl<'d> Adc<'d, Async> {
 
     /// Asynchronously convert a single sample on `channel` and return the scaled raw code.
     pub async fn read_raw(&mut self, channel: Channel) -> Result<u16, Error> {
-        let mut guard = CancelGuard::new();
+        let guard = OnDrop::new(|| {
+            set_ready_irq(false);
+            pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
+        });
         self.start_single(channel);
 
-        poll_fn(|cx| {
-            if pac::GPIP.gpadc_config().read().fifo_data_count() > 0 {
-                pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
-                return Poll::Ready(());
-            }
-            WAKER.register(cx.waker());
-            critical_section::with(|_| {
-                pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(false));
-            });
-            if pac::GPIP.gpadc_config().read().fifo_data_count() > 0 {
-                pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
+        fifo::wait_irq(
+            &WAKER,
+            &mut (),
+            |()| {
+                if pac::GPIP.gpadc_config().read().fifo_data_count() > 0 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            },
+            |()| set_ready_irq(true),
+            || set_ready_irq(false),
+        )
         .await;
 
         let raw = pac::GPIP.gpadc_dma_rdata().read();
         pac::GPADC.cmd().modify(|w| w.set_conv_start(false));
         pulse_clear_gpip_flags(false);
-        guard.disarm();
+        guard.defuse();
         Ok(self.scale_raw(raw))
     }
 

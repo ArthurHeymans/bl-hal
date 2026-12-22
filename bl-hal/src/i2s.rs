@@ -9,13 +9,15 @@
 //!   [`I2sDiPin`], and [`I2sDoPin`] (BL618 datasheet Table 3.1):
 //!   `pin % 4 == 0 => BCLK`, `1 => FS`, `2 => DI`, `3 => DO`.
 
-use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::slice;
 use core::task::Poll;
 
 use embassy_hal_internal::Peri;
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::fifo;
 use crate::gpio::Pin;
 use crate::interrupt::typelevel::{Binding, Handler, I2S as I2sIrq, Interrupt};
 use crate::mode::{Async, Blocking, Mode};
@@ -224,24 +226,49 @@ fn stop_i2s_hw() {
     });
 }
 
-struct StreamDropGuard {
-    active: bool,
+fn tx_ready() -> bool {
+    pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0
 }
 
-impl StreamDropGuard {
-    fn new() -> Self {
-        Self { active: true }
-    }
-
-    fn defuse(mut self) {
-        self.active = false;
-    }
+fn rx_ready() -> bool {
+    pac::I2S.fifo_config_1().read().rx_fifo_cnt() > 0
 }
 
-impl Drop for StreamDropGuard {
-    fn drop(&mut self) {
-        if self.active {
-            stop_i2s_hw();
+/// Push words until the TX FIFO is full. Returns true once all are queued.
+fn push(words: &mut slice::Iter<'_, u32>) -> bool {
+    fifo::pump(words, tx_ready, |&word| {
+        pac::I2S.fifo_wdata().write_value(word)
+    })
+}
+
+/// Fill slots until the RX FIFO is empty. Returns true once all are filled.
+fn pull(slots: &mut slice::IterMut<'_, u32>) -> bool {
+    fifo::pump(slots, rx_ready, |slot| *slot = pac::I2S.fifo_rdata().read())
+}
+
+/// The words and slots left in a full-duplex transfer.
+struct Duplex<'a> {
+    tx: slice::Iter<'a, u32>,
+    rx: slice::IterMut<'a, u32>,
+    underflow: bool,
+}
+
+impl Duplex<'_> {
+    fn step(&mut self) -> Poll<()> {
+        self.underflow |= self.tx.len() != 0 && pac::I2S.fifo_config_0().read().tx_fifo_underflow();
+        push(&mut self.tx);
+        if pull(&mut self.rx) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn finish(self) -> Result<(), Error> {
+        if self.underflow || pac::I2S.fifo_config_0().read().rx_fifo_overflow() {
+            Err(Error::FifoError)
+        } else {
+            Ok(())
         }
     }
 }
@@ -292,61 +319,26 @@ impl<'d> I2s<'d, Async> {
             return Ok(());
         }
         self.clear_fifos();
-        let mut idx = self.prefill_tx(tx);
+        let mut words = tx.iter();
+        push(&mut words);
         self.enable_stream(true, false);
-        let guard = StreamDropGuard::new();
+        let _stop = OnDrop::new(stop_i2s_hw);
 
-        while idx < tx.len() {
-            poll_fn(|cx| {
-                WAKER.register(cx.waker());
-                while idx < tx.len() && pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                    pac::I2S.fifo_wdata().write_value(tx[idx]);
-                    idx += 1;
+        // Done once every word is queued and all 16 slots are free again.
+        fifo::wait_irq(
+            &WAKER,
+            &mut words,
+            |words| {
+                if push(words) && pac::I2S.fifo_config_1().read().tx_fifo_cnt() >= 16 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
                 }
-                if idx >= tx.len() {
-                    return Poll::Ready(());
-                }
-                critical_section::with(|_| {
-                    pac::I2S.int_sts().modify(|w| w.set_txf_mask(false));
-                });
-                if pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                    mask_all_i2s_ints();
-                    while idx < tx.len() && pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                        pac::I2S.fifo_wdata().write_value(tx[idx]);
-                        idx += 1;
-                    }
-                    if idx >= tx.len() {
-                        return Poll::Ready(());
-                    }
-                    critical_section::with(|_| {
-                        pac::I2S.int_sts().modify(|w| w.set_txf_mask(false));
-                    });
-                }
-                Poll::Pending
-            })
-            .await;
-        }
-
-        // Wait for TX FIFO to drain completely (16 empty slots).
-        poll_fn(|cx| {
-            WAKER.register(cx.waker());
-            if pac::I2S.fifo_config_1().read().tx_fifo_cnt() >= 16 {
-                return Poll::Ready(());
-            }
-            critical_section::with(|_| {
-                pac::I2S.int_sts().modify(|w| w.set_txf_mask(false));
-            });
-            if pac::I2S.fifo_config_1().read().tx_fifo_cnt() >= 16 {
-                mask_all_i2s_ints();
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
+            },
+            |_| critical_section::with(|_| pac::I2S.int_sts().modify(|w| w.set_txf_mask(false))),
+            mask_all_i2s_ints,
+        )
         .await;
-
-        self.stop_stream();
-        guard.defuse();
         Ok(())
     }
 
@@ -358,66 +350,25 @@ impl<'d> I2s<'d, Async> {
         if tx.is_empty() {
             return Ok(());
         }
-        self.clear_fifos();
-        let mut tx_idx = self.prefill_tx(tx);
-        let mut rx_idx = 0usize;
-        self.enable_stream(true, true);
-        let guard = StreamDropGuard::new();
+        let mut duplex = self.start_duplex(tx, rx);
+        let _stop = OnDrop::new(stop_i2s_hw);
 
-        let mut tx_underflow = false;
-        while rx_idx < rx.len() {
-            poll_fn(|cx| {
-                WAKER.register(cx.waker());
-                if tx_idx < tx.len() && pac::I2S.fifo_config_0().read().tx_fifo_underflow() {
-                    tx_underflow = true;
-                }
-                while tx_idx < tx.len() && pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                    pac::I2S.fifo_wdata().write_value(tx[tx_idx]);
-                    tx_idx += 1;
-                }
-                while rx_idx < rx.len() && pac::I2S.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                    rx[rx_idx] = pac::I2S.fifo_rdata().read();
-                    rx_idx += 1;
-                }
-                if rx_idx >= rx.len() {
-                    return Poll::Ready(());
-                }
+        fifo::wait_irq(
+            &WAKER,
+            &mut duplex,
+            Duplex::step,
+            |duplex| {
                 critical_section::with(|_| {
                     pac::I2S.int_sts().modify(|w| {
-                        w.set_txf_mask(tx_idx >= tx.len());
+                        w.set_txf_mask(duplex.tx.len() == 0);
                         w.set_rxf_mask(false);
                     });
                 });
-                let f1 = pac::I2S.fifo_config_1().read();
-                if f1.rx_fifo_cnt() > 0 || (tx_idx < tx.len() && f1.tx_fifo_cnt() > 0) {
-                    mask_all_i2s_ints();
-                    while tx_idx < tx.len() && pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                        pac::I2S.fifo_wdata().write_value(tx[tx_idx]);
-                        tx_idx += 1;
-                    }
-                    while rx_idx < rx.len() && pac::I2S.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                        rx[rx_idx] = pac::I2S.fifo_rdata().read();
-                        rx_idx += 1;
-                    }
-                    if rx_idx >= rx.len() {
-                        return Poll::Ready(());
-                    }
-                    critical_section::with(|_| {
-                        pac::I2S.int_sts().modify(|w| {
-                            w.set_txf_mask(tx_idx >= tx.len());
-                            w.set_rxf_mask(false);
-                        });
-                    });
-                }
-                Poll::Pending
-            })
-            .await;
-        }
-
-        let err = tx_underflow || pac::I2S.fifo_config_0().read().rx_fifo_overflow();
-        self.stop_stream();
-        guard.defuse();
-        if err { Err(Error::FifoError) } else { Ok(()) }
+            },
+            mask_all_i2s_ints,
+        )
+        .await;
+        duplex.finish()
     }
 }
 
@@ -580,13 +531,16 @@ impl<'d, M: Mode> I2s<'d, M> {
         });
     }
 
-    fn prefill_tx(&mut self, tx: &[u32]) -> usize {
-        let mut idx = 0usize;
-        while idx < tx.len() && pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0 {
-            pac::I2S.fifo_wdata().write_value(tx[idx]);
-            idx += 1;
+    fn start_duplex<'a>(&mut self, tx: &'a [u32], rx: &'a mut [u32]) -> Duplex<'a> {
+        self.clear_fifos();
+        let mut tx = tx.iter();
+        push(&mut tx);
+        self.enable_stream(true, true);
+        Duplex {
+            tx,
+            rx: rx.iter_mut(),
+            underflow: false,
         }
-        idx
     }
 
     fn enable_stream(&mut self, tx_en: bool, rx_en: bool) {
@@ -616,13 +570,11 @@ impl<'d, M: Mode> I2s<'d, M> {
             return Ok(());
         }
         self.clear_fifos();
-        let start = self.prefill_tx(tx);
+        let mut words = tx.iter();
+        push(&mut words);
         self.enable_stream(true, false);
-        for &word in &tx[start..] {
-            while pac::I2S.fifo_config_1().read().tx_fifo_cnt() == 0 {
-                core::hint::spin_loop();
-            }
-            pac::I2S.fifo_wdata().write_value(word);
+        while !push(&mut words) {
+            core::hint::spin_loop();
         }
         while pac::I2S.fifo_config_1().read().tx_fifo_cnt() < 16 {
             core::hint::spin_loop();
@@ -639,27 +591,11 @@ impl<'d, M: Mode> I2s<'d, M> {
         if tx.is_empty() {
             return Ok(());
         }
-        self.clear_fifos();
-        let mut tx_idx = self.prefill_tx(tx);
-        let mut rx_idx = 0usize;
-        self.enable_stream(true, true);
-        let mut tx_underflow = false;
-        while rx_idx < rx.len() {
-            if tx_idx < tx.len() && pac::I2S.fifo_config_0().read().tx_fifo_underflow() {
-                tx_underflow = true;
-            }
-            while tx_idx < tx.len() && pac::I2S.fifo_config_1().read().tx_fifo_cnt() > 0 {
-                pac::I2S.fifo_wdata().write_value(tx[tx_idx]);
-                tx_idx += 1;
-            }
-            while rx_idx < rx.len() && pac::I2S.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                rx[rx_idx] = pac::I2S.fifo_rdata().read();
-                rx_idx += 1;
-            }
-        }
-        let err = tx_underflow || pac::I2S.fifo_config_0().read().rx_fifo_overflow();
+        let mut duplex = self.start_duplex(tx, rx);
+        while duplex.step().is_pending() {}
+        let result = duplex.finish();
         self.stop_stream();
-        if err { Err(Error::FifoError) } else { Ok(()) }
+        result
     }
 }
 
