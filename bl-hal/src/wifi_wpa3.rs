@@ -6,17 +6,16 @@ use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p256::{AffinePoint, EncodedPoint, FieldElement, NonZeroScalar, ProjectivePoint, Scalar, U256};
 use subtle::{ConditionallySelectable, ConstantTimeEq};
+use zerocopy::FromBytes;
 
 use crate::crypto::{Error as CryptoError, scrub_bytes};
 use crate::pka::{P256_P_BE, ct_lt_be, ct_select_32};
+use crate::wifi::wire::kde::Igtk;
+use crate::wifi_wpa2::KeyContext;
 pub use crate::wifi_wpa2::{CryptoBackend, Ptk, SoftCrypto, WifiCrypto};
 
 /// IEEE 802.11 SAE finite cyclic group 19 (NIST P-256 / secp256r1).
 pub const SAE_GROUP_P256: u16 = 19;
-/// RSN AKM suite selector for SAE (`00-0F-AC-08`).
-pub const AKM_SAE: [u8; 4] = [0x00, 0x0F, 0xAC, 0x08];
-/// RSN group management cipher suite selector for BIP-CMAC-128 (`00-0F-AC-06`).
-pub const CIPHER_BIP_CMAC_128: [u8; 4] = [0x00, 0x0F, 0xAC, 0x06];
 /// Management MIC Element (MMIE) Element ID.
 pub const IE_MMIE: u8 = 76;
 
@@ -422,95 +421,16 @@ fn compute_confirm(
     crypto.hmac_sha256(kck, &msg)
 }
 
-/// Derive the 48-byte PTK (KCK || KEK || TK) for AKM 8 (SAE) via `KDF-Hash-256-384`.
-pub fn derive_ptk_sha256(
+/// Derive the PTK for AKM 8 (SAE) via `KDF-Hash-256-384`.
+pub(crate) fn derive_ptk_sha256(
     pmk: &[u8; 32],
-    aa: &[u8; 6],
-    spa: &[u8; 6],
-    anonce: &[u8; 32],
-    snonce: &[u8; 32],
+    context: &KeyContext<'_>,
     crypto: &mut impl CryptoBackend,
 ) -> Result<Ptk, CryptoError> {
-    let (mac_min, mac_max) = if aa <= spa { (aa, spa) } else { (spa, aa) };
-    let (nonce_min, nonce_max) = if anonce <= snonce {
-        (anonce, snonce)
-    } else {
-        (snonce, anonce)
-    };
-    let mut context = [0u8; 76];
-    context[0..6].copy_from_slice(mac_min);
-    context[6..12].copy_from_slice(mac_max);
-    context[12..44].copy_from_slice(nonce_min);
-    context[44..76].copy_from_slice(nonce_max);
-
-    let mut ptk_bytes = crate::crypto::SecretBuf::<48>::zeroed();
-    kdf_sha256(
-        pmk,
-        b"Pairwise key expansion",
-        &context,
-        &mut ptk_bytes[..],
-        crypto,
-    )?;
-
-    let mut kck = [0u8; 16];
-    let mut kek = [0u8; 16];
-    let mut tk = [0u8; 16];
-    kck.copy_from_slice(&ptk_bytes[0..16]);
-    kek.copy_from_slice(&ptk_bytes[16..32]);
-    tk.copy_from_slice(&ptk_bytes[32..48]);
-    Ok(Ptk { kck, kek, tk })
-}
-
-/// Compute the 16-byte EAPOL-Key MIC for AKM 8 / SAE (AES-128-CMAC per IEEE 802.11-2020
-/// Table 12-11, Key Descriptor Version 0).
-pub fn eapol_key_mic_cmac(
-    kck: &[u8; 16],
-    eapol_frame: &[u8],
-    crypto: &mut impl CryptoBackend,
-) -> Result<[u8; 16], CryptoError> {
-    if eapol_frame.len() > 512 {
-        return Err(CryptoError::InvalidLength);
-    }
-    let mut tmp = [0u8; 512];
-    tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
-    if eapol_frame.len() >= 97 {
-        tmp[81..97].fill(0);
-    }
-    crypto.aes128_cmac(kck, &tmp[..eapol_frame.len()])
-}
-
-/// Verify an AKM 8 (SAE) AES-128-CMAC EAPOL-Key MIC in constant time.
-pub fn verify_eapol_key_mic_cmac(
-    kck: &[u8; 16],
-    eapol_frame: &[u8],
-    crypto: &mut impl CryptoBackend,
-) -> bool {
-    if eapol_frame.len() < 97 {
-        return false;
-    }
-    let Ok(expected) = eapol_key_mic_cmac(kck, eapol_frame, crypto) else {
-        return false;
-    };
-    bool::from(expected.ct_eq(&eapol_frame[81..97]))
-}
-
-/// Build the canonical 28-byte WPA3-SAE RSN Information Element (Element ID 48):
-/// CCMP-128 pairwise, `group_cipher` group, AKM 8 (SAE), MFPC+MFPR (`0x00C0`),
-/// 0 PMKIDs, and explicit BIP-CMAC-128 group management cipher.
-pub fn build_wpa3_rsn_ie(group_cipher: [u8; 4]) -> [u8; 28] {
-    let mut ie = [0u8; 28];
-    ie[0] = 48; // RSN Element ID
-    ie[1] = 26; // Length
-    ie[2..4].copy_from_slice(&1u16.to_le_bytes());
-    ie[4..8].copy_from_slice(&group_cipher);
-    ie[8..10].copy_from_slice(&1u16.to_le_bytes());
-    ie[10..14].copy_from_slice(&crate::wifi_wpa2::CIPHER_CCMP);
-    ie[14..16].copy_from_slice(&1u16.to_le_bytes());
-    ie[16..20].copy_from_slice(&AKM_SAE);
-    ie[20..22].copy_from_slice(&0x00C0u16.to_le_bytes()); // MFPC | MFPR
-    ie[22..24].copy_from_slice(&0u16.to_le_bytes()); // 0 PMKIDs
-    ie[24..28].copy_from_slice(&CIPHER_BIP_CMAC_128);
-    ie
+    let mut bytes = crate::crypto::SecretBuf::<48>::zeroed();
+    let label = b"Pairwise key expansion";
+    kdf_sha256(pmk, label, &context.to_bytes(), &mut bytes[..], crypto)?;
+    Ptk::read_from_bytes(&bytes[..]).map_err(|_| CryptoError::InvalidLength)
 }
 
 /// Integrity Group Temporal Key (IGTK) state for PMF / BIP-CMAC-128 (IEEE 802.11w),
@@ -528,31 +448,13 @@ impl Drop for IgtkSession {
 }
 
 impl IgtkSession {
-    /// Parse an IGTK KDE (`DD len 00 0F AC 09 key_id[2] ipn[6] igtk[16]`) from
-    /// unwrapped EAPOL-Key M3 Key Data.
-    pub fn parse_igtk_kde(key_data: &[u8]) -> Option<Self> {
-        let mut off = 0usize;
-        while off + 2 <= key_data.len() {
-            let id = key_data[off];
-            let len = usize::from(key_data[off + 1]);
-            if off + 2 + len > key_data.len() {
-                break;
-            }
-            if id == 0xDD && len >= 28 {
-                let body = &key_data[off + 2..off + 2 + len];
-                if body[0..4] == [0x00, 0x0F, 0xAC, 0x09] {
-                    let key_id = u16::from_le_bytes([body[4], body[5]]);
-                    let ipn = u64::from_le_bytes([
-                        body[6], body[7], body[8], body[9], body[10], body[11], 0, 0,
-                    ]);
-                    let mut key = [0u8; 16];
-                    key.copy_from_slice(&body[12..28]);
-                    return Some(Self { key, key_id, ipn });
-                }
-            }
-            off += 2 + len;
+    pub(crate) fn new(kde: &Igtk) -> Self {
+        let [a, b, c, d, e, f] = kde.ipn;
+        Self {
+            key: kde.key,
+            key_id: kde.key_id.get(),
+            ipn: u64::from_le_bytes([a, b, c, d, e, f, 0, 0]),
         }
-        None
     }
 
     /// Compute the 8-byte BIP-CMAC-128 MIC over a group-addressed robust management frame
@@ -902,46 +804,13 @@ mod tests {
     }
 
     #[test]
-    fn akm8_ptk_and_eapol_sha256_mic_verify() {
-        let mut c = SoftCrypto;
-        let pmk = [0x5Au8; 32];
-        let aa = [0x94, 0x83, 0xc4, 0xba, 0x5b, 0x0e];
-        let spa = [0x7c, 0x3e, 0x82, 0x65, 0xd8, 0x9d];
-        let anonce = [0xA1; 32];
-        let snonce = [0xB2; 32];
-
-        let ptk1 = derive_ptk_sha256(&pmk, &aa, &spa, &anonce, &snonce, &mut c).expect("ptk1");
-        let ptk2 = derive_ptk_sha256(&pmk, &aa, &spa, &anonce, &snonce, &mut c).expect("ptk2");
-        assert_eq!(ptk1.kck, ptk2.kck);
-        assert_eq!(ptk1.kek, ptk2.kek);
-        assert_eq!(ptk1.tk, ptk2.tk);
-
-        let mut eapol = [0u8; 121];
-        eapol[0] = 1;
-        eapol[1] = 3;
-        eapol[4] = 2;
-        let mic = eapol_key_mic_cmac(&ptk1.kck, &eapol, &mut c).expect("mic");
-        eapol[81..97].copy_from_slice(&mic);
-        assert!(verify_eapol_key_mic_cmac(&ptk1.kck, &eapol, &mut c));
-
-        eapol[50] ^= 0x80;
-        assert!(!verify_eapol_key_mic_cmac(&ptk1.kck, &eapol, &mut c));
-    }
-
-    #[test]
     fn bip_cmac_128_mmie_verifies_and_rejects_replay_or_tamper() {
         let mut c = SoftCrypto;
-        let mut kde = [0u8; 30];
-        kde[0] = 0xDD;
-        kde[1] = 28;
-        kde[2..6].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x09]);
-        kde[6..8].copy_from_slice(&4u16.to_le_bytes()); // key_id = 4
-        kde[8..14].copy_from_slice(&[1, 0, 0, 0, 0, 0]); // ipn = 1
-        kde[14..30].copy_from_slice(&[0x77; 16]);
-
-        let mut igtk = IgtkSession::parse_igtk_kde(&kde).expect("parse IGTK KDE");
-        assert_eq!(igtk.key_id, 4);
-        assert_eq!(igtk.ipn, 1);
+        let mut igtk = IgtkSession {
+            key: [0x77; 16],
+            key_id: 4,
+            ipn: 1,
+        };
 
         // Broadcast Deauth (0xC0) with 2-byte reason code + 18-byte MMIE.
         let mut frame = [0u8; 24 + 2 + 18];

@@ -1,6 +1,7 @@
 //! Two-MSDU TX batches. One CCMP packet, one sequence number, one ACK.
 //! No TX Block Ack agreement is required for a standalone A-MSDU.
 use super::{AlignedFrame, Error, Mode, Wifi};
+use zerocopy::IntoBytes;
 
 const MTU: usize = 1514;
 // DA + SA + length + LLC/SNAP + IP, with alignment between subframes.
@@ -88,7 +89,7 @@ impl TxStorage {
         hdr[10..16].copy_from_slice(&wifi.mac);
         // Infrastructure ToDS A-MSDU: addr3 is the BSSID, not an inner DA.
         hdr[16..22].copy_from_slice(&wifi.bssid);
-        hdr[22..24].copy_from_slice(&wifi.next_qos_seq());
+        hdr[22..24].copy_from_slice(wifi.next_qos_sequence().as_bytes());
         hdr[24] = 0x80;
         let len = wifi
             .ccmp

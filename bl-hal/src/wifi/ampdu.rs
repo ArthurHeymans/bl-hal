@@ -188,7 +188,7 @@ impl Wifi<'_> {
         req[4..10].copy_from_slice(&self.bssid);
         req[10..16].copy_from_slice(&self.mac);
         req[16..22].copy_from_slice(&self.bssid);
-        req[22..24].copy_from_slice(&self.next_seq_ctrl());
+        req[22..24].copy_from_slice(self.next_sequence().as_bytes());
         let token = (self.seq_num as u8).max(1);
         req[24..27].copy_from_slice(&[3, 0, token]);
         let params = (REQUESTED << 6) | TID0_IMMEDIATE | ALLOW_AMSDU;
