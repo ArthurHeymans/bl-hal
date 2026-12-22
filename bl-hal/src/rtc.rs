@@ -41,12 +41,8 @@ impl<'d> Rtc<'d> {
                     w.set_pu_buf(true);
                 });
             });
-            // Match HBN_Power_On_Xtal_32K startup settle (~1.1 ms) using 1 MHz MTIME.
-            let lo = core::ptr::without_provenance::<u32>(0xe000_bff8);
-            let start = unsafe { lo.read_volatile() };
-            while unsafe { lo.read_volatile() }.wrapping_sub(start) < 1100 {
-                core::hint::spin_loop();
-            }
+            // Match HBN_Power_On_Xtal_32K startup settle (~1.1 ms).
+            crate::mtime::delay_us(1100);
         }
         critical_section::with(|_| {
             hbn.glb().modify(|w| w.set_f32k_sel(clock as u8));

@@ -281,7 +281,7 @@ fn quiesce_wifi_hw() {
     critical_section::with(|_| {
         rf::mmio_rmw(0x2000_0540, !0x10, 0x10);
     });
-    rf::delay_us(2);
+    crate::mtime::delay_us(2);
     critical_section::with(|_| {
         rf::mmio_rmw(0x2000_0540, !0x10, 0x00);
     });

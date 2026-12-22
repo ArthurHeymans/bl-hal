@@ -21,6 +21,7 @@ pub mod crypto;
 pub mod dac;
 pub mod dbi;
 pub mod dma;
+mod dma_mem;
 pub mod efuse;
 #[cfg(feature = "embassy-crypto")]
 pub mod embassy_crypto;
@@ -33,6 +34,7 @@ mod interrupt_ext;
 pub mod ir;
 pub mod m154;
 pub mod mjpeg;
+mod mtime;
 pub mod pka;
 pub mod pm;
 pub mod pwm;
@@ -99,19 +101,7 @@ pub fn init(config: Config) -> Peripherals {
 
     let clocks = clocks::init(config.clocks);
 
-    // Always configure E907 MTIME to tick at 1 MHz so microsecond delays and radio timeouts
-    // work even when `time-driver-mtime` is disabled.
-    let mtime_div = clocks.xclk_hz / 1_000_000;
-    if (1..=1024).contains(&mtime_div) {
-        pac::MCU_MISC.e907_rtc().modify(|w| w.set_en(false));
-        pac::MCU_MISC.e907_rtc().modify(|w| {
-            w.set_rst(false);
-            w.set_src_mcu_clk(false);
-            w.set_div((mtime_div - 1) as u16);
-            w.set_en(true);
-        });
-    }
-
+    mtime::init(clocks.xclk_hz);
     #[cfg(feature = "time-driver-mtime")]
     time_driver::init(clocks.xclk_hz);
 

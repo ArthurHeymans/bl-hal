@@ -6,7 +6,6 @@
 //! All input/output buffers are wrapped in [`MjpegBuffer`] and accessed strictly through the
 //! BL616/BL618 uncached RAM alias (`0x2xxx_xxxx`) with RISC-V I/O fences for E907 D-cache coherency.
 
-use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -15,7 +14,7 @@ use core::task::Poll;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::Peri;
-use crate::dma::{fence_after_dma, fence_before_dma, uncached_addr};
+use crate::dma_mem::{DmaBuf, fence_after_dma, fence_before_dma};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _, MJPEG as MJPEG_IRQ};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
@@ -33,11 +32,7 @@ const IRQ_FLAG_MEM_OVF: u8 = 1 << 1;
 /// 32-byte-aligned RAM buffer accessed exclusively through the BL616/BL618 uncached alias
 /// (`0x2xxx_xxxx`) so CPU pixel writes and JPEG bitstream reads are always D-cache coherent
 /// with the MJPEG AXI bus master.
-#[repr(C, align(32))]
-pub struct MjpegBuffer<const N: usize>(UnsafeCell<[u8; N]>);
-
-// Safety: `&mut self` is required for mutation; uncached alias access is single-core coherent.
-unsafe impl<const N: usize> Sync for MjpegBuffer<N> {}
+pub struct MjpegBuffer<const N: usize>(DmaBuf<N>);
 
 impl<const N: usize> MjpegBuffer<N> {
     /// Create a zero-initialized uncached MJPEG buffer.
@@ -49,7 +44,7 @@ impl<const N: usize> MjpegBuffer<N> {
             N.is_multiple_of(32),
             "MjpegBuffer capacity must be a multiple of 32 bytes (E907 cache line)"
         );
-        Self(UnsafeCell::new([0u8; N]))
+        Self(DmaBuf::new())
     }
 
     /// Capacity of this buffer in bytes.
@@ -70,18 +65,17 @@ impl<const N: usize> MjpegBuffer<N> {
     /// Panics if the buffer does not reside in BL616/BL618 OCRAM (`0x6xxx_xxxx` or `0x2xxx_xxxx`).
     #[inline]
     pub fn dma_addr(&self) -> u32 {
-        let raw = self.0.get() as usize;
-        let region = raw & 0xF000_0000;
+        let region = self.0.addr() & 0xF000_0000;
         assert!(
-            region == 0x6000_0000 || region == 0x2000_0000,
+            region == 0x2000_0000,
             "MjpegBuffer must reside in OCRAM for uncached DMA coherence"
         );
-        uncached_addr(self.0.get().cast::<u8>()) as u32
+        self.0.addr()
     }
 
     /// Fill the entire buffer via uncached writes.
     pub fn fill(&mut self, value: u8) {
-        let base = uncached_addr(self.0.get().cast::<u8>());
+        let base = self.0.as_ptr();
         for i in 0..N {
             unsafe { base.add(i).write_volatile(value) };
         }
@@ -93,7 +87,7 @@ impl<const N: usize> MjpegBuffer<N> {
     /// Panics if `offset + src.len() > N`.
     pub fn write_at(&mut self, offset: usize, src: &[u8]) {
         assert!(offset.checked_add(src.len()).is_some_and(|end| end <= N));
-        let base = uncached_addr(self.0.get().cast::<u8>());
+        let base = self.0.as_ptr();
         for (i, &b) in src.iter().enumerate() {
             unsafe { base.add(offset + i).write_volatile(b) };
         }
@@ -106,7 +100,7 @@ impl<const N: usize> MjpegBuffer<N> {
     #[inline]
     pub fn read_byte(&self, index: usize) -> u8 {
         assert!(index < N);
-        let base = uncached_addr(self.0.get().cast::<u8>());
+        let base = self.0.as_ptr();
         unsafe { base.add(index).read_volatile() }
     }
 
@@ -116,7 +110,7 @@ impl<const N: usize> MjpegBuffer<N> {
     /// Panics if `offset + dst.len() > N`.
     pub fn read_at(&self, offset: usize, dst: &mut [u8]) {
         assert!(offset.checked_add(dst.len()).is_some_and(|end| end <= N));
-        let base = uncached_addr(self.0.get().cast::<u8>());
+        let base = self.0.as_ptr();
         for (i, slot) in dst.iter_mut().enumerate() {
             *slot = unsafe { base.add(offset + i).read_volatile() };
         }

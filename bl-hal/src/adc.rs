@@ -9,6 +9,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use crate::Peri;
 use crate::interrupt::typelevel::{Binding, GPADC_DMA, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
+use crate::mtime::delay_us;
 use crate::pac;
 use crate::peripherals::GPADC;
 
@@ -140,26 +141,6 @@ impl Handler<GPADC_DMA> for InterruptHandler {
     unsafe fn on_interrupt() {
         pac::GPIP.gpadc_config().modify(|w| w.set_rdy_mask(true));
         WAKER.wake();
-    }
-}
-
-#[inline]
-fn delay_us(us: u64) {
-    #[cfg(feature = "time-driver-mtime")]
-    {
-        let ticks = us
-            .saturating_mul(embassy_time_driver::TICK_HZ / 1_000_000)
-            .max(1);
-        let target = embassy_time_driver::now().saturating_add(ticks);
-        while embassy_time_driver::now() < target {
-            core::hint::spin_loop();
-        }
-    }
-    #[cfg(not(feature = "time-driver-mtime"))]
-    {
-        for _ in 0..us.saturating_mul(40) {
-            core::hint::spin_loop();
-        }
     }
 }
 

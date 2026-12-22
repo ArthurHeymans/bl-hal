@@ -1,6 +1,6 @@
 //! USB 2.0 High-Speed / Full-Speed device driver (`embassy-usb-driver`) for BL616/BL618 USB v2 (FOTG210).
 
-use core::cell::{Cell, UnsafeCell};
+use core::cell::Cell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -15,8 +15,9 @@ use embassy_usb_driver::{
 };
 
 use crate::Peri;
-use crate::dma::{fence_after_dma, fence_before_dma, uncached_addr};
+use crate::dma_mem::{DmaBuf, fence_after_dma, fence_before_dma};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _, USB as UsbIrq};
+use crate::mtime::delay_us;
 use crate::pac;
 use crate::peripherals::USB;
 
@@ -51,40 +52,12 @@ enum Ep0State {
     ResetAbort,
 }
 
-#[repr(align(32))]
-struct AlignedBuf<const N: usize>(UnsafeCell<[u8; N]>);
-unsafe impl<const N: usize> Sync for AlignedBuf<N> {}
-
 /// Static DMA buffers owned by the USB driver so VDMA never accesses caller stack/heap
 /// memory (eliminating cancellation UAF) and accessed through the BL616 uncached OCRAM
 /// alias (`0x2xxx_xxxx`) for D-cache coherence even on default cached `memory.x` layouts.
-static SETUP_BUF: AlignedBuf<8> = AlignedBuf(UnsafeCell::new([0; 8]));
-static EP0_BUF: AlignedBuf<64> = AlignedBuf(UnsafeCell::new([0; 64]));
-static EP_BUFS: [AlignedBuf<512>; NUM_DATA_EPS] = [
-    AlignedBuf(UnsafeCell::new([0; 512])),
-    AlignedBuf(UnsafeCell::new([0; 512])),
-    AlignedBuf(UnsafeCell::new([0; 512])),
-    AlignedBuf(UnsafeCell::new([0; 512])),
-];
-
-/// Copy `src` into an uncached static DMA buffer and return its DMA address.
-#[inline]
-unsafe fn write_uncached_buf<const N: usize>(buf: &AlignedBuf<N>, src: &[u8]) -> u32 {
-    let dst = uncached_addr(buf.0.get().cast::<u8>());
-    for (i, &b) in src.iter().enumerate() {
-        unsafe { dst.add(i).write_volatile(b) };
-    }
-    dst as u32
-}
-
-/// Copy `dst.len()` bytes out of an uncached static DMA buffer.
-#[inline]
-unsafe fn read_uncached_buf<const N: usize>(buf: &AlignedBuf<N>, dst: &mut [u8]) {
-    let src = uncached_addr(buf.0.get().cast::<u8>());
-    for (i, slot) in dst.iter_mut().enumerate() {
-        *slot = unsafe { src.add(i).read_volatile() };
-    }
-}
+static SETUP_BUF: DmaBuf<8> = DmaBuf::new();
+static EP0_BUF: DmaBuf<64> = DmaBuf::new();
+static EP_BUFS: [DmaBuf<512>; NUM_DATA_EPS] = [const { DmaBuf::new() }; NUM_DATA_EPS];
 
 static BUS_WAKER: AtomicWaker = AtomicWaker::new();
 static BUS_EVENTS: AtomicU32 = AtomicU32::new(0);
@@ -92,16 +65,11 @@ static BUS_EVENTS: AtomicU32 = AtomicU32::new(0);
 static EP0_WAKER: AtomicWaker = AtomicWaker::new();
 static EP0_STATE: Mutex<Cell<Ep0State>> = Mutex::new(Cell::new(Ep0State::Idle));
 
-#[allow(clippy::declare_interior_mutable_const)]
-const NEW_WAKER: AtomicWaker = AtomicWaker::new();
-#[allow(clippy::declare_interior_mutable_const)]
-const ZERO_U32: AtomicU32 = AtomicU32::new(0);
-
-static EP_WAKERS: [AtomicWaker; NUM_DATA_EPS] = [NEW_WAKER; NUM_DATA_EPS];
+static EP_WAKERS: [AtomicWaker; NUM_DATA_EPS] = [const { AtomicWaker::new() }; NUM_DATA_EPS];
 static EP_ENABLED: AtomicU32 = AtomicU32::new(0);
 static EP_DONE: AtomicU32 = AtomicU32::new(0);
-static EP_XFER_LEN: [AtomicU32; NUM_DATA_EPS] = [ZERO_U32; NUM_DATA_EPS];
-static EP_ACTUAL_LEN: [AtomicU32; NUM_DATA_EPS] = [ZERO_U32; NUM_DATA_EPS];
+static EP_XFER_LEN: [AtomicU32; NUM_DATA_EPS] = [const { AtomicU32::new(0) }; NUM_DATA_EPS];
+static EP_ACTUAL_LEN: [AtomicU32; NUM_DATA_EPS] = [const { AtomicU32::new(0) }; NUM_DATA_EPS];
 
 static HIGH_SPEED: AtomicBool = AtomicBool::new(false);
 
@@ -111,26 +79,6 @@ pub struct Config {
     /// Enable 480 Mbps High-Speed negotiation (when `false`, forces 12 Mbps Full-Speed
     /// for compatibility with standard 64-byte `embassy-usb` descriptors).
     pub high_speed: bool,
-}
-
-#[inline]
-fn delay_us(us: u64) {
-    #[cfg(feature = "time-driver-mtime")]
-    {
-        let ticks = us
-            .saturating_mul(embassy_time_driver::TICK_HZ / 1_000_000)
-            .max(1);
-        let target = embassy_time_driver::now().saturating_add(ticks);
-        while embassy_time_driver::now() < target {
-            core::hint::spin_loop();
-        }
-    }
-    #[cfg(not(feature = "time-driver-mtime"))]
-    {
-        for _ in 0..us.saturating_mul(40) {
-            core::hint::spin_loop();
-        }
-    }
 }
 
 fn stop_all_vdma(usb: pac::usb::Usb) {
@@ -280,7 +228,7 @@ impl Handler<UsbIrq> for InterruptHandler {
                 critical_section::with(|cs| {
                     EP0_STATE.borrow(cs).set(Ep0State::SetupPending);
                 });
-                let setup_dma = uncached_addr(SETUP_BUF.0.get().cast::<u8>()) as u32;
+                let setup_dma = SETUP_BUF.addr();
                 vdma_start_cxf(setup_dma, 8, false);
                 EP0_WAKER.wake();
             }
@@ -645,7 +593,7 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
 
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
         EP_XFER_LEN[fifo].store(mps as u32, Ordering::Release);
-        let dma_ptr = uncached_addr(EP_BUFS[fifo].0.get().cast::<u8>()) as u32;
+        let dma_ptr = EP_BUFS[fifo].addr();
         let mut guard = FifoVdmaGuard::new(fifo);
         vdma_start_fifo(fifo, dma_ptr, mps as u32, false);
 
@@ -657,7 +605,7 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
             if (EP_DONE.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
                 fence_after_dma();
                 let n = (EP_ACTUAL_LEN[fifo].load(Ordering::Acquire) as usize).min(buf.len());
-                unsafe { read_uncached_buf(&EP_BUFS[fifo], &mut buf[..n]) };
+                EP_BUFS[fifo].read(0, &mut buf[..n]);
                 return Poll::Ready(Ok(n));
             }
             Poll::Pending
@@ -686,7 +634,8 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
         if buf.is_empty() {
             pac::USB.dev_inmps(fifo).modify(|w| w.set_tx0byte(true));
         } else {
-            let dma_ptr = unsafe { write_uncached_buf(&EP_BUFS[fifo], buf) };
+            EP_BUFS[fifo].write(0, buf);
+            let dma_ptr = EP_BUFS[fifo].addr();
             EP_XFER_LEN[fifo].store(buf.len() as u32, Ordering::Release);
             vdma_start_fifo(fifo, dma_ptr, buf.len() as u32, true);
         }
@@ -762,7 +711,7 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
                 match cell.get() {
                     Ep0State::SetupReady => {
                         let mut pkt = [0u8; 8];
-                        unsafe { read_uncached_buf(&SETUP_BUF, &mut pkt) };
+                        SETUP_BUF.read(0, &mut pkt);
                         cell.set(Ep0State::Idle);
                         pac::USB.dev_misg0().modify(|w| *w &= !CX_SETUP_INT);
                         Some(pkt)
@@ -792,7 +741,7 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
         if len == 0 {
             return Ok(0);
         }
-        let dma_ptr = uncached_addr(EP0_BUF.0.get().cast::<u8>()) as u32;
+        let dma_ptr = EP0_BUF.addr();
         let started = critical_section::with(|cs| {
             let cell = EP0_STATE.borrow(cs);
             if cell.get() != Ep0State::Idle {
@@ -816,7 +765,7 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
                         cell.set(Ep0State::Idle);
                         fence_after_dma();
                         let n = (actual as usize).min(len);
-                        unsafe { read_uncached_buf(&EP0_BUF, &mut buf[..n]) };
+                        EP0_BUF.read(0, &mut buf[..n]);
                         Poll::Ready(Ok(n))
                     }
                     Ep0State::DataActive { .. } => Poll::Pending,
@@ -844,7 +793,8 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
                 if cell.get() != Ep0State::Idle {
                     return false;
                 }
-                let dma_ptr = unsafe { write_uncached_buf(&EP0_BUF, &data[..len]) };
+                EP0_BUF.write(0, &data[..len]);
+                let dma_ptr = EP0_BUF.addr();
                 cell.set(Ep0State::DataActive { len: len as u32 });
                 vdma_start_cxf(dma_ptr, len as u32, true);
                 true

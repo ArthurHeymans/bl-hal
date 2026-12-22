@@ -13,8 +13,10 @@ use embassy_sync::waitqueue::AtomicWaker;
 
 #[cfg(feature = "ble-hci")]
 use crate::crypto::{Aes, AesKey};
+use crate::dma_mem::{fence_after_dma, fence_before_dma};
 #[cfg(feature = "embassy")]
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
+use crate::mtime::{delay_us, now_us};
 use crate::pac;
 use crate::peripherals::WB;
 use crate::rf::{self, CalSummary, RfError};
@@ -72,7 +74,7 @@ fn cancel_et_raw(et_idx: u8) {
     let et = (et_idx as usize) * ET_STRIDE;
     let cur = em::read_u16(et);
     em::write_u16(et, (cur & !0x0038) | 0x0018);
-    fence_w_o();
+    fence_before_dma();
     for _ in 0..ET_COUNT {
         let stat = pac::BLE.dm_int_stat1().read();
         if stat & 0x0000_8000 == 0 {
@@ -504,14 +506,14 @@ impl<'d> Ble<'d> {
                 w.set_ble2(true);
             });
         });
-        busy_delay_us(10);
+        delay_us(10);
         critical_section::with(|_| {
             pac::GLB.swrst_cfg0().modify(|w| {
                 w.set_btdm(false);
                 w.set_ble2(false);
             });
         });
-        busy_delay_us(10);
+        delay_us(10);
 
         // 1. Soft-reset RW-DM core (`rwip_driver_init`).
         pac::BLE.dm_cntl().modify(|w| w.set_master_soft_rst(true));
@@ -725,8 +727,8 @@ impl<'d> Ble<'d> {
         let et_idx = self.start_adv_nonconn(addr_type, adv_data, channels)?;
         let mut tx_irqs = 0u16;
         let mut rx_irqs = 0u16;
-        let start = mtime_us();
-        while mtime_us().wrapping_sub(start) < 25_000 {
+        let start = now_us();
+        while now_us().wrapping_sub(start) < 25_000 {
             if let Some(fifo) = self.poll_fifo_event() {
                 if fifo.tx_int() && fifo.curr_et_idx() == et_idx {
                     tx_irqs = tx_irqs.saturating_add(1);
@@ -897,8 +899,8 @@ impl<'d> Ble<'d> {
     ) -> Result<Option<ConnectRequest>, BleError> {
         let et_idx = self.start_adv_connectable(addr_type, adv_data, scan_rsp_data, channels)?;
         let mut connect_req: Option<ConnectRequest> = None;
-        let start = mtime_us();
-        while mtime_us().wrapping_sub(start) < 25_000 {
+        let start = now_us();
+        while now_us().wrapping_sub(start) < 25_000 {
             self.drain_adv_rx_for_connect(&mut connect_req);
             if connect_req.is_some() {
                 self.cancel_et(et_idx);
@@ -1052,7 +1054,7 @@ impl<'d> Ble<'d> {
             completed_acl_tx: 0,
             first_event: true,
             missed_events: 0,
-            last_rx_us: mtime_us(),
+            last_rx_us: now_us(),
             pending_terminate: None,
             terminate_slot: None,
             terminate_attempts: 0,
@@ -1098,8 +1100,8 @@ impl<'d> Ble<'d> {
             if rxcntl & 0x8000 == 0 {
                 break;
             }
-            fence_i_r();
-            fence_w_o();
+            fence_after_dma();
+            fence_before_dma();
             em::write_u16(desc, rxcntl & 0x7FFF);
             self.rx_idx = ((self.rx_idx as usize + 1) % EM_RXDESC_COUNT) as u8;
         }
@@ -1112,7 +1114,7 @@ impl<'d> Ble<'d> {
             if rxcntl & 0x8000 == 0 {
                 break;
             }
-            fence_i_r();
+            fence_after_dma();
             let rxstat = em::read_u16(desc + 0x02);
             let rxphadv = em::read_u16(desc + 0x04);
             let clk0 = em::read_u16(desc + 0x08);
@@ -1134,7 +1136,7 @@ impl<'d> Ble<'d> {
                 }
             }
 
-            fence_w_o();
+            fence_before_dma();
             em::write_u16(desc, rxcntl & 0x7FFF);
             self.rx_idx = ((self.rx_idx as usize + 1) % EM_RXDESC_COUNT) as u8;
         }
@@ -1241,9 +1243,9 @@ impl<'d> Ble<'d> {
         let mut skipped = false;
         let mut completed = false;
         let timeout_us = u64::from(window_us) + 50_000;
-        let start = mtime_us();
+        let start = now_us();
 
-        while mtime_us().wrapping_sub(start) < timeout_us {
+        while now_us().wrapping_sub(start) < timeout_us {
             self.drain_rx_ring(&mut packets_ok, &mut packets_err, &mut on_report);
             if let Some(fifo) = self.poll_fifo_event() {
                 if fifo.rx_int() {
@@ -1343,7 +1345,7 @@ impl<'d> Ble<'d> {
         // EXTAB0: status=0 (READY), sch_mode=2 (BLE), prio1d=1.
         em::write_u16(et, (1u16 << 11) | 0x0002);
 
-        fence_w_o();
+        fence_before_dma();
         pac::BLE.dm_act_sch_cntl().write(|w| {
             w.set_entry_idx(et_idx);
             w.set_start_act(true);
@@ -1386,7 +1388,7 @@ impl<'d> Ble<'d> {
             if rxcntl & 0x8000 == 0 {
                 break;
             }
-            fence_i_r();
+            fence_after_dma();
             let rxstat = em::read_u16(desc + 0x02);
             let rxphadv = em::read_u16(desc + 0x04);
             let rxchass = em::read_u16(desc + 0x06);
@@ -1410,7 +1412,7 @@ impl<'d> Ble<'d> {
             }
 
             // Clear RXDONE (bit 15) to return descriptor to hardware.
-            fence_w_o();
+            fence_before_dma();
             em::write_u16(desc, rxcntl & 0x7FFF);
             self.rx_idx = ((self.rx_idx as usize + 1) % EM_RXDESC_COUNT) as u8;
         }
@@ -1637,7 +1639,7 @@ impl<S> BleConnection<'_, '_, S> {
         }
         let slot = self.tx_wr_idx;
         let desc = EM_CON_TXDESC_BASE + slot * 0x10;
-        fence_i_r();
+        fence_after_dma();
         let txcntl = em::read_u16(desc);
         if txcntl & 0x8000 == 0 {
             return Err(BleError::TxQueueFull);
@@ -1653,7 +1655,7 @@ impl<S> BleConnection<'_, '_, S> {
         let txphce = ((payload.len() as u16) << 8) | u16::from(llid & 0x03);
         em::write_u16(desc + 0x02, txphce);
         em::write_u16(desc + 0x04, if payload.is_empty() { 0 } else { buf_off });
-        fence_w_o();
+        fence_before_dma();
         // Clear TXDONE (bit 15) to hand descriptor to RW-BLE hardware.
         em::write_u16(desc, txcntl & 0x7FFF);
         self.acl_tx_pending[slot] = is_acl;
@@ -1685,7 +1687,7 @@ impl<S> BleConnection<'_, '_, S> {
             self.terminate_attempts = self.terminate_attempts.saturating_add(1);
             let desc = EM_CON_TXDESC_BASE + slot * 0x10;
             if (em::read_u16(desc) & 0x8000 != 0) || self.terminate_attempts >= 3 {
-                fence_i_r();
+                fence_after_dma();
                 self.terminated = true;
             }
         }
@@ -1817,7 +1819,7 @@ impl BleConnection<'_, '_, Plain> {
         if self.terminated {
             return Err(BleError::Disconnected);
         }
-        if mtime_us().wrapping_sub(self.last_rx_us) > self.timeout_us {
+        if now_us().wrapping_sub(self.last_rx_us) > self.timeout_us {
             self.terminated = true;
             return Err(BleError::Disconnected);
         }
@@ -1864,10 +1866,10 @@ impl BleConnection<'_, '_, Plain> {
         let mut rx_errors = 0u16;
         let mut synced = false;
         let mut completed = false;
-        let start = mtime_us();
+        let start = now_us();
         let timeout = u64::from(bw_us) + 25_000;
 
-        while mtime_us().wrapping_sub(start) < timeout {
+        while now_us().wrapping_sub(start) < timeout {
             self.drain_con_rx(&mut rx_packets, &mut rx_errors, &mut synced, &mut on_acl_rx);
             if let Some(fifo) = self.ble.poll_fifo_event() {
                 if fifo.rx_int() {
@@ -1891,7 +1893,7 @@ impl BleConnection<'_, '_, Plain> {
         if synced {
             self.first_event = false;
             self.missed_events = 0;
-            self.last_rx_us = mtime_us();
+            self.last_rx_us = now_us();
         } else {
             self.missed_events = self.missed_events.saturating_add(1);
         }
@@ -1960,7 +1962,7 @@ impl BleConnection<'_, '_, Plain> {
             if rxcntl & 0x8000 == 0 {
                 break;
             }
-            fence_i_r();
+            fence_after_dma();
             let rxstat = em::read_u16(desc + 0x02);
             let rxphce = em::read_u16(desc + 0x04);
             let clk0 = em::read_u16(desc + 0x08);
@@ -1996,7 +1998,7 @@ impl BleConnection<'_, '_, Plain> {
                 *rx_errors = rx_errors.saturating_add(1);
             }
 
-            fence_w_o();
+            fence_before_dma();
             em::write_u16(desc, rxcntl & 0x7FFF);
             self.ble.rx_idx = ((self.ble.rx_idx as usize + 1) % EM_RXDESC_COUNT) as u8;
         }
@@ -2030,7 +2032,7 @@ impl BleConnection<'_, '_, Secured> {
             }
             // Check TX ring space before advancing `tx_pkt_cnt`.
             let desc = EM_CON_TXDESC_BASE + self.tx_wr_idx * 0x10;
-            fence_i_r();
+            fence_after_dma();
             if em::read_u16(desc) & 0x8000 == 0 {
                 return Err(BleError::TxQueueFull);
             }
@@ -2260,7 +2262,7 @@ impl BleConnection<'_, '_, Secured> {
             if *pending {
                 let desc = EM_CON_TXDESC_BASE + slot * 0x10;
                 if em::read_u16(desc) & 0x8000 != 0 {
-                    fence_i_r();
+                    fence_after_dma();
                     *pending = false;
                     completed = completed.saturating_add(1);
                 }
@@ -2303,7 +2305,7 @@ impl BleConnection<'_, '_, Secured> {
         if self.terminated {
             return Err(BleError::Disconnected);
         }
-        if mtime_us().wrapping_sub(self.last_rx_us) > self.timeout_us {
+        if now_us().wrapping_sub(self.last_rx_us) > self.timeout_us {
             self.terminated = true;
             return Err(BleError::Disconnected);
         }
@@ -2407,7 +2409,7 @@ impl BleConnection<'_, '_, Secured> {
         if synced {
             self.first_event = false;
             self.missed_events = 0;
-            self.last_rx_us = mtime_us();
+            self.last_rx_us = now_us();
         } else {
             self.missed_events = self.missed_events.saturating_add(1);
         }
@@ -2443,7 +2445,7 @@ impl BleConnection<'_, '_, Secured> {
             if rxcntl & 0x8000 == 0 {
                 break;
             }
-            fence_i_r();
+            fence_after_dma();
             let rxstat = em::read_u16(desc + 0x02);
             let rxphce = em::read_u16(desc + 0x04);
             let clk0 = em::read_u16(desc + 0x08);
@@ -2475,7 +2477,7 @@ impl BleConnection<'_, '_, Secured> {
                 *rx_errors = rx_errors.saturating_add(1);
             }
 
-            fence_w_o();
+            fence_before_dma();
             em::write_u16(desc, rxcntl & 0x7FFF);
             self.ble.rx_idx = ((self.ble.rx_idx as usize + 1) % EM_RXDESC_COUNT) as u8;
         }
@@ -2987,56 +2989,6 @@ fn poll_until(mut cond: impl FnMut() -> bool, max_spins: u32) -> Result<(), BleE
     }
     Err(BleError::ResetTimeout)
 }
-
-/// Order prior EM descriptor/payload writes before MMIO doorbell / ownership handoff (`fence w, o`).
-#[inline]
-fn fence_w_o() {
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "riscv32"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-}
-
-/// Order hardware DMA/EM status reads before reading the descriptor payload (`fence i, r`).
-#[inline]
-fn fence_i_r() {
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence i, r", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "riscv32"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-}
-
-#[cfg(target_arch = "riscv32")]
-fn mtime_us() -> u64 {
-    loop {
-        let hi1 = unsafe { core::ptr::read_volatile(0xE000_BFFC as *const u32) };
-        let lo = unsafe { core::ptr::read_volatile(0xE000_BFF8 as *const u32) };
-        let hi2 = unsafe { core::ptr::read_volatile(0xE000_BFFC as *const u32) };
-        if hi1 == hi2 {
-            return ((hi1 as u64) << 32) | (lo as u64);
-        }
-    }
-}
-
-#[cfg(not(target_arch = "riscv32"))]
-fn mtime_us() -> u64 {
-    0
-}
-
-#[cfg(target_arch = "riscv32")]
-fn busy_delay_us(us: u64) {
-    let start = mtime_us();
-    while mtime_us().wrapping_sub(start) < us {
-        core::hint::spin_loop();
-    }
-}
-
-#[cfg(not(target_arch = "riscv32"))]
-fn busy_delay_us(_us: u64) {}
 
 /// Volatile Exchange Memory (`0x2801_0000`, 32 KiB) accessors with bounds checks.
 mod em {
