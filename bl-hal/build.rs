@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use bl_metadata::{
     ALL_CHIPS, ALL_FAMILIES, ALL_PERIPHERAL_NAMES, ALL_PERIPHERAL_VERSIONS, METADATA,
 };
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 /// riscv-rt enables the FPU when the target or `-C target-feature` has F/D, but
@@ -84,11 +84,7 @@ ASSERT(__ewram_bss <= ORIGIN(WRAM) + 96K, \".wram_bss exceeds the 96 KiB boot-ti
     println!("cargo:rustc-link-search={}", out_dir.display());
 }
 
-fn main() {
-    reject_fpu_targets();
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    emit_memory_x(&out_dir);
-
+fn check_chip_feature() {
     let chip_features: Vec<String> = env::vars()
         .filter_map(|(k, _)| {
             k.strip_prefix("CARGO_FEATURE_BL")
@@ -102,7 +98,10 @@ fn main() {
         [_single] => {}
         multiple => panic!("bl-hal: multiple chip features enabled: {multiple:?}"),
     }
+}
 
+/// Declare every cfg the metadata can produce, and set the ones of this chip.
+fn emit_cfgs() {
     // Declare complete cfg vocabulary so rustc check-cfg stays clean.
     let mut declared = BTreeSet::new();
     for chip in ALL_CHIPS {
@@ -133,7 +132,9 @@ fn main() {
         println!("cargo:rustc-cfg={}_{}", p.kind, p.version);
         println!("cargo:rustc-cfg=peri_{}", p.name.to_ascii_lowercase());
     }
+}
 
+fn singletons() -> Vec<Ident> {
     // Build singleton list: user-facing peripherals + DMA channels + bonded GPIO pins + UART mux slots.
     // System control blocks (GLB, HBN, MCU_MISC) are owned internally by the HAL.
     let mut singletons: Vec<String> = Vec::new();
@@ -160,121 +161,87 @@ fn main() {
     singletons.push("RTC".to_string());
     singletons.push("WB".to_string());
 
-    let singleton_idents: Vec<_> = singletons.iter().map(|s| format_ident!("{s}")).collect();
+    singletons.iter().map(|s| format_ident!("{s}")).collect()
+}
+
+/// The traits that mark a pad as able to carry `signal`, each with the body of its impl.
+fn pin_traits(peripheral: &str, signal: &str) -> Vec<(TokenStream, TokenStream)> {
+    let open = |module: &str, name: &str| {
+        let (module, name) = (format_ident!("{module}"), format_ident!("{name}"));
+        vec![(quote! { crate::#module::#name }, quote! {})]
+    };
+    let sealed = |module: &str, name: &str| {
+        let mut traits = open(module, &format!("Sealed{name}"));
+        traits.extend(open(module, name));
+        traits
+    };
+    let channel = || -> u8 {
+        signal
+            .strip_prefix("CH")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{peripheral} {signal}: not a channel"))
+    };
+    match (peripheral, signal) {
+        ("I2C", "SCL") => open("i2c", "SclPin"),
+        ("I2C", "SDA") => open("i2c", "SdaPin"),
+        ("SPI", "SCLK") => open("spi", "SckPin"),
+        ("SPI", "MISO") => open("spi", "MisoPin"),
+        ("SPI", "MOSI") => open("spi", "MosiPin"),
+        ("IRRX", "IN") => sealed("ir", "IrRxPin"),
+        ("I2S", "BCLK") => sealed("i2s", "I2sBclkPin"),
+        ("I2S", "FS") => sealed("i2s", "I2sFsPin"),
+        ("I2S", "DI") => sealed("i2s", "I2sDiPin"),
+        ("I2S", "DO") => sealed("i2s", "I2sDoPin"),
+        ("DBI", "SCL") => sealed("dbi", "DbiSclPin"),
+        ("DBI", "CS") => sealed("dbi", "DbiCsPin"),
+        ("DBI", "SDA") => sealed("dbi", "DbiSdaPin"),
+        ("DBI", "DC") => sealed("dbi", "DbiDcPin"),
+        ("PDM", "CLK") => sealed("auadc", "PdmClkPin"),
+        ("PDM", "DATA") => sealed("auadc", "PdmDataPin"),
+        ("PWM", _) => {
+            let ch = channel();
+            sealed("pwm", "PwmPin")
+                .into_iter()
+                .map(|(name, body)| (quote! { #name<#ch> }, body))
+                .collect()
+        }
+        ("AUADC", _) => {
+            let ch = channel();
+            let mut traits = sealed("auadc", "AnalogPin");
+            traits[0].1 = quote! { const CHANNEL: u8 = #ch; };
+            traits
+        }
+        _ => panic!("bl-hal has no trait for pin function {peripheral} {signal}"),
+    }
+}
+
+fn pin_function_impls() -> TokenStream {
+    METADATA
+        .pin_functions
+        .iter()
+        .flat_map(|f| {
+            let traits = pin_traits(f.peripheral, f.signal);
+            f.pins.iter().flat_map(move |pin| {
+                let pin = format_ident!("P{pin}");
+                traits
+                    .iter()
+                    .map(|(name, body)| quote! { impl #name for peripherals::#pin { #body } })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}
+
+/// Every bonded pad, and the UART signal mux slot it is wired to.
+fn pin_impls() -> TokenStream {
     let mux_count = METADATA.core.uart_mux_count;
-    let pin_impls: TokenStream = METADATA
+    METADATA
         .core
         .pins
         .iter()
         .map(|&pin| {
             let ident = format_ident!("P{pin}");
             let mux_ident = format_ident!("UART_MUX{}", pin % mux_count);
-            let i2c_trait = if pin % 2 == 0 {
-                quote! { impl crate::i2c::SclPin for peripherals::#ident {} }
-            } else {
-                quote! { impl crate::i2c::SdaPin for peripherals::#ident {} }
-            };
-            // BL616/BL618 SPI0 modulo mapping (verified on BL618 silicon):
-            // 1 = SCLK, 2 = MISO, 3 = MOSI
-            let spi_trait = match pin % 4 {
-                1 => quote! { impl crate::spi::SckPin for peripherals::#ident {} },
-                2 => quote! { impl crate::spi::MisoPin for peripherals::#ident {} },
-                3 => quote! { impl crate::spi::MosiPin for peripherals::#ident {} },
-                _ => TokenStream::new(),
-            };
-            let pwm_ch = pin % 4;
-            let pwm_trait = quote! {
-                impl crate::pwm::SealedPwmPin<#pwm_ch> for peripherals::#ident {}
-                impl crate::pwm::PwmPin<#pwm_ch> for peripherals::#ident {}
-            };
-            let ir_rx_trait = if (9..=23).contains(&pin) {
-                quote! {
-                    impl crate::ir::SealedIrRxPin for peripherals::#ident {}
-                    impl crate::ir::IrRxPin for peripherals::#ident {}
-                }
-            } else {
-                TokenStream::new()
-            };
-            // BL616/BL618 I2S modulo-4 mapping (BL618 datasheet Table 3.1):
-            // 0=BCLK, 1=FS, 2=DI, 3=DO
-            let i2s_trait = match pin % 4 {
-                0 => quote! {
-                    impl crate::i2s::SealedI2sBclkPin for peripherals::#ident {}
-                    impl crate::i2s::I2sBclkPin for peripherals::#ident {}
-                },
-                1 => quote! {
-                    impl crate::i2s::SealedI2sFsPin for peripherals::#ident {}
-                    impl crate::i2s::I2sFsPin for peripherals::#ident {}
-                },
-                2 => quote! {
-                    impl crate::i2s::SealedI2sDiPin for peripherals::#ident {}
-                    impl crate::i2s::I2sDiPin for peripherals::#ident {}
-                },
-                _ => quote! {
-                    impl crate::i2s::SealedI2sDoPin for peripherals::#ident {}
-                    impl crate::i2s::I2sDoPin for peripherals::#ident {}
-                },
-            };
-            // BL616/BL618 DBI-C mapping (P4..=P15, BL618 datasheet Table 3.1):
-            // 0=SCL, 1=CS, 2=SDA, 3=DC
-            let dbi_trait = if (4..=15).contains(&pin) {
-                match pin % 4 {
-                    0 => quote! {
-                        impl crate::dbi::SealedDbiSclPin for peripherals::#ident {}
-                        impl crate::dbi::DbiSclPin for peripherals::#ident {}
-                    },
-                    1 => quote! {
-                        impl crate::dbi::SealedDbiCsPin for peripherals::#ident {}
-                        impl crate::dbi::DbiCsPin for peripherals::#ident {}
-                    },
-                    2 => quote! {
-                        impl crate::dbi::SealedDbiSdaPin for peripherals::#ident {}
-                        impl crate::dbi::DbiSdaPin for peripherals::#ident {}
-                    },
-                    _ => quote! {
-                        impl crate::dbi::SealedDbiDcPin for peripherals::#ident {}
-                        impl crate::dbi::DbiDcPin for peripherals::#ident {}
-                    },
-                }
-            } else {
-                TokenStream::new()
-            };
-            // BL616/BL618 PDM (GpioFunc::PDM = 4, BL618 datasheet Table 3.1):
-            // PDM_CLK_O on P20/P26, PDM_0_IN on P21/P25.
-            let pdm_trait = match pin {
-                20 | 26 => quote! {
-                    impl crate::auadc::SealedPdmClkPin for peripherals::#ident {}
-                    impl crate::auadc::PdmClkPin for peripherals::#ident {}
-                },
-                21 | 25 => quote! {
-                    impl crate::auadc::SealedPdmDataPin for peripherals::#ident {}
-                    impl crate::auadc::PdmDataPin for peripherals::#ident {}
-                },
-                _ => TokenStream::new(),
-            };
-            // BL616/BL618 AUADC analog channels (ref: bouffalo_sdk board_gpio.c & BL618 docs):
-            // CH0=P20, CH4=P27, CH7=P30.
-            let auadc_analog_trait = match pin {
-                20 => quote! {
-                    impl crate::auadc::SealedAnalogPin for peripherals::#ident {
-                        const CHANNEL: u8 = 0;
-                    }
-                    impl crate::auadc::AnalogPin for peripherals::#ident {}
-                },
-                27 => quote! {
-                    impl crate::auadc::SealedAnalogPin for peripherals::#ident {
-                        const CHANNEL: u8 = 4;
-                    }
-                    impl crate::auadc::AnalogPin for peripherals::#ident {}
-                },
-                30 => quote! {
-                    impl crate::auadc::SealedAnalogPin for peripherals::#ident {
-                        const CHANNEL: u8 = 7;
-                    }
-                    impl crate::auadc::AnalogPin for peripherals::#ident {}
-                },
-                _ => TokenStream::new(),
-            };
             quote! {
                 impl crate::gpio::SealedPin for peripherals::#ident {
                     fn pin(&self) -> u8 {
@@ -284,19 +251,13 @@ fn main() {
                 impl crate::gpio::Pin for peripherals::#ident {
                     type UartMux = peripherals::#mux_ident;
                 }
-                #i2c_trait
-                #spi_trait
-                #pwm_trait
-                #ir_rx_trait
-                #i2s_trait
-                #dbi_trait
-                #pdm_trait
-                #auadc_analog_trait
             }
         })
-        .collect();
+        .collect()
+}
 
-    let mux_impls: TokenStream = (0..mux_count)
+fn mux_impls() -> TokenStream {
+    (0..METADATA.core.uart_mux_count)
         .map(|slot| {
             let ident = format_ident!("UART_MUX{slot}");
             quote! {
@@ -308,9 +269,11 @@ fn main() {
                 impl crate::gpio::UartMuxSlot for peripherals::#ident {}
             }
         })
-        .collect();
+        .collect()
+}
 
-    // Generate UART / SPI / I2C Instance impls directly from metadata.
+/// Generate UART / SPI / I2C / PWM / DMA `Instance` impls directly from metadata.
+fn peripheral_impls() -> TokenStream {
     let mut peri_impls = TokenStream::new();
     for p in METADATA.peripherals {
         if p.kind == "uart" {
@@ -450,6 +413,21 @@ fn main() {
             }
         }
     }
+    peri_impls
+}
+
+fn main() {
+    reject_fpu_targets();
+    check_chip_feature();
+    emit_cfgs();
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    emit_memory_x(&out_dir);
+
+    let singletons = singletons();
+    let pin_impls = pin_impls();
+    let pin_function_impls = pin_function_impls();
+    let mux_impls = mux_impls();
+    let peri_impls = peripheral_impls();
 
     // Generate static CLIC IRQ dispatch table + weak defaults in .rodata.
     let irqs: Vec<_> = METADATA
@@ -491,10 +469,11 @@ fn main() {
         #[cfg(target_arch = "riscv32")]
         pub(crate) const MAX_IRQ: usize = #max_irq_num;
 
-        crate::peripherals_definition!(#(#singleton_idents),*);
-        crate::peripherals_struct!(#(#singleton_idents),*);
+        crate::peripherals_definition!(#(#singletons),*);
+        crate::peripherals_struct!(#(#singletons),*);
 
         #pin_impls
+        #pin_function_impls
         #mux_impls
         #peri_impls
 
