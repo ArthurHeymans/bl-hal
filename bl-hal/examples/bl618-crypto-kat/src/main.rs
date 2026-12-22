@@ -85,7 +85,8 @@ async fn kat_task(p: bl_hal::Peripherals) {
 
     // 1. SHA-1
     {
-        let msg = b"The quick brown fox jumps over the lazy dog -- BL616 SEC_ENG KAT 0123456789abcdef";
+        let msg =
+            b"The quick brown fox jumps over the lazy dog -- BL616 SEC_ENG KAT 0123456789abcdef";
         let t0 = Instant::now();
         let hw = crypto::with_sha(|s| s.digest_sha1(msg)).unwrap();
         let hw_us = t0.elapsed().as_micros();
@@ -126,7 +127,12 @@ async fn kat_task(p: bl_hal::Peripherals) {
         m2.update(&data);
         let sw2: [u8; 32] = m2.finalize().into_bytes().into();
         let sw_us = t1.elapsed().as_micros();
-        report!("HMAC-SHA1 + HMAC-SHA256", hw1 == sw1 && hw2 == sw2, hw_us, sw_us);
+        report!(
+            "HMAC-SHA1 + HMAC-SHA256",
+            hw1 == sw1 && hw2 == sw2,
+            hw_us,
+            sw_us
+        );
     }
 
     // 4. PBKDF2-HMAC-SHA1 (4096 rounds, WPA2-PSK PMK)
@@ -191,7 +197,10 @@ async fn kat_task(p: bl_hal::Peripherals) {
 
     // 7. AES-128-CMAC
     {
-        let key = [0x2bu8, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c];
+        let key = [
+            0x2bu8, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
         let msg = [0x6bu8; 40];
         let t0 = Instant::now();
         let hw = crypto::with_aes(|a| a.cmac_128(&key, &msg)).unwrap();
@@ -216,21 +225,28 @@ async fn kat_task(p: bl_hal::Peripherals) {
         let mut hw8 = orig;
         let tag8 = crypto::with_aes(|a| a.ccm_encrypt_128(&key, &nonce, aad, &mut hw8)).unwrap();
         let mut hw4 = orig;
-        let tag4 = crypto::with_aes(|a| a.ccm_encrypt_128_tag4(&key, &nonce, aad, &mut hw4)).unwrap();
+        let tag4 =
+            crypto::with_aes(|a| a.ccm_encrypt_128_tag4(&key, &nonce, aad, &mut hw4)).unwrap();
         let hw_us = t0.elapsed().as_micros();
 
         let t1 = Instant::now();
         let c8 = Ccm::<Aes128, U8, U13>::new(&key.into());
         let mut sw8 = orig;
-        let sw_tag8 = c8.encrypt_in_place_detached(&nonce.into(), aad, &mut sw8).unwrap();
+        let sw_tag8 = c8
+            .encrypt_in_place_detached(&nonce.into(), aad, &mut sw8)
+            .unwrap();
         let c4 = Ccm::<Aes128, U4, U13>::new(&key.into());
         let mut sw4 = orig;
-        let sw_tag4 = c4.encrypt_in_place_detached(&nonce.into(), aad, &mut sw4).unwrap();
+        let sw_tag4 = c4
+            .encrypt_in_place_detached(&nonce.into(), aad, &mut sw4)
+            .unwrap();
         let sw_us = t1.elapsed().as_micros();
 
-        let dec_ok = crypto::with_aes(|a| a.ccm_decrypt_128(&key, &nonce, aad, &mut hw8, &tag8)).unwrap()
+        let dec_ok = crypto::with_aes(|a| a.ccm_decrypt_128(&key, &nonce, aad, &mut hw8, &tag8))
+            .unwrap()
             && hw8 == orig
-            && crypto::with_aes(|a| a.ccm_decrypt_128_tag4(&key, &nonce, aad, &mut hw4, &tag4)).unwrap()
+            && crypto::with_aes(|a| a.ccm_decrypt_128_tag4(&key, &nonce, aad, &mut hw4, &tag4))
+                .unwrap()
             && hw4 == orig;
         report!(
             "AES-128-CCM (M=8 & M=4)",
@@ -250,9 +266,13 @@ async fn kat_task(p: bl_hal::Peripherals) {
 
         let t0 = Instant::now();
         let mut hw128 = orig;
-        let tag128 = crypto::with_aes(|a| a.encrypt_gcm(AesKey::Aes128(&k128), &nonce, aad, &mut hw128)).unwrap();
+        let tag128 =
+            crypto::with_aes(|a| a.encrypt_gcm(AesKey::Aes128(&k128), &nonce, aad, &mut hw128))
+                .unwrap();
         let mut hw256 = orig;
-        let tag256 = crypto::with_aes(|a| a.encrypt_gcm(AesKey::Aes256(&k256), &nonce, aad, &mut hw256)).unwrap();
+        let tag256 =
+            crypto::with_aes(|a| a.encrypt_gcm(AesKey::Aes256(&k256), &nonce, aad, &mut hw256))
+                .unwrap();
         let hw_us = t0.elapsed().as_micros();
 
         let t1 = Instant::now();
@@ -270,14 +290,26 @@ async fn kat_task(p: bl_hal::Peripherals) {
         let mut bad_tag = tag128;
         bad_tag[0] ^= 0x01;
         let mut tamper_buf = hw128;
-        let tamper_rejected =
-            !crypto::with_aes(|a| a.decrypt_gcm(AesKey::Aes128(&k128), &nonce, aad, &mut tamper_buf, &bad_tag)).unwrap();
-        let dec128_ok =
-            crypto::with_aes(|a| a.decrypt_gcm(AesKey::Aes128(&k128), &nonce, aad, &mut hw128, &tag128)).unwrap()
-                && hw128 == orig;
-        let dec256_ok =
-            crypto::with_aes(|a| a.decrypt_gcm(AesKey::Aes256(&k256), &nonce, aad, &mut hw256, &tag256)).unwrap()
-                && hw256 == orig;
+        let tamper_rejected = !crypto::with_aes(|a| {
+            a.decrypt_gcm(
+                AesKey::Aes128(&k128),
+                &nonce,
+                aad,
+                &mut tamper_buf,
+                &bad_tag,
+            )
+        })
+        .unwrap();
+        let dec128_ok = crypto::with_aes(|a| {
+            a.decrypt_gcm(AesKey::Aes128(&k128), &nonce, aad, &mut hw128, &tag128)
+        })
+        .unwrap()
+            && hw128 == orig;
+        let dec256_ok = crypto::with_aes(|a| {
+            a.decrypt_gcm(AesKey::Aes256(&k256), &nonce, aad, &mut hw256, &tag256)
+        })
+        .unwrap()
+            && hw256 == orig;
 
         report!(
             "AES-128/256-GCM (300 B)",
@@ -295,12 +327,14 @@ async fn kat_task(p: bl_hal::Peripherals) {
     // 10. P-256 Public Key + ECDH (SE_PKA_0 vs p256)
     {
         let sk_a: [u8; 32] = [
-            0x3F, 0x49, 0xF6, 0xD4, 0xA3, 0xC5, 0x5F, 0x38, 0x74, 0xC9, 0xB3, 0xE3, 0xD2, 0x10, 0x3F, 0x50,
-            0x4A, 0xFF, 0x60, 0x7B, 0xEB, 0x40, 0xB7, 0x99, 0x58, 0x99, 0xB8, 0xA6, 0xCD, 0x3C, 0x1A, 0xBD,
+            0x3F, 0x49, 0xF6, 0xD4, 0xA3, 0xC5, 0x5F, 0x38, 0x74, 0xC9, 0xB3, 0xE3, 0xD2, 0x10,
+            0x3F, 0x50, 0x4A, 0xFF, 0x60, 0x7B, 0xEB, 0x40, 0xB7, 0x99, 0x58, 0x99, 0xB8, 0xA6,
+            0xCD, 0x3C, 0x1A, 0xBD,
         ];
         let sk_b: [u8; 32] = [
-            0x55, 0x18, 0x8B, 0x3D, 0x32, 0xF6, 0xBB, 0x9A, 0x90, 0x0A, 0xFC, 0xFB, 0xEE, 0xD4, 0xE7, 0x2A,
-            0x59, 0xCB, 0x9A, 0xC2, 0xF1, 0x9D, 0x7C, 0xFB, 0x6B, 0x4F, 0xDD, 0x49, 0xF4, 0x7F, 0xC5, 0xFD,
+            0x55, 0x18, 0x8B, 0x3D, 0x32, 0xF6, 0xBB, 0x9A, 0x90, 0x0A, 0xFC, 0xFB, 0xEE, 0xD4,
+            0xE7, 0x2A, 0x59, 0xCB, 0x9A, 0xC2, 0xF1, 0x9D, 0x7C, 0xFB, 0x6B, 0x4F, 0xDD, 0x49,
+            0xF4, 0x7F, 0xC5, 0xFD,
         ];
 
         let t0 = Instant::now();
@@ -339,7 +373,8 @@ async fn kat_task(p: bl_hal::Peripherals) {
         let qy: [u8; 32] = vk_pt.y().unwrap().as_slice().try_into().unwrap();
 
         let t0 = Instant::now();
-        let hw_valid = crypto::with_pka(|p| p.p256_ecdsa_verify(&qx, &qy, &digest, &r, &s)).unwrap();
+        let hw_valid =
+            crypto::with_pka(|p| p.p256_ecdsa_verify(&qx, &qy, &digest, &r, &s)).unwrap();
         let hw_us = t0.elapsed().as_micros();
 
         let mut bad_digest = digest;
@@ -368,13 +403,17 @@ async fn kat_task(p: bl_hal::Peripherals) {
         let t0 = Instant::now();
         let mut hw_c = WifiCrypto::Shared;
         let hw_pt = derive_pt_h2e(b"bl616-wpa3-h2e", b"CoexNet", b"", &mut hw_c).unwrap();
-        let hw_sta = SaeSession::from_pt(&hw_pt, &sta_mac, &ap_mac, [0x13; 32], [0x29; 32], &mut hw_c).unwrap();
+        let hw_sta =
+            SaeSession::from_pt(&hw_pt, &sta_mac, &ap_mac, [0x13; 32], [0x29; 32], &mut hw_c)
+                .unwrap();
         let hw_us = t0.elapsed().as_micros();
 
         let t1 = Instant::now();
         let mut sw_c = SoftCrypto;
         let sw_pt = derive_pt_h2e(b"bl616-wpa3-h2e", b"CoexNet", b"", &mut sw_c).unwrap();
-        let sw_sta = SaeSession::from_pt(&sw_pt, &sta_mac, &ap_mac, [0x13; 32], [0x29; 32], &mut sw_c).unwrap();
+        let sw_sta =
+            SaeSession::from_pt(&sw_pt, &sta_mac, &ap_mac, [0x13; 32], [0x29; 32], &mut sw_c)
+                .unwrap();
         let sw_us = t1.elapsed().as_micros();
 
         report!(

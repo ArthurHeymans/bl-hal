@@ -166,7 +166,11 @@ impl<L: EmLayout> Wb<L, state::Cold> {
 }
 
 /// Owned handles returned by [`Wb::into_wifi_m154_async`].
-pub type WifiM154Split<L> = (Wifi<'static>, m154::Radio<'static, Async>, WifiM154Reunion<L>);
+pub type WifiM154Split<L> = (
+    Wifi<'static>,
+    m154::Radio<'static, Async>,
+    WifiM154Reunion<L>,
+);
 
 impl<L: EmLayout> Wb<L, state::Ready> {
     /// Calibration summary from the most recent RF bring-up.
@@ -312,7 +316,10 @@ pub struct M154Reunion<L: EmLayout> {
 
 impl<L: EmLayout> M154Reunion<L> {
     /// Drop `radio` and recover the idle [`Wb`] wireless domain.
-    pub fn rejoin<M: crate::mode::Mode>(self, radio: m154::Radio<'static, M>) -> Wb<L, state::Ready> {
+    pub fn rejoin<M: crate::mode::Mode>(
+        self,
+        radio: m154::Radio<'static, M>,
+    ) -> Wb<L, state::Ready> {
         drop(radio);
         self.wb
     }

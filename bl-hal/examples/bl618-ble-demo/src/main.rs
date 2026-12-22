@@ -3,8 +3,8 @@
 
 use core::fmt::Write as _;
 
-use bl_hal::ble::{AddrType, AdvChannels, AdvPacket, BdAddr, LLID_START};
 use bl_hal::bind_interrupts;
+use bl_hal::ble::{AddrType, AdvChannels, AdvPacket, BdAddr, LLID_START};
 use bl_hal::efuse;
 use bl_hal::peripherals;
 use bl_hal::uart::{self, Config as UartConfig, Uart};
@@ -196,13 +196,15 @@ async fn ble_demo_task(p: bl_hal::Peripherals) {
 
     // Connectable ADV_IND advertising ("BL618-BLE") waiting for CONNECT_IND.
     let adv_data: [u8; 14] = [
-        0x02, 0x01, 0x06,
-        0x0A, 0x09, b'B', b'L', b'6', b'1', b'8', b'-', b'B', b'L', b'E',
+        0x02, 0x01, 0x06, 0x0A, 0x09, b'B', b'L', b'6', b'1', b'8', b'-', b'B', b'L', b'E',
     ];
     let scan_rsp: [u8; 4] = [0x03, 0x03, 0xF0, 0xFF]; // Complete List of 16-bit UUIDs: 0xFFF0
 
     line.clear();
-    let _ = writeln!(line, "[ADV] connectable ADV_IND started (BL618-BLE, 0xFFF0)...\r");
+    let _ = writeln!(
+        line,
+        "[ADV] connectable ADV_IND started (BL618-BLE, 0xFFF0)...\r"
+    );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
@@ -268,8 +270,16 @@ async fn ble_demo_task(p: bl_hal::Peripherals) {
         let _ = writeln!(
             line,
             "[CONN] {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} aa={:#010x} intv={} hop={} csa2={} -> events={events} synced={synced_events} att_reqs={att_reqs}\r",
-            peer[0], peer[1], peer[2], peer[3], peer[4], peer[5],
-            req.access_addr, req.interval, req.hop, req.ch_sel_2
+            peer[0],
+            peer[1],
+            peer[2],
+            peer[3],
+            peer[4],
+            peer[5],
+            req.access_addr,
+            req.interval,
+            req.hop,
+            req.ch_sel_2
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;

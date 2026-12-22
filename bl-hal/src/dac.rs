@@ -173,13 +173,9 @@ impl<'d, V: VrefKind> Dac<'d, V> {
         pac::GLB.cgen_cfg1().modify(|w| w.set_gpip(true));
 
         // Analog reset sequence matching bflb_dac_init().
-        pac::GLB
-            .dac_cfg0()
-            .modify(|w| w.set_gpdaca_rstn_ana(false));
+        pac::GLB.dac_cfg0().modify(|w| w.set_gpdaca_rstn_ana(false));
         reset_nop_delay();
-        pac::GLB
-            .dac_cfg0()
-            .modify(|w| w.set_gpdacb_rstn_ana(false));
+        pac::GLB.dac_cfg0().modify(|w| w.set_gpdacb_rstn_ana(false));
         reset_nop_delay();
         pac::GLB.dac_cfg0().modify(|w| {
             w.set_gpdaca_rstn_ana(true);
@@ -193,9 +189,7 @@ impl<'d, V: VrefKind> Dac<'d, V> {
             w.set_ch_a_sel(0);
             w.set_ch_b_sel(0);
         });
-        pac::GPIP
-            .gpdac_dma_config()
-            .modify(|w| w.set_tx_en(false));
+        pac::GPIP.gpdac_dma_config().modify(|w| w.set_tx_en(false));
 
         Self {
             _peri: peri,

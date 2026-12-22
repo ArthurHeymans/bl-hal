@@ -606,9 +606,7 @@ impl<'d, M: Mode, I: InputMode> Auadc<'d, M, I> {
         });
 
         let is_pdm = matches!(input, InputSpec::Pdm { .. });
-        pac::AUADC
-            .pdm_dac_0()
-            .modify(|w| w.set_adc_0_src(is_pdm));
+        pac::AUADC.pdm_dac_0().modify(|w| w.set_adc_0_src(is_pdm));
 
         match input {
             InputSpec::Pdm { channel, .. } => {

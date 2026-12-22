@@ -1166,10 +1166,18 @@ impl Aes<'_> {
         }
         let link_words = link_ptr as *mut u32;
         unsafe {
-            link_words.add(2).write_volatile(u32::from_be_bytes([h[12], h[13], h[14], h[15]]));
-            link_words.add(3).write_volatile(u32::from_be_bytes([h[8], h[9], h[10], h[11]]));
-            link_words.add(4).write_volatile(u32::from_be_bytes([h[4], h[5], h[6], h[7]]));
-            link_words.add(5).write_volatile(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+            link_words
+                .add(2)
+                .write_volatile(u32::from_be_bytes([h[12], h[13], h[14], h[15]]));
+            link_words
+                .add(3)
+                .write_volatile(u32::from_be_bytes([h[8], h[9], h[10], h[11]]));
+            link_words
+                .add(4)
+                .write_volatile(u32::from_be_bytes([h[4], h[5], h[6], h[7]]));
+            link_words
+                .add(5)
+                .write_volatile(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
         }
 
         let feed_padded = |data: &[u8]| -> Result<(), Error> {

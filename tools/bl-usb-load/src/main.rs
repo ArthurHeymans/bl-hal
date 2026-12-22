@@ -20,7 +20,10 @@ const CMD_FLASH: u32 = 3;
 const CMD_REBOOT: u32 = 4;
 
 #[derive(Parser)]
-#[command(name = "bl-usb-load", about = "BL618 USB CDC-ACM bootloader host CLI and cargo runner")]
+#[command(
+    name = "bl-usb-load",
+    about = "BL618 USB CDC-ACM bootloader host CLI and cargo runner"
+)]
 struct Cli {
     /// Explicit /dev/ttyACM* path (auto-detected via /dev/serial/by-id if omitted).
     #[arg(long, global = true)]
@@ -67,10 +70,7 @@ enum Cmd {
         raw: bool,
     },
     /// Pack an XIP ELF or .bin with a SHA-256 BL616 flash bootheader.
-    PackFlash {
-        image: PathBuf,
-        out: PathBuf,
-    },
+    PackFlash { image: PathBuf, out: PathBuf },
     /// Trigger a software power-on reset (`GLB_SW_POR_Reset`).
     Reboot,
 }
@@ -119,13 +119,15 @@ fn build_bl616_bootheader(img_len: u32, img_hash: &[u8; 32]) -> [u8; 256] {
     f[78..80].copy_from_slice(&50u16.to_le_bytes());
     f[80..82].copy_from_slice(&30000u16.to_le_bytes());
     f[82] = 20; // pdDelay
-    f[83] = 0;  // qeData
+    f[83] = 0; // qeData
     let f_crc = crc32(&hdr[0x0C..0x60]);
     hdr[0x60..0x64].copy_from_slice(&f_crc.to_le_bytes());
 
     // boot_clk_cfg_t
     hdr[0x64..0x68].copy_from_slice(&0x4746_4350u32.to_le_bytes()); // "PCFG"
-    let clk: [u8; 12] = [0x07, 0x05, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00];
+    let clk: [u8; 12] = [
+        0x07, 0x05, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00,
+    ];
     hdr[0x68..0x74].copy_from_slice(&clk);
     let c_crc = crc32(&hdr[0x68..0x74]);
     hdr[0x74..0x78].copy_from_slice(&c_crc.to_le_bytes());
@@ -352,7 +354,10 @@ fn read_exact_timeout(fd: &OwnedFd, dst: &mut [u8], timeout: Duration) -> io::Re
             return Err(io::Error::last_os_error());
         }
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "USB CDC closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "USB CDC closed",
+            ));
         }
         off += n as usize;
     }
@@ -436,7 +441,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 send_cmd(&fd, CMD_LOAD_RAM, addr, data.len() as u32, c, &data)?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
             if magic != MAGIC_OK {
-                return Err(format!("LOAD failed: {magic:?} err={v0} v1={v1:#x} v2={v2:#x}").into());
+                return Err(
+                    format!("LOAD failed: {magic:?} err={v0} v1={v1:#x} v2={v2:#x}").into(),
+                );
             }
             println!(
                 "Loaded {} bytes to 0x{addr:08x} in {dt:.1} ms (crc32=0x{v0:08x}), jumping!",
@@ -477,8 +484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let c = crc32(&data);
             let t0 = Instant::now();
-            let (magic, v0, v1, _) =
-                send_cmd(&fd, CMD_FLASH, offset, data.len() as u32, c, &data)?;
+            let (magic, v0, v1, _) = send_cmd(&fd, CMD_FLASH, offset, data.len() as u32, c, &data)?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
             if magic != MAGIC_OK {
                 return Err(format!("FLASH failed: {magic:?} err={v0} jedec=0x{v1:06x}").into());

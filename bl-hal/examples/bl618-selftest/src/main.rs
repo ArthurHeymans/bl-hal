@@ -279,11 +279,19 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
             && pt == AES128_PT
             && c.aes.encrypt_cbc(key, &CBC_IV, &AES128_PT, &mut ct).is_ok()
             && ct == CBC_CT
-            && c.aes.encrypt_cbc(key, &CBC_IV, &long_pt, &mut long_ct).is_ok()
-            && c.aes.decrypt_cbc(key, &CBC_IV, &long_ct, &mut long_rt).is_ok()
+            && c.aes
+                .encrypt_cbc(key, &CBC_IV, &long_pt, &mut long_ct)
+                .is_ok()
+            && c.aes
+                .decrypt_cbc(key, &CBC_IV, &long_ct, &mut long_rt)
+                .is_ok()
             && long_rt == long_pt
-            && c.aes.apply_ctr(key, &CBC_IV, &long_pt, &mut long_ct).is_ok()
-            && c.aes.apply_ctr(key, &CBC_IV, &long_ct, &mut long_rt).is_ok()
+            && c.aes
+                .apply_ctr(key, &CBC_IV, &long_pt, &mut long_ct)
+                .is_ok()
+            && c.aes
+                .apply_ctr(key, &CBC_IV, &long_ct, &mut long_rt)
+                .is_ok()
             && long_rt == long_pt;
 
         line.clear();
@@ -314,7 +322,9 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         t.ch0.stop();
 
         // Watchdog on 1 kHz clock, div=0, compare=5000 (5s, Interrupt mode so safe)
-        let mut wdt = t.wdt.start_interrupt(bl_hal::timer::ClockSource::Clk1k, 0, 5000, Irqs);
+        let mut wdt = t
+            .wdt
+            .start_interrupt(bl_hal::timer::ClockSource::Clk1k, 0, 5000, Irqs);
         Timer::after_millis(20).await;
         let w_before = wdt.counter();
         wdt.feed();
@@ -549,8 +559,7 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
                             let _ = writeln!(
                                 line,
                                 "[1n] WIFI active TX probe ch={} err={:?}: FAIL\r",
-                                best.channel,
-                                e
+                                best.channel, e
                             );
                         }
                     }
@@ -604,7 +613,17 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let mut ack_ok = false;
         let mut ack_rssi = 0i8;
         for _ in 0..3 {
-            match OtRadio::transmit(&mut radio, &mut tx_psdu, &mut tx_info, 25, 15, Some(-75), &mut ack_buf).await {
+            match OtRadio::transmit(
+                &mut radio,
+                &mut tx_psdu,
+                &mut tx_info,
+                25,
+                15,
+                Some(-75),
+                &mut ack_buf,
+            )
+            .await
+            {
                 Ok(Some(ack)) => {
                     ack_ok = ack.len >= 5 && ack_buf[2] == 0x42;
                     ack_rssi = ack.rssi.unwrap_or(0);
@@ -622,7 +641,9 @@ async fn selftest_task(mut p: bl_hal::Peripherals) {
         let dl = Instant::now() + Duration::from_millis(1200);
         while Instant::now() < dl {
             let rem = dl.saturating_duration_since(Instant::now());
-            match embassy_time::with_timeout(rem, OtRadio::next_event(&mut radio, &mut rx_buf)).await {
+            match embassy_time::with_timeout(rem, OtRadio::next_event(&mut radio, &mut rx_buf))
+                .await
+            {
                 Ok(Ok(RadioEvent::Rx(info))) => {
                     if info.len >= 18 && &rx_buf[9..18] == b"OT-RCP-OK" {
                         rx_ok = true;

@@ -84,7 +84,8 @@ async fn sdh_task(p: bl_hal::Peripherals) {
 
             let mut sec0 = [0u8; 512];
             let t0 = embassy_time::Instant::now();
-            let rd = with_timeout(Duration::from_secs(1), sdh.read_block(&card, 0, &mut sec0)).await;
+            let rd =
+                with_timeout(Duration::from_secs(1), sdh.read_block(&card, 0, &mut sec0)).await;
             let dt_us = t0.elapsed().as_micros();
             let mbr_sig = u16::from_le_bytes([sec0[510], sec0[511]]);
             line.clear();
@@ -95,7 +96,11 @@ async fn sdh_task(p: bl_hal::Peripherals) {
                 dt_us,
                 mbr_sig,
                 &sec0[..8],
-                if matches!(rd, Ok(Ok(()))) { "PASS" } else { "FAIL" }
+                if matches!(rd, Ok(Ok(()))) {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
             );
             let _ = console.write_all(line.as_bytes()).await;
             let _ = console.flush().await;
@@ -103,8 +108,11 @@ async fn sdh_task(p: bl_hal::Peripherals) {
             // Multi-block CMD18 + Auto-CMD12 read (8 sectors = 4 KiB) and compare sector 0.
             let mut multi = [[0u8; 512]; 8];
             let t1 = embassy_time::Instant::now();
-            let rd_m =
-                with_timeout(Duration::from_secs(1), sdh.read_blocks(&card, 0, &mut multi)).await;
+            let rd_m = with_timeout(
+                Duration::from_secs(1),
+                sdh.read_blocks(&card, 0, &mut multi),
+            )
+            .await;
             let dt_m_us = t1.elapsed().as_micros();
             let match0 = multi[0] == sec0;
             line.clear();
@@ -155,13 +163,17 @@ async fn sdh_task(p: bl_hal::Peripherals) {
                 }
                 let t2 = embassy_time::Instant::now();
                 let (wr1, rd1, match1, rest1) = if matches!(bak1, Ok(Ok(()))) {
-                    let wr1 =
-                        with_timeout(Duration::from_secs(1), sdh.write_block(&card, test_lba, &pat1))
-                            .await;
+                    let wr1 = with_timeout(
+                        Duration::from_secs(1),
+                        sdh.write_block(&card, test_lba, &pat1),
+                    )
+                    .await;
                     let mut rb1 = [0u8; 512];
-                    let rd1 =
-                        with_timeout(Duration::from_secs(1), sdh.read_block(&card, test_lba, &mut rb1))
-                            .await;
+                    let rd1 = with_timeout(
+                        Duration::from_secs(1),
+                        sdh.read_block(&card, test_lba, &mut rb1),
+                    )
+                    .await;
                     let rest1 = with_timeout(
                         Duration::from_secs(1),
                         sdh.write_block(&card, test_lba, &orig1),
@@ -169,7 +181,12 @@ async fn sdh_task(p: bl_hal::Peripherals) {
                     .await;
                     (wr1, rd1, rb1 == pat1, rest1)
                 } else {
-                    (Ok(Err(sdh::Error::DataError)), Ok(Err(sdh::Error::DataError)), false, Ok(Err(sdh::Error::DataError)))
+                    (
+                        Ok(Err(sdh::Error::DataError)),
+                        Ok(Err(sdh::Error::DataError)),
+                        false,
+                        Ok(Err(sdh::Error::DataError)),
+                    )
                 };
                 let wr1_us = t2.elapsed().as_micros();
                 line.clear();
@@ -229,7 +246,12 @@ async fn sdh_task(p: bl_hal::Peripherals) {
                     .await;
                     (wr4, rd4, rb4 == pat4, rest4)
                 } else {
-                    (Ok(Err(sdh::Error::DataError)), Ok(Err(sdh::Error::DataError)), false, Ok(Err(sdh::Error::DataError)))
+                    (
+                        Ok(Err(sdh::Error::DataError)),
+                        Ok(Err(sdh::Error::DataError)),
+                        false,
+                        Ok(Err(sdh::Error::DataError)),
+                    )
                 };
                 let wr4_us = t3.elapsed().as_micros();
                 line.clear();
@@ -268,7 +290,9 @@ async fn sdh_task(p: bl_hal::Peripherals) {
         }
     }
 
-    let _ = console.write_all(b"=== sdh selftest complete ===\r\n").await;
+    let _ = console
+        .write_all(b"=== sdh selftest complete ===\r\n")
+        .await;
     let _ = console.flush().await;
 }
 

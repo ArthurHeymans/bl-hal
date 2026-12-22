@@ -170,8 +170,10 @@ mod clic {
             unsafe {
                 l.int_ie.modify(|v| v.disable());
                 l.int_ip.modify(|v| v.clear_pending());
-                l.int_attr
-                    .modify(|a| a.set_trig(Trigger::LevelHigh as u8).set_hardware_vector(false));
+                l.int_attr.modify(|a| {
+                    a.set_trig(Trigger::LevelHigh as u8)
+                        .set_hardware_vector(false)
+                });
                 l.int_ctl.write(Priority::P0.clicintctl());
             }
         }
@@ -179,10 +181,10 @@ mod clic {
     }
 }
 
-#[cfg(target_arch = "riscv32")]
-pub use clic::reset_lines;
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
 pub(crate) use clic::CLIC;
+#[cfg(target_arch = "riscv32")]
+pub use clic::reset_lines;
 
 // Host builds (unit tests) have no CLIC.
 #[cfg(not(target_arch = "riscv32"))]

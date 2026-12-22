@@ -49,12 +49,12 @@ pub mod uart;
 pub mod usb;
 pub mod wb;
 pub mod wifi;
-pub mod wram;
 mod wifi_agcmem;
 #[cfg(feature = "wifi-net")]
 mod wifi_wpa2;
 #[cfg(feature = "wifi-wpa3")]
 pub mod wifi_wpa3;
+pub mod wram;
 
 /// Operating modes for peripherals (blocking vs. interrupt-driven async).
 pub mod mode {

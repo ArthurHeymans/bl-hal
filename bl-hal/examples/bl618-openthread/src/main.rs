@@ -38,7 +38,10 @@ async fn openthread_task(p: bl_hal::Peripherals) {
     .unwrap();
 
     let mut line = String::<160>::new();
-    let _ = writeln!(line, "\r\n=== bl-hal BL616/BL618 OpenThread Radio Example ===\r");
+    let _ = writeln!(
+        line,
+        "\r\n=== bl-hal BL616/BL618 OpenThread Radio Example ===\r"
+    );
     let _ = console.write_all(line.as_bytes()).await;
     let _ = console.flush().await;
 
@@ -66,7 +69,11 @@ async fn openthread_task(p: bl_hal::Peripherals) {
     let _ = writeln!(
         line,
         "Caps: phy={:?} sens={}dBm tx={}dBm cca={}dBm ext={:#018x}\r",
-        caps.phy, caps.receive_sensitivity, caps.default_tx_power, caps.default_cca_threshold, ext_addr
+        caps.phy,
+        caps.receive_sensitivity,
+        caps.default_tx_power,
+        caps.default_cca_threshold,
+        ext_addr
     );
     let _ = console.write_all(line.as_bytes()).await;
 
@@ -81,10 +88,7 @@ async fn openthread_task(p: bl_hal::Peripherals) {
     let mut best_ch = 11u8;
     let mut best_rssi = i8::MAX;
     for ch in 11u8..=26 {
-        let rssi = radio
-            .energy_scan(ch, 10)
-            .await
-            .expect("energy_scan failed");
+        let rssi = radio.energy_scan(ch, 10).await.expect("energy_scan failed");
         if rssi < best_rssi {
             best_rssi = rssi;
             best_ch = ch;

@@ -287,7 +287,11 @@ fn authenticate_mgmt(
 impl SoftAp {
     /// Initialize SoftAP state. For WPA2-PSK, precomputes PMK; for WPA3-SAE, precomputes
     /// the H2E Password Element (`PT`). All fields of `entropy` should come from TRNG.
-    pub fn new(bssid: [u8; 6], cfg: &SoftApConfig<'_>, entropy: SoftApEntropy) -> Result<Self, Error> {
+    pub fn new(
+        bssid: [u8; 6],
+        cfg: &SoftApConfig<'_>,
+        entropy: SoftApEntropy,
+    ) -> Result<Self, Error> {
         if cfg.ssid.is_empty() || cfg.ssid.len() > 32 || !(1..=13).contains(&cfg.channel) {
             return Err(Error::InvalidChannel);
         }
@@ -384,7 +388,11 @@ impl SoftAp {
         pos += 8;
         out[pos..pos + 2].copy_from_slice(&self.beacon_interval_tu.to_le_bytes());
         pos += 2;
-        let cap: u16 = if self.is_protected_bss() { 0x0031 } else { 0x0021 };
+        let cap: u16 = if self.is_protected_bss() {
+            0x0031
+        } else {
+            0x0021
+        };
         out[pos..pos + 2].copy_from_slice(&cap.to_le_bytes());
         pos += 2;
 
@@ -921,7 +929,11 @@ impl SoftAp {
                 tx_mgmt[10..16].copy_from_slice(&self.bssid);
                 tx_mgmt[16..22].copy_from_slice(&self.bssid);
                 tx_mgmt[22..24].copy_from_slice(&self.next_seq());
-                let cap: u16 = if self.is_protected_bss() { 0x0031 } else { 0x0021 };
+                let cap: u16 = if self.is_protected_bss() {
+                    0x0031
+                } else {
+                    0x0021
+                };
                 tx_mgmt[24..26].copy_from_slice(&cap.to_le_bytes());
                 tx_mgmt[26..28].copy_from_slice(&0u16.to_le_bytes()); // Status 0
                 tx_mgmt[28..30].copy_from_slice(&(0xC000 | aid).to_le_bytes());
@@ -959,7 +971,9 @@ impl SoftAp {
                 if let Some(idx) = self.find_station(&sa) {
                     let station = &mut self.stations[idx];
                     let genuine = match &mut station.state {
-                        StationState::Authorized(Link::CcmpPmf(session)) => authenticate_mgmt(session, mpdu, crypto),
+                        StationState::Authorized(Link::CcmpPmf(session)) => {
+                            authenticate_mgmt(session, mpdu, crypto)
+                        }
                         _ => true,
                     };
                     if genuine {
@@ -982,9 +996,7 @@ impl SoftAp {
                 let protected = (fc1 & 0x40) != 0;
 
                 // Handle WPA2/WPA3 4-way handshake EAPOL frames before authorization.
-                if !protected
-                    && !matches!(self.stations[idx].state, StationState::Authorized(_))
-                {
+                if !protected && !matches!(self.stations[idx].state, StationState::Authorized(_)) {
                     let llc = &mpdu[hdr_len..];
                     if llc.len() >= 8 + 99
                         && llc[0..8] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]
@@ -1399,9 +1411,10 @@ impl SoftAp {
                         out_mpdu,
                         &mut SoftCrypto,
                         |body| {
-                        body[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-                        body[6..].copy_from_slice(payload);
-                    });
+                            body[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+                            body[6..].copy_from_slice(payload);
+                        },
+                    );
                 }
                 let total = 24 + plain_len;
                 if out_mpdu.len() < total {
@@ -2015,15 +2028,9 @@ mod tests {
 
         // 1. STA starts SAE H2E Commit (algo=3, seq=1, status=126).
         let pt = derive_pt_h2e(pass, ssid, b"", &mut SoftCrypto).unwrap();
-        let mut sta_sae = SaeSession::from_pt(
-            &pt,
-            &sta,
-            &bssid,
-            [0x11; 32],
-            [0x22; 32],
-            &mut SoftCrypto,
-        )
-        .unwrap();
+        let mut sta_sae =
+            SaeSession::from_pt(&pt, &sta, &bssid, [0x11; 32], [0x22; 32], &mut SoftCrypto)
+                .unwrap();
         let mut commit = [0u8; 30 + 98];
         commit[0] = 0xB0;
         commit[4..10].copy_from_slice(&bssid);
@@ -2089,9 +2096,15 @@ mod tests {
 
         // 4. STA sends M2 (AKM 8, AES-CMAC MIC, RSN IE + RSNXE).
         let snonce = [0x44u8; 32];
-        let sta_ptk =
-            derive_ptk_sha256(&sta_keys.pmk, &bssid, &sta, &anonce, &snonce, &mut SoftCrypto)
-                .unwrap();
+        let sta_ptk = derive_ptk_sha256(
+            &sta_keys.pmk,
+            &bssid,
+            &sta,
+            &anonce,
+            &snonce,
+            &mut SoftCrypto,
+        )
+        .unwrap();
         let rsn = build_wpa3_rsn_ie(CIPHER_CCMP);
         let kd_len = rsn.len() + 3;
         let mut m2_mpdu = [0u8; 32 + 99 + 28 + 3];
@@ -2121,7 +2134,11 @@ mod tests {
             other => panic!("expected M3 TxMgmt, got {other:?}"),
         };
         let m3_ep = &tx1[32..m3_len];
-        assert!(verify_eapol_key_mic_cmac(&sta_ptk.kck, m3_ep, &mut SoftCrypto));
+        assert!(verify_eapol_key_mic_cmac(
+            &sta_ptk.kck,
+            m3_ep,
+            &mut SoftCrypto
+        ));
         let wlen = u16::from_be_bytes([m3_ep[97], m3_ep[98]]) as usize;
         let mut unwrapped = [0u8; 96];
         let ulen = aes_key_unwrap(
@@ -2209,7 +2226,8 @@ mod tests {
         let pwe_hnp = derive_pwe_hnp(pass, &sta_hnp, &bssid, &mut SoftCrypto)
             .unwrap()
             .unwrap();
-        let mut hnp_sae = SaeSession::new(pwe_hnp, [0x33; 32], [0x44; 32], &mut SoftCrypto).unwrap();
+        let mut hnp_sae =
+            SaeSession::new(pwe_hnp, [0x33; 32], [0x44; 32], &mut SoftCrypto).unwrap();
         let mut hnp_commit = [0u8; 30 + 98];
         hnp_commit[0] = 0xB0;
         hnp_commit[4..10].copy_from_slice(&bssid);

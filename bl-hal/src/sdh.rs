@@ -677,7 +677,9 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         arg: u32,
         resp: RespType,
     ) -> Result<[u32; 4], Error> {
-        let r1 = self.send_cmd(55, u32::from(rca) << 16, RespType::R1).await?[0];
+        let r1 = self
+            .send_cmd(55, u32::from(rca) << 16, RespType::R1)
+            .await?[0];
         // Ignore sticky COM_CRC_ERROR (bit 23) from pre-init bus noise if APP_CMD (bit 5) is set.
         let err_mask = if rca == 0 && (r1 & (1 << 5)) != 0 {
             R1_ERR_MASK & !(1 << 23)
@@ -752,7 +754,9 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         let block_count = decode_csd_block_count(csd);
 
         // CMD7: SELECT_CARD (R1b)
-        let r1 = self.send_cmd(7, u32::from(rca) << 16, RespType::R1b).await?[0];
+        let r1 = self
+            .send_cmd(7, u32::from(rca) << 16, RespType::R1b)
+            .await?[0];
         if (r1 & R1_ERR_MASK) != 0 {
             return Err(Error::CardStatus(r1));
         }
@@ -806,7 +810,8 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         lba: u32,
         buf: &mut [u8; BLOCK_SIZE],
     ) -> Result<(), Error> {
-        self.read_blocks(card, lba, core::slice::from_mut(buf)).await
+        self.read_blocks(card, lba, core::slice::from_mut(buf))
+            .await
     }
 
     /// Asynchronously read one or more 512-byte sectors starting at `lba`.
@@ -825,7 +830,9 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         let guard = TransferDropGuard::new(multi);
 
         // Wait command complete.
-        let st = self.wait_status((1 << 0) | cmd_err_mask() | data_err_mask()).await;
+        let st = self
+            .wait_status((1 << 0) | cmd_err_mask() | data_err_mask())
+            .await;
         if (st & (cmd_err_mask() | data_err_mask())) != 0 {
             return Err(self.finish_error(multi, guard, classify_error(st)));
         }
@@ -868,7 +875,8 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         lba: u32,
         buf: &[u8; BLOCK_SIZE],
     ) -> Result<(), Error> {
-        self.write_blocks(card, lba, core::slice::from_ref(buf)).await
+        self.write_blocks(card, lba, core::slice::from_ref(buf))
+            .await
     }
 
     /// Asynchronously write one or more 512-byte sectors starting at `lba`.
@@ -890,7 +898,9 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         let guard = TransferDropGuard::new(multi);
 
         // Wait command complete.
-        let st = self.wait_status((1 << 0) | cmd_err_mask() | data_err_mask()).await;
+        let st = self
+            .wait_status((1 << 0) | cmd_err_mask() | data_err_mask())
+            .await;
         if (st & (cmd_err_mask() | data_err_mask())) != 0 {
             return Err(self.finish_error(multi, guard, classify_error(st)));
         }
@@ -959,9 +969,7 @@ impl<W: BusWidth> Drop for Sdh<'_, W> {
             w.set_sd_clk_en(false);
             w.set_int_clk_en(false);
         });
-        pac::SDH
-            .host_ctrl()
-            .modify(|w| w.set_sd_bus_power(false));
+        pac::SDH.host_ctrl().modify(|w| w.set_sd_bus_power(false));
     }
 }
 
@@ -972,9 +980,18 @@ mod tests {
     #[test]
     fn sdhci_clock_div_never_exceeds_target() {
         assert_eq!(sdhci_clock_div(48_000_000, 400_000), Some((60, 400_000)));
-        assert_eq!(sdhci_clock_div(48_000_000, 24_000_000), Some((1, 24_000_000)));
-        assert_eq!(sdhci_clock_div(48_000_000, 25_000_000), Some((1, 24_000_000)));
-        assert_eq!(sdhci_clock_div(48_000_000, 48_000_000), Some((0, 48_000_000)));
+        assert_eq!(
+            sdhci_clock_div(48_000_000, 24_000_000),
+            Some((1, 24_000_000))
+        );
+        assert_eq!(
+            sdhci_clock_div(48_000_000, 25_000_000),
+            Some((1, 24_000_000))
+        );
+        assert_eq!(
+            sdhci_clock_div(48_000_000, 48_000_000),
+            Some((0, 48_000_000))
+        );
         assert_eq!(sdhci_clock_div(48_000_000, 0), None);
         assert_eq!(sdhci_clock_div(48_000_000, 50_000_000), None);
     }

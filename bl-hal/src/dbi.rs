@@ -418,7 +418,11 @@ impl<'d> Dbi<'d, Async> {
 }
 
 impl<'d, M: Mode> Dbi<'d, M> {
-    fn new_inner(peri: Peri<'d, DBI>, hw_mode: DbiMode, config: Config) -> Result<Self, ConfigError> {
+    fn new_inner(
+        peri: Peri<'d, DBI>,
+        hw_mode: DbiMode,
+        config: Config,
+    ) -> Result<Self, ConfigError> {
         let xclk_hz = crate::clocks::clocks().xclk_hz;
         let (glb_div, ph0, ph1, scl_hz) = clock_dividers(xclk_hz, config.freq_hz)?;
 
@@ -495,9 +499,7 @@ impl<'d, M: Mode> Dbi<'d, M> {
             }
         });
         pac::DBI.cmd().write(|w| w.set_cmd(cmd));
-        pac::DBI
-            .fifo_config_0()
-            .modify(|w| w.set_tx_fifo_clr(true));
+        pac::DBI.fifo_config_0().modify(|w| w.set_tx_fifo_clr(true));
         mask_and_clear_dbi_int(data_len > 32);
     }
 
@@ -514,9 +516,7 @@ impl<'d, M: Mode> Dbi<'d, M> {
             w.set_pix_format(false); // RGB565
             w.set_pix_cnt((pixel_count - 1) as u32);
         });
-        pac::DBI
-            .fifo_config_0()
-            .modify(|w| w.set_tx_fifo_clr(true));
+        pac::DBI.fifo_config_0().modify(|w| w.set_tx_fifo_clr(true));
         mask_and_clear_dbi_int(pixel_count > 16);
     }
 
@@ -615,7 +615,10 @@ mod tests {
         assert_eq!((ph0, ph1), (19, 19));
         assert_eq!(actual, 1_000_000);
 
-        assert_eq!(clock_dividers(40_000_000, 0), Err(ConfigError::ClockOutOfRange));
+        assert_eq!(
+            clock_dividers(40_000_000, 0),
+            Err(ConfigError::ClockOutOfRange)
+        );
         assert_eq!(
             clock_dividers(40_000_000, 30_000_000),
             Err(ConfigError::ClockOutOfRange)

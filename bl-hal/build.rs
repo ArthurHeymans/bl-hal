@@ -17,7 +17,10 @@ fn reject_fpu_targets() {
         return;
     }
     let target = env::var("TARGET").unwrap();
-    let Some(isa) = target.strip_prefix("riscv32").and_then(|t| t.split('-').next()) else {
+    let Some(isa) = target
+        .strip_prefix("riscv32")
+        .and_then(|t| t.split('-').next())
+    else {
         return;
     };
     let rustflags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
