@@ -7,6 +7,10 @@
 use zerocopy::byteorder::little_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+#[cfg(feature = "wifi-ht")]
+pub(crate) mod block_ack;
+#[cfg(feature = "wifi-net")]
+pub(crate) mod ccmp;
 #[cfg(feature = "wifi-net")]
 pub(crate) mod eapol;
 pub(crate) mod ie;
@@ -30,6 +34,12 @@ pub(crate) const FCS_LEN: usize = 4;
 pub(crate) struct EthernetAddrs {
     pub dst: MacAddr,
     pub src: MacAddr,
+}
+
+/// Widen a 48-bit packet number, least significant octet first.
+#[cfg(feature = "wifi-net")]
+pub(crate) const fn packet_number([a, b, c, d, e, f]: [u8; 6]) -> u64 {
+    u64::from_le_bytes([a, b, c, d, e, f, 0, 0])
 }
 
 /// Take the EtherType and payload out of an LLC frame. `None` unless it is an encapsulated
@@ -66,7 +76,24 @@ impl Kind {
     #[cfg(feature = "wifi-ht")]
     pub(crate) const BLOCK_ACK_REQ: Self = Self(0x84);
     #[cfg(feature = "wifi-ht")]
+    pub(crate) const BLOCK_ACK: Self = Self(0x94);
+    #[cfg(feature = "wifi-ht")]
     pub(crate) const ACTION: Self = Self(0xD0);
+
+    #[cfg(feature = "wifi-net")]
+    pub(crate) const fn is_mgmt(self) -> bool {
+        self.0 & 0x0C == 0
+    }
+
+    /// The value CCMP authenticates: data frames may change subtype on retransmission.
+    #[cfg(feature = "wifi-net")]
+    const fn authenticated(self) -> Self {
+        Self(if self.is_mgmt() {
+            self.0
+        } else {
+            self.0 & 0x8F
+        })
+    }
 
     /// Whether a QoS Control field follows the addresses.
     pub(crate) const fn is_qos(self) -> bool {
@@ -95,6 +122,14 @@ bitflags::bitflags! {
     }
 }
 
+#[cfg(feature = "wifi-net")]
+impl Flags {
+    /// Bits that may change when a frame is sent again, so no integrity code covers them.
+    pub(crate) const UNAUTHENTICATED: Self = Self::RETRY
+        .union(Self::POWER_MANAGEMENT)
+        .union(Self::MORE_DATA);
+}
+
 /// Sequence Control: a 12-bit sequence number above a 4-bit fragment number.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
@@ -111,6 +146,12 @@ impl SequenceControl {
     #[cfg(feature = "wifi-ht")]
     pub(crate) const fn sequence(self) -> u16 {
         self.0.get() >> 4
+    }
+
+    /// This frame without its sequence number.
+    #[cfg(feature = "wifi-net")]
+    const fn fragment_only(self) -> Self {
+        Self(U16::new(self.0.get() & 15))
     }
 
     pub(crate) const fn fragment(self) -> u8 {
@@ -179,7 +220,7 @@ impl QosControl {
         Self(U16::new((tid & 15) as u16 | (amsdu as u16) << 7))
     }
 
-    #[cfg(feature = "wifi-ht")]
+    #[cfg(feature = "wifi-net")]
     pub(crate) const fn tid(self) -> u8 {
         (self.0.get() & 15) as u8
     }

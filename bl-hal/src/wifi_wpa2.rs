@@ -16,7 +16,8 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 use crate::crypto::{Aes, AesKey, Error as CryptoError, SecretBuf, Sha256};
 #[cfg(feature = "wifi-wpa3")]
 use crate::pka::Pka;
-use crate::wifi::wire::{MacAddr, Writer};
+use crate::wifi::wire::ccmp::{self, CcmpHeader, MIC_LEN, split_header};
+use crate::wifi::wire::{Flags, Header, MacAddr, Writer, is_group};
 
 type HmacSha1 = Hmac<Sha1>;
 type Aes128Ccm = Ccm<Aes128, U8, U13>;
@@ -570,47 +571,6 @@ impl CcmpSession {
         }
     }
 
-    /// Build the 13-byte CCMP nonce (`priority || A2[0..6] || PN[5..0]`).
-    fn build_nonce(priority: u8, a2: &[u8], pn: u64) -> [u8; 13] {
-        [
-            priority,
-            a2[0],
-            a2[1],
-            a2[2],
-            a2[3],
-            a2[4],
-            a2[5],
-            ((pn >> 40) & 0xFF) as u8,
-            ((pn >> 32) & 0xFF) as u8,
-            ((pn >> 24) & 0xFF) as u8,
-            ((pn >> 16) & 0xFF) as u8,
-            ((pn >> 8) & 0xFF) as u8,
-            (pn & 0xFF) as u8,
-        ]
-    }
-
-    /// Build the CCMP Additional Authentication Data (AAD, 22 bytes for non-QoS / Management or
-    /// 24 bytes for QoS 3-address Data frames, per IEEE 802.11-2020 §12.5.3.3.3).
-    fn build_aad(hdr: &[u8], is_mgmt: bool, is_qos: bool) -> ([u8; 24], usize) {
-        let mut aad = [0u8; 24];
-        // Mask Frame Control: zero subtype bits 6:4 only for Data frames (Management frames retain
-        // subtype); zero Retry/PwrMgt/MoreData, set Protected=1, and clear Order for QoS Data.
-        aad[0] = if is_mgmt { hdr[0] } else { hdr[0] & 0x8F };
-        aad[1] = (hdr[1] & if is_qos { 0x47 } else { 0xC7 }) | 0x40;
-        // A1, A2, A3
-        aad[2..20].copy_from_slice(&hdr[4..22]);
-        // Sequence Control: keep fragment number (bits 3:0), zero sequence number (bits 15:4)
-        aad[20] = hdr[22] & 0x0F;
-        aad[21] = 0x00;
-        if is_qos {
-            aad[22] = hdr[24] & 0x0F;
-            aad[23] = 0x00;
-            (aad, 24)
-        } else {
-            (aad, 22)
-        }
-    }
-
     /// Build the plaintext in its final MPDU slot, then protect it in place.
     /// NXMAC adds the MIC during transmission, so its returned length excludes it.
     pub fn encrypt_data_mpdu(
@@ -619,17 +579,12 @@ impl CcmpSession {
         payload_len: usize,
         out: &mut [u8],
         crypto: &mut impl CryptoBackend,
-        write_payload: impl FnOnce(&mut [u8]),
+        write_payload: impl FnOnce(&mut Writer<'_>),
     ) -> Option<usize> {
-        let is_mgmt = (hdr[0] & 0x0C) == 0x00;
-        let is_qos = (hdr[0] & 0x0C) == 0x08 && (hdr[0] & 0x80) != 0;
-        let hdr_len = if is_qos { 26 } else { 24 };
-        if hdr.len() != hdr_len {
-            return None;
-        }
-        let payload_start = hdr_len + 8;
+        let (header, qos) = split_header(hdr)?;
+        let payload_start = hdr.len() + size_of::<CcmpHeader>();
         let payload_end = payload_start + payload_len;
-        let total_len = payload_end + 8;
+        let total_len = payload_end + MIC_LEN;
         if out.len() < total_len {
             return None;
         }
@@ -640,20 +595,22 @@ impl CcmpSession {
         self.tx_pn += 1;
         let pn = self.tx_pn;
 
-        out[..hdr_len].copy_from_slice(hdr);
-        out[1] |= 0x40; // Set Protected Frame bit
+        let header = Header {
+            flags: header.flags | Flags::PROTECTED,
+            ..*header
+        };
+        let mut w = Writer::new(out);
+        w.put(&header);
+        if let Some(qos) = &qos {
+            w.put(qos);
+        }
+        w.put(&CcmpHeader::pairwise(pn));
 
-        // 8-byte CCMP header: PN0, PN1, 0, ExtIV(0x20) | KeyID(0), PN2, PN3, PN4, PN5
-        out[hdr_len] = (pn & 0xFF) as u8;
-        out[hdr_len + 1] = ((pn >> 8) & 0xFF) as u8;
-        out[hdr_len + 2] = 0;
-        out[hdr_len + 3] = 0x20;
-        out[hdr_len + 4] = ((pn >> 16) & 0xFF) as u8;
-        out[hdr_len + 5] = ((pn >> 24) & 0xFF) as u8;
-        out[hdr_len + 6] = ((pn >> 32) & 0xFF) as u8;
-        out[hdr_len + 7] = ((pn >> 40) & 0xFF) as u8;
-
-        write_payload(&mut out[payload_start..payload_end]);
+        let mut w = Writer::new(&mut out[payload_start..payload_end]);
+        write_payload(&mut w);
+        if w.finish() != Some(payload_len) {
+            return None;
+        }
         #[cfg(not(feature = "wifi-ht"))]
         let Pairwise::Host(tk) = &self.pairwise;
         #[cfg(feature = "wifi-ht")]
@@ -662,25 +619,16 @@ impl CcmpSession {
             #[cfg(feature = "wifi-ht")]
             Pairwise::Nxmac => return Some(payload_end), // DMA adds the MIC
         };
-        let priority = if is_mgmt {
-            0x10
-        } else if is_qos {
-            hdr[24] & 0x0F
-        } else {
-            0
-        };
-        let nonce = Self::build_nonce(priority, &out[10..16], pn);
-        let (aad, aad_len) = Self::build_aad(&out[..hdr_len], is_mgmt, is_qos);
-
+        let (aad, aad_len) = ccmp::aad(&header, qos);
         let tag = crypto
             .ccm_encrypt_128(
                 tk,
-                &nonce,
+                &ccmp::nonce(&header, qos, pn),
                 &aad[..aad_len],
                 &mut out[payload_start..payload_end],
             )
             .ok()?;
-        out[payload_end..payload_end + 8].copy_from_slice(&tag);
+        out[payload_end..total_len].copy_from_slice(&tag);
         Some(total_len)
     }
 
@@ -694,33 +642,20 @@ impl CcmpSession {
         #[cfg(feature = "wifi-ht")] status: crate::wifi::RxStatus,
         crypto: &mut impl CryptoBackend,
     ) -> Option<(&'a [u8], RxPn)> {
-        let fc0 = *hdr.first()?;
-        let is_mgmt = (fc0 & 0x0C) == 0x00;
-        let is_qos = (fc0 & 0x0C) == 0x08 && (fc0 & 0x80) != 0;
-        if hdr.len() != (if is_qos { 26 } else { 24 }) {
+        let (header, qos) = split_header(hdr)?;
+        let (ccmp, rest) = CcmpHeader::mut_from_prefix(body).ok()?;
+        let (payload, tag) = rest.split_last_chunk_mut::<MIC_LEN>()?;
+        if !ccmp.is_valid() {
             return None;
         }
-        let (ccmp, rest) = body.split_first_chunk_mut::<8>()?;
-        let (payload, tag) = rest.split_last_chunk_mut::<8>()?;
-        if (ccmp[3] & 0x20) == 0 {
-            return None; // ExtIV must be 1 for CCMP
-        }
-        let key_id = (ccmp[3] >> 6) & 0x03;
-        let pn = u64::from(ccmp[0])
-            | (u64::from(ccmp[1]) << 8)
-            | (u64::from(ccmp[4]) << 16)
-            | (u64::from(ccmp[5]) << 24)
-            | (u64::from(ccmp[6]) << 32)
-            | (u64::from(ccmp[7]) << 40);
+        let (key_id, pn) = (ccmp.key_id(), ccmp.pn());
 
-        let queue = if is_mgmt {
-            RxQueue::Mgmt
-        } else if is_qos {
-            RxQueue::Qos(hdr[24])
-        } else {
-            RxQueue::NonQosData
+        let queue = match qos {
+            _ if header.kind.is_mgmt() => RxQueue::Mgmt,
+            Some(qos) => RxQueue::Qos(qos.tid()),
+            None => RxQueue::NonQosData,
         };
-        let is_group = (hdr[4] & 1) != 0;
+        let is_group = is_group(&header.addr1);
         let key: Option<&[u8; 16]> = if is_group {
             let (gtk_id, gtk) = self.gtk.as_ref()?;
             if key_id != *gtk_id || pn <= self.rx_gtk_pn[queue.index()] {
@@ -753,15 +688,8 @@ impl CcmpSession {
                 return None;
             }
         };
-        let priority = if is_mgmt {
-            0x10
-        } else if is_qos {
-            hdr[24] & 0x0F
-        } else {
-            0
-        };
-        let nonce = Self::build_nonce(priority, &hdr[10..16], pn);
-        let (aad, aad_len) = Self::build_aad(hdr, is_mgmt, is_qos);
+        let nonce = ccmp::nonce(header, qos, pn);
+        let (aad, aad_len) = ccmp::aad(header, qos);
         if !crypto
             .ccm_decrypt_128(key, &nonce, &aad[..aad_len], payload, tag)
             .ok()?

@@ -1,13 +1,27 @@
 //! Two-MSDU TX batches. One CCMP packet, one sequence number, one ACK.
 //! No TX Block Ack agreement is required for a standalone A-MSDU.
+use super::wire::{
+    EthernetAddrs, Flags, Header, Kind, LLC_SNAP, QosControl, QosHeader, Writer, is_group,
+    strip_snap,
+};
 use super::{AlignedFrame, Error, Mode, Wifi};
-use zerocopy::IntoBytes;
+use zerocopy::byteorder::big_endian::U16;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 const MTU: usize = 1514;
 // DA + SA + length + LLC/SNAP + IP, with alignment between subframes.
 const SUBFRAME: usize = MTU + 8;
 const BODY: usize = SUBFRAME.next_multiple_of(4) + SUBFRAME;
 pub(super) const MPDU: usize = BODY + 26 + 8 + 8;
+
+/// Header of an A-MSDU subframe.
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct SubframeHeader {
+    addrs: EthernetAddrs,
+    /// Length of the LLC frame that follows, without padding.
+    len: U16,
+}
 
 /// Parse one IEEE 802.11 A-MSDU subframe at the start of `buf`, writing the
 /// decapsulated Ethernet II frame into `out` and returning `(eth_len, next_offset)`.
@@ -18,37 +32,34 @@ pub(super) fn parse_subframe(
     local_mac: &[u8; 6],
     out: &mut [u8],
 ) -> Option<(usize, usize)> {
-    if buf.len() < 22 {
-        return None;
-    }
-    let da = &buf[0..6];
-    let sa = &buf[6..12];
+    let (header, rest) = SubframeHeader::ref_from_prefix(buf).ok()?;
+    let addrs = &header.addrs;
     // Reject spoofed A-MSDU where an LLC/SNAP header is reinterpreted as DA (CVE-2020-24588).
-    if da == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
+    if addrs.dst == LLC_SNAP {
         return None;
     }
-    let sub_len = usize::from(u16::from_be_bytes([buf[12], buf[13]]));
-    if sub_len < 8 || 14 + sub_len > buf.len() {
-        return None;
-    }
-    let llc = &buf[14..14 + sub_len];
-    if llc[0..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
-        return None;
-    }
-    let eth_len = 12 + (sub_len - 6);
-    let total = 14 + sub_len;
-    let next = if total < buf.len() {
-        total.next_multiple_of(4).min(buf.len())
-    } else {
-        buf.len()
-    };
-    if (da != local_mac && (da[0] & 1) == 0) || eth_len > out.len() {
+    let llc = rest.get(..usize::from(header.len.get()))?;
+    let payload = strip_snap(llc)?;
+    // Every subframe but the last is padded to a multiple of 4.
+    let next = (size_of::<SubframeHeader>() + llc.len())
+        .next_multiple_of(4)
+        .min(buf.len());
+    if addrs.dst != *local_mac && !is_group(&addrs.dst) {
         return Some((0, next));
     }
-    out[0..6].copy_from_slice(da);
-    out[6..12].copy_from_slice(sa);
-    out[12..eth_len].copy_from_slice(&llc[6..]);
-    Some((eth_len, next))
+    let len = Writer::new(out).put(addrs).put(payload).finish();
+    Some((len.unwrap_or(0), next))
+}
+
+/// Whether an Ethernet II frame holds UDP over IPv4 or IPv6.
+fn is_udp(eth: &[u8]) -> bool {
+    const UDP: u8 = 17;
+    let protocol = match eth.get(size_of::<EthernetAddrs>()..) {
+        Some([0x08, 0x00, ip @ ..]) => ip.get(9),
+        Some([0x86, 0xDD, ip @ ..]) => ip.get(6),
+        _ => None,
+    };
+    protocol == Some(&UDP)
 }
 
 /// Cached staging area. Allocate in a ConstStaticCell, not on the ISR stack.
@@ -67,12 +78,16 @@ impl TxStorage {
         }
     }
 
-    fn subframe(out: &mut [u8], eth: &[u8]) {
-        let len = eth.len() + 8;
-        out[..12].copy_from_slice(&eth[..12]);
-        out[12..14].copy_from_slice(&((len - 14) as u16).to_be_bytes());
-        out[14..20].copy_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0]);
-        out[20..len].copy_from_slice(&eth[12..]);
+    /// Add `eth` as one subframe.
+    fn subframe(w: &mut Writer<'_>, eth: &[u8]) -> Option<()> {
+        let (addrs, payload) = EthernetAddrs::ref_from_prefix(eth).ok()?;
+        let len = (LLC_SNAP.len() + payload.len()) as u16;
+        w.put(&SubframeHeader {
+            addrs: *addrs,
+            len: len.into(),
+        });
+        w.put(&LLC_SNAP).put(payload);
+        Some(())
     }
 
     fn single(&mut self, wifi: &mut Wifi<'_>, n: usize) -> Result<(), Error> {
@@ -83,27 +98,29 @@ impl TxStorage {
     fn pair(&mut self, wifi: &mut Wifi<'_>, n: usize, eth: &[u8]) -> Result<(), Error> {
         let first = n + 8;
         let offset = first.next_multiple_of(4);
-        let mut hdr = [0; 26];
-        hdr[..2].copy_from_slice(&[0x88, 1]);
-        hdr[4..10].copy_from_slice(&wifi.bssid);
-        hdr[10..16].copy_from_slice(&wifi.mac);
-        // Infrastructure ToDS A-MSDU: addr3 is the BSSID, not an inner DA.
-        hdr[16..22].copy_from_slice(&wifi.bssid);
-        hdr[22..24].copy_from_slice(wifi.next_qos_sequence().as_bytes());
-        hdr[24] = 0x80;
+        let sequence = wifi.next_qos_sequence();
+        // addr3 of an A-MSDU to the access point is the BSSID, not an inner destination.
+        let header = QosHeader {
+            header: Header {
+                flags: Flags::TO_DS,
+                ..Header::new(Kind::QOS_DATA, wifi.bssid, wifi.mac, wifi.bssid, sequence)
+            },
+            control: QosControl::new(0, true),
+        };
         let len = wifi
             .ccmp
             .as_mut()
             .ok_or(Error::ConnectFailed)?
             .encrypt_data_mpdu(
-                &hdr,
+                header.as_bytes(),
                 offset + eth.len() + 8,
                 &mut self.encrypted.0,
                 &mut wifi.crypto,
-                |body| {
-                    Self::subframe(&mut body[..first], &self.first[..n]);
-                    body[first..offset].fill(0);
-                    Self::subframe(&mut body[offset..], eth);
+                |w| {
+                    let padding = [0u8; 3];
+                    let _ = Self::subframe(w, &self.first[..n]);
+                    w.put(&padding[..offset - first]);
+                    let _ = Self::subframe(w, eth);
                 },
             )
             .ok_or(Error::InvalidFrame)?;
@@ -146,15 +163,11 @@ impl Wifi<'_> {
             && self.mode != Mode::Legacy
             && self.ccmp.is_some()
             && (512..=MTU).contains(&eth.len())
-            && eth[0] & 1 == 0
-            && eth[6..12] == self.mac
+            && EthernetAddrs::ref_from_prefix(eth)
+                .is_ok_and(|(addrs, _)| !is_group(&addrs.dst) && addrs.src == self.mac)
             // Keep TCP segments independently retryable. Losing a pair
             // removes two adjacent segments from the same congestion window.
-            && match &eth[12..14] {
-                [0x08, 0] => eth[23] == 17,
-                [0x86, 0xdd] => eth[20] == 17,
-                _ => false,
-            };
+            && is_udp(eth);
         let paired = if let Some(n) = buf.held.take() {
             if bulk && buf.first[..6] == eth[..6] {
                 super::account_tx(buf.pair(self, n, eth));
@@ -206,8 +219,8 @@ mod tests {
         let offset = first.next_multiple_of(4);
         let second = eth2.len() + 8;
         let mut amsdu = [0u8; 256];
-        TxStorage::subframe(&mut amsdu[..first], &eth1);
-        TxStorage::subframe(&mut amsdu[offset..offset + second], &eth2);
+        TxStorage::subframe(&mut Writer::new(&mut amsdu[..first]), &eth1);
+        TxStorage::subframe(&mut Writer::new(&mut amsdu[offset..offset + second]), &eth2);
         let body = &amsdu[..offset + second];
 
         let mut out = [0u8; 1536];
@@ -230,7 +243,7 @@ mod tests {
         let mut other = eth1;
         other[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
         let mut buf = [0u8; 128];
-        TxStorage::subframe(&mut buf[..first], &other);
+        TxStorage::subframe(&mut Writer::new(&mut buf[..first]), &other);
         assert_eq!(
             parse_subframe(&buf[..first], &local, &mut out),
             Some((0, first))

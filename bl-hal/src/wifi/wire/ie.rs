@@ -178,3 +178,27 @@ impl HeOperation {
     /// Parameters octet 0: stations must use target wake time.
     pub(crate) const TWT_REQUIRED: u8 = 1 << 3;
 }
+
+/// Length of the BIP-CMAC-128 message integrity code.
+#[cfg(feature = "wifi-wpa3")]
+pub(crate) const BIP_MIC_LEN: usize = 8;
+
+/// Management MIC element with its ID and length. It ends every protected group-addressed
+/// management frame.
+#[cfg(feature = "wifi-wpa3")]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct Mmie {
+    pub id: u8,
+    pub len: u8,
+    pub key_id: U16,
+    /// Little-endian packet number.
+    pub ipn: [u8; 6],
+    pub mic: [u8; BIP_MIC_LEN],
+}
+
+#[cfg(feature = "wifi-wpa3")]
+impl Mmie {
+    pub(crate) const ID: u8 = 76;
+    pub(crate) const LEN: u8 = (size_of::<Self>() - 2) as u8;
+}
