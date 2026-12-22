@@ -588,6 +588,15 @@ pub(super) fn negotiated(ies: &[u8]) -> Mode {
     Mode::Ht20
 }
 
+#[cfg(fuzzing)]
+pub(super) fn fuzz(data: &[u8]) {
+    let _ = PeerPhy::parse(data);
+    let _ = block_ack::Request::ref_from_prefix(data);
+    let _ = AddbaRequest::ref_from_prefix(data);
+    let _ = AddbaResponse::ref_from_prefix(data);
+    let _ = Delba::ref_from_prefix(data);
+}
+
 impl Wifi<'_> {
     /// Track BSS parameters from the association response and subsequent
     /// beacons. Only AC_BE is used; do not program other ACs or MU-EDCA.

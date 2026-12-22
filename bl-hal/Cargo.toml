@@ -54,6 +54,10 @@ bl-metadata = { path = "../bl-metadata" }
 proc-macro2 = "1.0"
 quote = "1.0"
 
+[lints.rust]
+# Set by cargo fuzz.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [features]
 default = ["embassy", "rt", "time-driver-mtime"]
 rt = ["dep:riscv-rt", "bl-metapac/rt", "riscv/critical-section-single-hart"]

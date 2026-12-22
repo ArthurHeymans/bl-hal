@@ -63,3 +63,25 @@ jobs:
       - name: Build and clippy host tool (bl-usb-load)
         run: |
           (cd tools/bl-usb-load && cargo clippy --release -- -D warnings && cargo build --release)
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bl-hal/fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz the Wi-Fi parsers
+        working-directory: bl-hal
+        run: |
+          for target in parsers softap; do
+            mkdir -p "fuzz/corpus/$target"
+            # The prebuilt cargo-fuzz would default to its own musl target.
+            cargo fuzz run --target x86_64-unknown-linux-gnu "$target" \
+              "fuzz/corpus/$target" "fuzz/seeds/$target" -- -max_total_time=60
+          done

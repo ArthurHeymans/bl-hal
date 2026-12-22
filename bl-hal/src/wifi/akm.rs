@@ -131,3 +131,80 @@ pub(crate) fn write_h2e(w: &mut Writer<'_>) {
         w.put(&ie::RSNXE_H2E);
     });
 }
+
+#[cfg(all(test, feature = "wifi-wpa3"))]
+mod tests {
+    use super::super::wire::eapol::Message;
+    use super::super::wire::kde::{self, Gtk, Igtk};
+    use super::*;
+    use crate::wifi_wpa2::{SoftCrypto, aes_key_unwrap, derive_pmk};
+
+    /// Follow a handshake between wpa_supplicant 2.12 as access point and a BL618 station.
+    /// The expected keys come from an independent decoder. `capture` holds the four EAPOL frames back to back. Returns the decrypted key data.
+    fn replay(akm: Akm, pmk: &[u8; 32], capture: &[u8]) -> ([u8; 256], usize) {
+        let crypto = &mut SoftCrypto;
+        let mut rest = capture;
+        let [m1, m2, m3, m4] =
+            [Message::M1, Message::M2, Message::M3, Message::M4].map(|expected| {
+                let frame = KeyFrame::parse(rest).expect("EAPOL-Key frame");
+                assert_eq!(frame.message, expected);
+                rest = &rest[frame.authenticated.len()..];
+                frame
+            });
+        assert!(rest.is_empty());
+
+        let context = KeyContext {
+            authenticator: &[0x98, 0x5f, 0x41, 0x18, 0x76, 0x17],
+            supplicant: &[0x7c, 0x3e, 0x82, 0x65, 0xd8, 0x9d],
+            anonce: &m1.header.nonce,
+            snonce: &m2.header.nonce,
+        };
+        let ptk = akm.derive_ptk(pmk, &context, crypto).unwrap();
+        for frame in [&m2, &m3, &m4] {
+            assert!(akm.verify(&ptk.kck, frame, crypto));
+        }
+        let mut forged = [0; 256];
+        let forged = &mut forged[..m3.authenticated.len()];
+        forged.copy_from_slice(m3.authenticated);
+        *forged.last_mut().unwrap() ^= 1;
+        assert!(!akm.verify(&ptk.kck, &KeyFrame::parse(forged).unwrap(), crypto));
+
+        let mut plain = [0; 256];
+        let len = aes_key_unwrap(&ptk.kek, m3.data, &mut plain, crypto).expect("key data");
+        (plain, len)
+    }
+
+    #[test]
+    fn captured_wpa2_handshake_yields_the_group_key() {
+        let pmk = derive_pmk(b"hwt-test-pass", b"hwt-host", &mut SoftCrypto).unwrap();
+        let capture = include_bytes!("../../tests/data/handshake-wpa2.bin");
+        let (plain, len) = replay(Akm::Psk, &pmk, capture);
+        let gtk: &Gtk = kde::find(&plain[..len]).expect("GTK");
+        assert_eq!(
+            (gtk.key_id(), u128::from_be_bytes(gtk.key)),
+            (2, 0x37421d3c_4c5afff2_119507b9_7b8e09c5)
+        );
+    }
+
+    #[test]
+    fn captured_wpa3_handshake_yields_both_group_keys() {
+        // SAE derives a fresh PMK for each session.
+        let pmk = [
+            0xce, 0x61, 0xf7, 0xd3, 0xb8, 0x61, 0x7f, 0x12, 0x57, 0x78, 0xed, 0x3a, 0x56, 0x5f,
+            0x5e, 0x30, 0x91, 0x30, 0xf5, 0x61, 0xf3, 0xe3, 0xae, 0x85, 0x80, 0xcd, 0x18, 0x60,
+            0x0c, 0xdc, 0x5b, 0xf8,
+        ];
+        let capture = include_bytes!("../../tests/data/handshake-wpa3.bin");
+        let (plain, len) = replay(Akm::Sae, &pmk, capture);
+        let gtk: &Gtk = kde::find(&plain[..len]).expect("GTK");
+        let igtk: &Igtk = kde::find(&plain[..len]).expect("IGTK");
+        assert_eq!(
+            (gtk.key_id(), u128::from_be_bytes(gtk.key)),
+            (2, 0x27e28725_b1e06fb5_c0ca5d0e_b296a74a)
+        );
+        assert_eq!(
+            (igtk.key_id.get(), u128::from_be_bytes(igtk.key)),
+            (5, 0x5b76bbab_44c074ec_bed6e45f_169ac3e3)
+        );
+    }
+}
