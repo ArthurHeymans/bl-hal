@@ -94,12 +94,7 @@ impl Station {
                 timeout_ms,
             );
         }
-        wifi.connect_wpa2(
-            &self.ap,
-            self.target.passphrase,
-            nonce,
-            timeout_ms,
-        )
+        wifi.connect_wpa2(&self.ap, self.target.passphrase, nonce, timeout_ms)
     }
 }
 
@@ -659,7 +654,8 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
             beacon_interval_tu: 100,
             security,
         };
-        let mut ap = SoftAp::new(mac, &cfg, SoftApEntropy { gtk, igtk, secret }).expect("softap init");
+        let mut ap =
+            SoftAp::new(mac, &cfg, SoftApEntropy { gtk, igtk, secret }).expect("softap init");
         wifi.set_ap_mode(cfg.channel).expect("ap mode");
         let ap_ip = [10u8, 61, 8, 1];
         line.clear();

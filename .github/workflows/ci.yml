@@ -19,6 +19,14 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
 
+      # bl-metadata and bl-metapac are generated and formatted by prettyplease.
+      - name: Format
+        run: |
+          cargo fmt --check -p bl-data -p bl-hal
+          for dir in bl-hal/examples/* tools/bl-usb-load; do
+            (cd "$dir" && cargo fmt --check)
+          done
+
       - name: Verify bl-data regeneration is up to date
         run: |
           cargo run -p bl-data

@@ -215,7 +215,9 @@ mod e907 {
             );
         };
     }
-    trap_entry!(ra, t0, t1, t2, t3, t4, t5, t6, a0, a1, a2, a3, a4, a5, a6, a7);
+    trap_entry!(
+        ra, t0, t1, t2, t3, t4, t5, t6, a0, a1, a2, a3, a4, a5, a6, a7
+    );
 
     // `Registers` mirrors `riscv_rt::TrapFrame` so frames are interchangeable.
     macro_rules! same_layout {
@@ -227,7 +229,9 @@ mod e907 {
             };
         };
     }
-    same_layout!(ra, t0, t1, t2, t3, t4, t5, t6, a0, a1, a2, a3, a4, a5, a6, a7);
+    same_layout!(
+        ra, t0, t1, t2, t3, t4, t5, t6, a0, a1, a2, a3, a4, a5, a6, a7
+    );
 
     unsafe extern "C" {
         fn _start_trap();

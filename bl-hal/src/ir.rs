@@ -682,7 +682,10 @@ mod tests {
     #[test]
     fn ir_clock_div_validates_bounds() {
         assert_eq!(ir_clock_div(40_000_000, 2_000_000), Ok((19, 2_000_000)));
-        assert_eq!(ir_clock_div(40_000_000, 0), Err(ConfigError::ClockOutOfRange));
+        assert_eq!(
+            ir_clock_div(40_000_000, 0),
+            Err(ConfigError::ClockOutOfRange)
+        );
         assert_eq!(
             ir_clock_div(40_000_000, 100_000),
             Err(ConfigError::ClockOutOfRange)

@@ -234,7 +234,9 @@ pub struct OwnedBleCrypto<'d> {
 #[cfg(feature = "ble-hci")]
 impl BleCrypto for OwnedBleCrypto<'_> {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), BleError> {
-        self.trng.fill_bytes(buf).map_err(|_| BleError::CryptoFailed)
+        self.trng
+            .fill_bytes(buf)
+            .map_err(|_| BleError::CryptoFailed)
     }
     fn encrypt_ecb(
         &mut self,
@@ -539,14 +541,17 @@ impl<'d> Ble<'d> {
         // Build circular 8-entry RX descriptor ring at 0x0608 (word ptr 0x182).
         for i in 0..EM_RXDESC_COUNT {
             let desc = EM_RXDESC_BASE + i * EM_RXDESC_STRIDE;
-            let next_word = EM_RXDESC_WORD_BASE + (((i + 1) % EM_RXDESC_COUNT) * (EM_RXDESC_STRIDE / 4)) as u16;
+            let next_word =
+                EM_RXDESC_WORD_BASE + (((i + 1) % EM_RXDESC_COUNT) * (EM_RXDESC_STRIDE / 4)) as u16;
             let buf_byte = EM_RXBUF_BASE + (i as u16) * EM_RXBUF_STRIDE;
             em::write_u16(desc, next_word);
             em::write_u16(desc + 0x14, buf_byte);
         }
 
         // 4. Program RW-BLE baseband & radio timing registers (`lld_init` + `rf_reset`).
-        pac::BLE.ble_cntl().write_value(pac::ble::regs::BleCntl(0x0050_0607));
+        pac::BLE
+            .ble_cntl()
+            .write_value(pac::ble::regs::BleCntl(0x0050_0607));
         pac::BLE.ble_int_cntl0().write_value(0x0001_001E);
         pac::BLE.ble_timgen_cntl().write_value(0xFF96_02EE);
         pac::BLE
@@ -554,9 +559,13 @@ impl<'d> Ble<'d> {
             .write_value((EM_WL_COUNT << 16) | (EM_WL_WORD_BASE as u32));
         pac::BLE.ble_wl_ptr().write_value(EM_WL_WORD_BASE as u32);
         pac::BLE.ble_wl_nbdev().write_value(EM_WL_COUNT);
-        pac::BLE.ble_ral_cntl().write_value(0x0002_0000 | (EM_RAL_WORD_BASE as u32));
+        pac::BLE
+            .ble_ral_cntl()
+            .write_value(0x0002_0000 | (EM_RAL_WORD_BASE as u32));
         pac::BLE.ble_ral_ptr().write_value(EM_RAL_WORD_BASE as u32);
-        pac::BLE.ble_curr_rx_desc_ptr().write_value(EM_RXDESC_WORD_BASE as u32);
+        pac::BLE
+            .ble_curr_rx_desc_ptr()
+            .write_value(EM_RXDESC_WORD_BASE as u32);
         pac::BLE.ble_adv_tim().write_value(0);
 
         pac::BLE.ble_radio_txrx_tim0().write_value(0x0050_0350);
@@ -578,9 +587,7 @@ impl<'d> Ble<'d> {
         pac::BLE
             .ble_search_timeout()
             .modify(|v| *v = (*v & !0xFF) | 0x01);
-        pac::BLE
-            .ble_coex_cntl0()
-            .modify(|v| *v &= 0xFC00_FFFF);
+        pac::BLE.ble_coex_cntl0().modify(|v| *v &= 0xFC00_FFFF);
         // Enable BLE/WLAN coexistence interface (`rwip_wlcoex_set`: 0x2800_0950).
         pac::BLE
             .ble_coex_if_cntl0()
@@ -665,7 +672,11 @@ impl<'d> Ble<'d> {
         em::write_u16(EM_TXDESC_BASE + 0x02, txphadv);
         em::write_u16(
             EM_TXDESC_BASE + 0x04,
-            if adv_data.is_empty() { 0 } else { EM_ADV_TXBUF_OFFSET },
+            if adv_data.is_empty() {
+                0
+            } else {
+                EM_ADV_TXBUF_OFFSET
+            },
         );
 
         // Configure CS[0] for legacy advertising (`CS_FMT_ADV`).
@@ -675,9 +686,18 @@ impl<'d> Ble<'d> {
         em::write_u16(cs, CS_FMT_ADV);
         em::write_u16(cs + 0x02, (cs_idx << 8) | 0x0020 | (addr_type as u16));
         em::write_u16(cs + 0x06, 0x0000); // 1M PHY (tx/rx rate = 0)
-        em::write_u16(cs + 0x08, u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]));
-        em::write_u16(cs + 0x0A, u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]));
-        em::write_u16(cs + 0x0C, u16::from_le_bytes([self.bd_addr.0[4], self.bd_addr.0[5]]));
+        em::write_u16(
+            cs + 0x08,
+            u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]),
+        );
+        em::write_u16(
+            cs + 0x0A,
+            u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]),
+        );
+        em::write_u16(
+            cs + 0x0C,
+            u16::from_le_bytes([self.bd_addr.0[4], self.bd_addr.0[5]]),
+        );
         em::write_u16(cs + 0x0E, ADV_ACCESS_ADDR_LO);
         em::write_u16(cs + 0x10, ADV_ACCESS_ADDR_HI);
         em::write_u16(cs + 0x12, ADV_CRC_INIT_LO);
@@ -809,7 +829,11 @@ impl<'d> Ble<'d> {
         em::write_u16(EM_TXDESC_BASE + 0x02, adv_ph);
         em::write_u16(
             EM_TXDESC_BASE + 0x04,
-            if adv_data.is_empty() { 0 } else { EM_ADV_TXBUF_OFFSET },
+            if adv_data.is_empty() {
+                0
+            } else {
+                EM_ADV_TXBUF_OFFSET
+            },
         );
 
         // TXDESC[1]: SCAN_RSP (NEXTPTR -> 0).
@@ -833,9 +857,18 @@ impl<'d> Ble<'d> {
         em::write_u16(cs, CS_FMT_ADV);
         em::write_u16(cs + 0x02, (cs_idx << 8) | 0x0020 | (addr_type as u16));
         em::write_u16(cs + 0x06, 0x0000); // 1M PHY
-        em::write_u16(cs + 0x08, u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]));
-        em::write_u16(cs + 0x0A, u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]));
-        em::write_u16(cs + 0x0C, u16::from_le_bytes([self.bd_addr.0[4], self.bd_addr.0[5]]));
+        em::write_u16(
+            cs + 0x08,
+            u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]),
+        );
+        em::write_u16(
+            cs + 0x0A,
+            u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]),
+        );
+        em::write_u16(
+            cs + 0x0C,
+            u16::from_le_bytes([self.bd_addr.0[4], self.bd_addr.0[5]]),
+        );
         em::write_u16(cs + 0x0E, ADV_ACCESS_ADDR_LO);
         em::write_u16(cs + 0x10, ADV_ACCESS_ADDR_HI);
         em::write_u16(cs + 0x12, ADV_CRC_INIT_LO);
@@ -935,7 +968,10 @@ impl<'d> Ble<'d> {
     }
 
     /// Enter a plaintext peripheral BLE connection from a received [`ConnectRequest`].
-    pub fn accept_connection<'a>(&'a mut self, req: &ConnectRequest) -> BleConnection<'a, 'd, Plain> {
+    pub fn accept_connection<'a>(
+        &'a mut self,
+        req: &ConnectRequest,
+    ) -> BleConnection<'a, 'd, Plain> {
         self.accept_connection_inner(req)
     }
 
@@ -972,15 +1008,20 @@ impl<'d> Ble<'d> {
         em::write_u16(cs + 0x10, (req.access_addr >> 16) as u16);
         em::write_u16(cs + 0x12, (req.crc_init & 0xFFFF) as u16);
         em::write_u16(cs + 0x14, ((req.crc_init >> 16) & 0xFF) as u16);
-        let hopcntl = 0x8000
-            | (if req.ch_sel_2 { 1u16 << 13 } else { 0 })
-            | (((req.hop & 0x1F) as u16) << 8);
+        let hopcntl =
+            0x8000 | (if req.ch_sel_2 { 1u16 << 13 } else { 0 }) | (((req.hop & 0x1F) as u16) << 8);
         em::write_u16(cs + 0x18, hopcntl);
         em::write_u16(cs + 0x1A, ((self.tx_power_dbm as u16) << 2) & 0x7F);
         em::write_u16(cs + 0x1C, 0x0001); // TXDESC_CNT = 1
         em::write_u16(cs + 0x24, EM_CON_TXDESC_WORD_BASE);
-        em::write_u16(cs + 0x32, u16::from_le_bytes([req.ch_map[0], req.ch_map[1]]));
-        em::write_u16(cs + 0x34, u16::from_le_bytes([req.ch_map[2], req.ch_map[3]]));
+        em::write_u16(
+            cs + 0x32,
+            u16::from_le_bytes([req.ch_map[0], req.ch_map[1]]),
+        );
+        em::write_u16(
+            cs + 0x34,
+            u16::from_le_bytes([req.ch_map[2], req.ch_map[3]]),
+        );
         em::write_u16(cs + 0x36, (req.ch_map[4] & 0x1F) as u16);
         em::write_u16(cs + 0x38, MAX_DATA_PDU_LEN as u16);
         em::write_u16(cs + 0x3A, 0x0000);
@@ -1099,7 +1140,12 @@ impl<'d> Ble<'d> {
         }
     }
 
-    fn start_scan(&mut self, scan_type: ScanType, addr_type: AddrType, window_ms: u16) -> (u8, u32) {
+    fn start_scan(
+        &mut self,
+        scan_type: ScanType,
+        addr_type: AddrType,
+        window_ms: u16,
+    ) -> (u8, u32) {
         let window_us = (window_ms.clamp(1, 500) as u32) * 1_000;
         let cs_idx: u16 = 1;
         let cs = EM_CS_BASE + (cs_idx as usize) * EM_CS_STRIDE;
@@ -1113,7 +1159,8 @@ impl<'d> Ble<'d> {
                 let mut scan_req = [0u8; 12];
                 scan_req[0..6].copy_from_slice(&self.bd_addr.0);
                 em::write_bytes(EM_ADV_TXBUF_OFFSET as usize, &scan_req);
-                let txphadv = (12u16 << 8) | ((addr_type as u16) << 6) | (AdvPduType::ScanReq as u16);
+                let txphadv =
+                    (12u16 << 8) | ((addr_type as u16) << 6) | (AdvPduType::ScanReq as u16);
                 em::write_u16(EM_TXDESC_BASE, 0x0000);
                 em::write_u16(EM_TXDESC_BASE + 0x02, txphadv);
                 em::write_u16(EM_TXDESC_BASE + 0x04, EM_ADV_TXBUF_OFFSET);
@@ -1124,9 +1171,18 @@ impl<'d> Ble<'d> {
         em::write_u16(cs, fmt);
         em::write_u16(cs + 0x02, (cs_idx << 8) | 0x0020 | (addr_type as u16));
         em::write_u16(cs + 0x06, 0x1000); // 1M PHY
-        em::write_u16(cs + 0x08, u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]));
-        em::write_u16(cs + 0x0A, u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]));
-        em::write_u16(cs + 0x0C, u16::from_le_bytes([self.bd_addr.0[4], self.bd_addr.0[5]]));
+        em::write_u16(
+            cs + 0x08,
+            u16::from_le_bytes([self.bd_addr.0[0], self.bd_addr.0[1]]),
+        );
+        em::write_u16(
+            cs + 0x0A,
+            u16::from_le_bytes([self.bd_addr.0[2], self.bd_addr.0[3]]),
+        );
+        em::write_u16(
+            cs + 0x0C,
+            u16::from_le_bytes([self.bd_addr.0[4], self.bd_addr.0[5]]),
+        );
         em::write_u16(cs + 0x0E, ADV_ACCESS_ADDR_LO);
         em::write_u16(cs + 0x10, ADV_ACCESS_ADDR_HI);
         em::write_u16(cs + 0x12, ADV_CRC_INIT_LO);
@@ -1575,12 +1631,7 @@ pub struct BleConnection<'a, 'd, S = Plain> {
 }
 
 impl<S> BleConnection<'_, '_, S> {
-    fn queue_tx_raw(
-        &mut self,
-        llid: u8,
-        payload: &[u8],
-        is_acl: bool,
-    ) -> Result<usize, BleError> {
+    fn queue_tx_raw(&mut self, llid: u8, payload: &[u8], is_acl: bool) -> Result<usize, BleError> {
         if payload.len() > MAX_DATA_PDU_LEN {
             return Err(BleError::PayloadTooLong);
         }
@@ -1644,8 +1695,14 @@ impl<S> BleConnection<'_, '_, S> {
         if let Some(upd) = self.pending_ch_map
             && upd.instant == self.evt_cnt
         {
-            em::write_u16(cs + 0x32, u16::from_le_bytes([upd.ch_map[0], upd.ch_map[1]]));
-            em::write_u16(cs + 0x34, u16::from_le_bytes([upd.ch_map[2], upd.ch_map[3]]));
+            em::write_u16(
+                cs + 0x32,
+                u16::from_le_bytes([upd.ch_map[0], upd.ch_map[1]]),
+            );
+            em::write_u16(
+                cs + 0x34,
+                u16::from_le_bytes([upd.ch_map[2], upd.ch_map[3]]),
+            );
             em::write_u16(cs + 0x36, (upd.ch_map[4] & 0x1F) as u16);
             self.pending_ch_map = None;
         }
@@ -1799,7 +1856,9 @@ impl BleConnection<'_, '_, Plain> {
             sched_hs
         };
         let bw_us = win_us + 6_000;
-        let et_idx = self.ble.push_et(self.cs_idx, target_hs, self.anchor_hus, bw_us);
+        let et_idx = self
+            .ble
+            .push_et(self.cs_idx, target_hs, self.anchor_hus, bw_us);
 
         let mut rx_packets = 0u16;
         let mut rx_errors = 0u16;
@@ -1985,7 +2044,8 @@ impl BleConnection<'_, '_, Secured> {
             let nonce = ble_ccm_nonce(sess.tx_pkt_cnt, false, &sess.iv);
             // Match `queue_tx_raw` header encoding (`txphce = llid & 0x03`, RFU bits 5..7 are 0).
             let aad = [llid & 0x03];
-            let mic = crypto.ccm_encrypt_tag4(&sess.sk.0, &nonce, &aad, &mut enc[..payload.len()])?;
+            let mic =
+                crypto.ccm_encrypt_tag4(&sess.sk.0, &nonce, &aad, &mut enc[..payload.len()])?;
             enc[payload.len()..payload.len() + 4].copy_from_slice(&mic);
             sess.tx_pkt_cnt += 1;
             let queued = self.queue_tx_raw(llid, &enc[..payload.len() + 4], is_acl)?;
@@ -2000,7 +2060,9 @@ impl BleConnection<'_, '_, Secured> {
 
     fn queue_ctrl_or_defer(&mut self, pdu: &[u8], crypto: &mut impl BleCrypto) -> bool {
         if !self.pending_ctrl.is_empty()
-            || self.queue_tx_secured(LLID_CTRL, pdu, false, crypto).is_err()
+            || self
+                .queue_tx_secured(LLID_CTRL, pdu, false, crypto)
+                .is_err()
         {
             return self.pending_ctrl.push(pdu);
         }
@@ -2288,7 +2350,9 @@ impl BleConnection<'_, '_, Secured> {
             sched_hs
         };
         let bw_us = win_us + 6_000;
-        let et_idx = self.ble.push_et(self.cs_idx, target_hs, self.anchor_hus, bw_us);
+        let et_idx = self
+            .ble
+            .push_et(self.cs_idx, target_hs, self.anchor_hus, bw_us);
         let et_guard = embassy_hal_internal::drop::OnDrop::new(|| cancel_et_raw(et_idx));
 
         let mut rx_packets = 0u16;
@@ -2427,8 +2491,7 @@ impl BleConnection<'_, '_, Secured> {
         on_acl_rx: &mut impl FnMut(u8, &[u8]),
     ) {
         match self.enc {
-            LinkSecurity::Plaintext
-            | LinkSecurity::WaitingLtk { refresh: false, .. } => {
+            LinkSecurity::Plaintext | LinkSecurity::WaitingLtk { refresh: false, .. } => {
                 if llid == LLID_CTRL {
                     self.handle_llcp_secured(buf, crypto);
                 } else if llid == LLID_START || llid == LLID_CONT_OR_EMPTY {
@@ -2645,7 +2708,17 @@ impl BleConnection<'_, '_, Secured> {
             // Byte 0: bit 0 = LE Encryption (0x01), bit 5 = LE Data Packet Length Extension (0x20).
             // Byte 1: bit 0 = LE 2M PHY (0x01).
             LL_FEATURE_REQ => {
-                let rsp = [LL_FEATURE_RSP, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                let rsp = [
+                    LL_FEATURE_RSP,
+                    0x21,
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                ];
                 self.queue_ctrl_or_defer(&rsp, crypto);
             }
             LL_VERSION_IND => {
@@ -2705,15 +2778,8 @@ impl BleConnection<'_, '_, Secured> {
                     });
                 }
             }
-            LL_CONN_UPDATE_IND
-            | LL_CHANNEL_MAP_IND
-            | LL_TERMINATE_IND
-            | LL_UNKNOWN_RSP
-            | LL_FEATURE_RSP
-            | LL_REJECT_IND
-            | 0x11
-            | LL_PING_RSP
-            | LL_PHY_RSP => {
+            LL_CONN_UPDATE_IND | LL_CHANNEL_MAP_IND | LL_TERMINATE_IND | LL_UNKNOWN_RSP
+            | LL_FEATURE_RSP | LL_REJECT_IND | 0x11 | LL_PING_RSP | LL_PHY_RSP => {
                 self.handle_llcp_common(pdu);
             }
             other => {

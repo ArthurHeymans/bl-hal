@@ -437,8 +437,10 @@ impl<'d, M: Mode> I2s<'d, M> {
             return Err(ConfigError::InvalidLrMergeWidth);
         }
         let is_dsp = matches!(config.format, Format::DspShortSync | Format::DspLongSync);
-        if matches!(config.channels, Channels::Ch3 | Channels::Ch4 | Channels::Ch6)
-            && (!is_dsp || config.frame_width != config.data_width)
+        if matches!(
+            config.channels,
+            Channels::Ch3 | Channels::Ch4 | Channels::Ch6
+        ) && (!is_dsp || config.frame_width != config.data_width)
         {
             return Err(ConfigError::InvalidChannelFormat);
         }
@@ -681,7 +683,10 @@ mod tests {
         assert_eq!(bclk_dividers(12_288_000, 1_536_000), Ok((3, 3)));
         // 12.288 MHz / 512 kHz (16 kHz 16-bit stereo) = 24 => total=22 => (11, 11)
         assert_eq!(bclk_dividers(12_288_000, 512_000), Ok((11, 11)));
-        assert_eq!(bclk_dividers(12_288_000, 0), Err(ConfigError::InvalidBclkFreq));
+        assert_eq!(
+            bclk_dividers(12_288_000, 0),
+            Err(ConfigError::InvalidBclkFreq)
+        );
         assert_eq!(
             bclk_dividers(12_288_000, 10_000_000),
             Err(ConfigError::InvalidBclkFreq)

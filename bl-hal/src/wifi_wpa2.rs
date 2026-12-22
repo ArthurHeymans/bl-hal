@@ -237,9 +237,7 @@ impl CryptoBackend for WifiCrypto<'_> {
                 Ok(())
             }
             Self::Shared => {
-                *out = crate::crypto::with_sha(|sha| {
-                    sha.pbkdf2_hmac_sha1(passphrase, ssid, 4096)
-                })?;
+                *out = crate::crypto::with_sha(|sha| sha.pbkdf2_hmac_sha1(passphrase, ssid, 4096))?;
                 Ok(())
             }
         }
@@ -515,7 +513,9 @@ pub fn aes_key_unwrap(
             }
             let off = ((i - 1) as usize) * 8;
             blk_in[8..16].copy_from_slice(&out[off..off + 8]);
-            crypto.aes128_decrypt_block(kek, &blk_in, &mut blk_out).ok()?;
+            crypto
+                .aes128_decrypt_block(kek, &blk_in, &mut blk_out)
+                .ok()?;
             a.copy_from_slice(&blk_out[0..8]);
             out[off..off + 8].copy_from_slice(&blk_out[8..16]);
         }

@@ -4,9 +4,9 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use bl_hal::bind_interrupts;
 use bl_hal::ble::{self, BdAddr};
 use bl_hal::ble_hci::{self, BleHciRunner, HciState};
-use bl_hal::bind_interrupts;
 use bl_hal::efuse::Efuse;
 use bl_hal::interrupt::typelevel::Handler;
 use bl_hal::interrupt::{InterruptExt as _, Priority, Trigger};
@@ -69,9 +69,7 @@ static HCI_STATE: StaticCell<HciState> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 2>> = StaticCell::new();
 
 #[embassy_executor::task]
-async fn ble_runner_task(
-    mut ble_runner: BleHciRunner<'static, 'static, ble::SharedBleCrypto>,
-) {
+async fn ble_runner_task(mut ble_runner: BleHciRunner<'static, 'static, ble::SharedBleCrypto>) {
     ble_runner.run().await
 }
 
@@ -215,7 +213,8 @@ async fn trouble_task(p: bl_hal::Peripherals) {
                     GattConnectionEvent::PairingComplete { security_level, .. } => {
                         encrypted = security_level.encrypted();
                         line.clear();
-                        let _ = writeln!(line, "[TrouBLE] pairing complete (encrypted={encrypted})\r");
+                        let _ =
+                            writeln!(line, "[TrouBLE] pairing complete (encrypted={encrypted})\r");
                         let _ = console.write_all(line.as_bytes()).await;
                         let _ = console.flush().await;
                     }

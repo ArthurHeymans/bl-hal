@@ -347,7 +347,14 @@ impl SaeSession {
         // context = (own_scalar + peer_scalar) mod q
         let scalar_sum = (self.own_scalar + peer_scalar).to_bytes();
         let mut kck_pmk = [0u8; 64];
-        kdf_sha256(&keyseed, b"SAE KCK and PMK", &scalar_sum, &mut kck_pmk, crypto).ok()?;
+        kdf_sha256(
+            &keyseed,
+            b"SAE KCK and PMK",
+            &scalar_sum,
+            &mut kck_pmk,
+            crypto,
+        )
+        .ok()?;
         scrub_bytes(&mut keyseed);
 
         let mut kck = [0u8; 32];
@@ -743,11 +750,21 @@ pub fn derive_pt_h2e(
     );
 
     let mut val1 = crate::crypto::SecretBuf::<48>::zeroed();
-    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1[..], crypto)?;
+    hkdf_expand_sha256(
+        &pwd_seed,
+        b"SAE Hash to Element u1 P1",
+        &mut val1[..],
+        crypto,
+    )?;
     let p1 = sswu_map_to_p256(reduce_48_mod_p(&val1));
 
     let mut val2 = crate::crypto::SecretBuf::<48>::zeroed();
-    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2[..], crypto)?;
+    hkdf_expand_sha256(
+        &pwd_seed,
+        b"SAE Hash to Element u2 P2",
+        &mut val2[..],
+        crypto,
+    )?;
     let p2 = sswu_map_to_p256(reduce_48_mod_p(&val2));
 
     Ok((ProjectivePoint::from(p1) + ProjectivePoint::from(p2)).to_affine())
@@ -787,7 +804,8 @@ pub fn derive_pwe_h2e(
         sub[i] = d as u8;
         borrow = (d >> 8) & 1;
     }
-    let mut val_be = crate::crypto::SecretBuf::new(ct_select_32(u8::from(borrow != 0), &raw_val, &sub));
+    let mut val_be =
+        crate::crypto::SecretBuf::new(ct_select_32(u8::from(borrow != 0), &raw_val, &sub));
     scrub_bytes(&mut sub);
     // Add 1 (guaranteed not to overflow since val_be <= n - 2).
     let mut carry = 1u16;
@@ -1018,8 +1036,12 @@ mod tests {
         let ap = SaeSession::from_pt(&pt, &ap_mac, &sta_mac, [0x37u8; 32], [0x4Bu8; 32], &mut c)
             .expect("AP H2E session");
 
-        let sta_keys = sta.process_peer_commit(ap.own_commit(), &mut c).expect("STA keys");
-        let ap_keys = ap.process_peer_commit(sta.own_commit(), &mut c).expect("AP keys");
+        let sta_keys = sta
+            .process_peer_commit(ap.own_commit(), &mut c)
+            .expect("STA keys");
+        let ap_keys = ap
+            .process_peer_commit(sta.own_commit(), &mut c)
+            .expect("AP keys");
         assert_eq!(sta_keys.pmk, ap_keys.pmk);
         assert_eq!(sta_keys.kck, ap_keys.kck);
         assert_eq!(sta_keys.pmkid, ap_keys.pmkid);

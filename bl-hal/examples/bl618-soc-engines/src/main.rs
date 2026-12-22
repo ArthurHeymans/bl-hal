@@ -242,7 +242,10 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
     jpeg_out.fill(0);
     let gray_res = mjpeg.encode_packed(gray_in, jpeg_out).await;
     let (gray_markers, gray_crc) = match gray_res {
-        Ok(n) => (check_jpeg_markers(jpeg_out, n), crc32_mjpeg_buf(jpeg_out, n)),
+        Ok(n) => (
+            check_jpeg_markers(jpeg_out, n),
+            crc32_mjpeg_buf(jpeg_out, n),
+        ),
         Err(_) => (false, 0),
     };
     let gray_pass = matches!(gray_res, Ok(n) if n > 100) && gray_markers;
@@ -266,7 +269,11 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
     }
     for y in 0..16usize {
         for x in 0..16usize {
-            let u = if (x + y).is_multiple_of(2) { 0x60 } else { 0xA0 };
+            let u = if (x + y).is_multiple_of(2) {
+                0x60
+            } else {
+                0xA0
+            };
             let v = if x < 8 { 0xB0 } else { 0x50 };
             nv12_uv.write_at((y * 16 + x) * 2, &[u, v]);
         }
@@ -279,7 +286,10 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
     jpeg_out.fill(0);
     let nv12_res = mjpeg.encode_semi_planar(nv12_y, nv12_uv, jpeg_out).await;
     let (nv12_markers, nv12_crc) = match nv12_res {
-        Ok(n) => (check_jpeg_markers(jpeg_out, n), crc32_mjpeg_buf(jpeg_out, n)),
+        Ok(n) => (
+            check_jpeg_markers(jpeg_out, n),
+            crc32_mjpeg_buf(jpeg_out, n),
+        ),
         Err(_) => (false, 0),
     };
     let nv12_pass = matches!(nv12_res, Ok(n) if n > 100) && nv12_markers;
@@ -332,7 +342,11 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
         let _ = writeln!(
             line,
             "[4b] eFuse DeviceInfo: pkg={:?} flash={:?} psram={:?} ver={} mac={:02x?}\r",
-            dev_info.package, dev_info.flash, dev_info.psram, dev_info.version, efuse.mac_address()
+            dev_info.package,
+            dev_info.flash,
+            dev_info.psram,
+            dev_info.version,
+            efuse.mac_address()
         );
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
@@ -525,9 +539,8 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
         .unwrap();
         let tx = [
             0x1111u32, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888, 0x9999, 0xAAAA,
-            0xBBBB, 0xCCCC, 0xDDDD, 0xEEEE, 0xF00D, 0xCAFE, 0x1234, 0x5678, 0x9ABC, 0xDEF0,
-            0x1357, 0x2468, 0x0F0F, 0xF0F0, 0xA5A5, 0x5A5A, 0x3C3C, 0xC3C3, 0x00FF, 0xFF00,
-            0xBEEF, 0xDEAD,
+            0xBBBB, 0xCCCC, 0xDDDD, 0xEEEE, 0xF00D, 0xCAFE, 0x1234, 0x5678, 0x9ABC, 0xDEF0, 0x1357,
+            0x2468, 0x0F0F, 0xF0F0, 0xA5A5, 0x5A5A, 0x3C3C, 0xC3C3, 0x00FF, 0xFF00, 0xBEEF, 0xDEAD,
         ];
         let mut rx = [0u32; 32];
         let t0 = embassy_time::Instant::now();
@@ -594,12 +607,15 @@ async fn soc_engines_task(p: bl_hal::Peripherals, spawner: Spawner) {
 
     // 11. MIPI DBI-C 4-wire async cmd+data and RGB565 pixel stream on P13(CS)/P12(SCL)/P15(DC)/P14(SDA)
     {
-        let mut dbi = Dbi::new_4wire(p.DBI, p13, p12, p15, p14, Irqs, dbi::Config::default())
-            .unwrap();
+        let mut dbi =
+            Dbi::new_4wire(p.DBI, p13, p12, p15, p14, Irqs, dbi::Config::default()).unwrap();
         let cmd_data = [0x01u8, 0x02, 0x03, 0x04, 0xAA, 0x55, 0xDE, 0xAD];
         let t0 = embassy_time::Instant::now();
-        let cmd_res =
-            with_timeout(Duration::from_millis(50), dbi.write_cmd_data(0x2A, &cmd_data)).await;
+        let cmd_res = with_timeout(
+            Duration::from_millis(50),
+            dbi.write_cmd_data(0x2A, &cmd_data),
+        )
+        .await;
         let cmd_us = t0.elapsed().as_micros();
 
         // 64 RGB565 pixels = 128 bytes + 1 cmd byte = 1032 bits @ 1 MHz ~ 1032 us.

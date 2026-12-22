@@ -436,11 +436,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                     )
                 };
                 let tx_fut = unsafe {
-                    tx_dma.write_to_periph(
-                        T::tx_dma_request(),
-                        regs.fifo_wdata().as_ptr(),
-                        w_chunk,
-                    )
+                    tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), w_chunk)
                 };
                 try_join_dma(rx_fut, tx_fut).await?;
             }

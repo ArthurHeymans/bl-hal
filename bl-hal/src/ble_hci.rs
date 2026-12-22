@@ -494,7 +494,9 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                         self.state.to_host.send(frame).await;
                     }
                     next_scan = Instant::now()
-                        + Duration::from_millis(u64::from(self.cfg.scan_interval_ms.clamp(20, 500)));
+                        + Duration::from_millis(u64::from(
+                            self.cfg.scan_interval_ms.clamp(20, 500),
+                        ));
                 } else {
                     self.cfg.scanning = false;
                 }
@@ -1159,9 +1161,7 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     .to_host
                     .send(encode_cmd_complete(
                         opcode,
-                        &[
-                            0x00, oct[0], oct[1], t[0], t[1], oct[0], oct[1], t[0], t[1],
-                        ],
+                        &[0x00, oct[0], oct[1], t[0], t[1], oct[0], oct[1], t[0], t[1]],
                     ))
                     .await;
             }
@@ -1201,8 +1201,16 @@ impl<'a, 'd, C: BleCrypto> BleHciRunner<'a, 'd, C> {
                     && let Some(c) = conn
                 {
                     let all_phys = params[2];
-                    let tx_phys = if all_phys & 0x01 != 0 { 0x03 } else { params[3] };
-                    let rx_phys = if all_phys & 0x02 != 0 { 0x03 } else { params[4] };
+                    let tx_phys = if all_phys & 0x01 != 0 {
+                        0x03
+                    } else {
+                        params[3]
+                    };
+                    let rx_phys = if all_phys & 0x02 != 0 {
+                        0x03
+                    } else {
+                        params[4]
+                    };
                     let st = if c.request_phy(tx_phys, rx_phys, sec).is_ok() {
                         0x00
                     } else {

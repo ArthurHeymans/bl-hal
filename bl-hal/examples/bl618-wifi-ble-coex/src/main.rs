@@ -4,9 +4,9 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use bl_hal::bind_interrupts;
 use bl_hal::ble::{self, BdAddr, SharedBleCrypto};
 use bl_hal::ble_hci::{self, BleHciRunner, HciState};
-use bl_hal::bind_interrupts;
 use bl_hal::efuse::Efuse;
 use bl_hal::interrupt::typelevel::Handler;
 use bl_hal::interrupt::{InterruptExt as _, Priority, Trigger};
@@ -96,10 +96,7 @@ async fn ble_runner_task(mut ble_runner: BleHciRunner<'static, 'static, SharedBl
 }
 
 #[embassy_executor::task]
-async fn coex_task(
-    p: bl_hal::Peripherals,
-    ble_spawner: embassy_executor::SendSpawner,
-) {
+async fn coex_task(p: bl_hal::Peripherals, ble_spawner: embassy_executor::SendSpawner) {
     let mut console = Uart::new(
         p.UART0,
         p.P21,

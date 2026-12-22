@@ -183,7 +183,8 @@ static LAST_PDS_EVENTS: AtomicU16 = AtomicU16::new(0);
 static LAST_HBN_STAT: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "embassy")]
-static HBN_WAKER: embassy_sync::waitqueue::AtomicWaker = embassy_sync::waitqueue::AtomicWaker::new();
+static HBN_WAKER: embassy_sync::waitqueue::AtomicWaker =
+    embassy_sync::waitqueue::AtomicWaker::new();
 
 /// Interrupt handler for `PDS_WAKEUP` (CLIC IRQ 66).
 pub struct PdsWakeupHandler {
@@ -361,9 +362,10 @@ pub fn sleep_pds1<L: EmLayout, S: WbState>(
     use crate::interrupt::typelevel::Interrupt as _;
 
     let (sleep_ticks_32k, sources_bits) = match wakeup {
-        PdsWakeup::Timed { ticks, extra } => {
-            (ticks.ticks(), (1 << 0) | extra.map_or(0, ExternalWakeup::bits))
-        }
+        PdsWakeup::Timed { ticks, extra } => (
+            ticks.ticks(),
+            (1 << 0) | extra.map_or(0, ExternalWakeup::bits),
+        ),
         PdsWakeup::External(src) => (0, src.bits()),
     };
 
@@ -480,7 +482,8 @@ pub fn enter_hbn(mode: Hibernation) -> ! {
     if let Some(delta) = rtc_ticks {
         hbn.rtc_time_h().modify(|w| w.set_latch(true));
         hbn.rtc_time_h().modify(|w| w.set_latch(false));
-        let now = (u64::from(hbn.rtc_time_h().read().val()) << 32) | u64::from(hbn.rtc_time_l().read());
+        let now =
+            (u64::from(hbn.rtc_time_h().read().val()) << 32) | u64::from(hbn.rtc_time_l().read());
         let target = now.wrapping_add(delta.get()) & 0x00FF_FFFF_FFFF;
         hbn.time_l().write_value(target as u32);
         hbn.time_h().write_value((target >> 32) as u32);
