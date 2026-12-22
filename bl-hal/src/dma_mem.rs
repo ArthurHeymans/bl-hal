@@ -118,17 +118,21 @@ impl<const N: usize> DmaBuf<N> {
         unsafe { copy_to_uncached(self.slot(offset, src.len()), src) }
     }
 
+    /// Store a fixed number of words at the word-aligned `offset`. Inlined for loops that hand
+    /// the engine a few words at a time, where a general copy would cost more than the engine.
+    #[inline(always)]
+    pub(crate) fn write_words<const W: usize>(&self, offset: usize, words: &[u32; W]) {
+        let dst = self.slot(offset, size_of::<[u32; W]>()).cast::<u32>();
+        for (i, word) in words.iter().enumerate() {
+            // SAFETY: `slot` checked the bounds and the alignment.
+            unsafe { dst.add(i).write_volatile(*word) };
+        }
+    }
+
     /// Load `dst.len()` bytes from the word-aligned `offset`.
     pub(crate) fn read(&self, offset: usize, dst: &mut [u8]) {
         // SAFETY: `slot` checks the bounds and the alignment.
         unsafe { copy_from_uncached(self.slot(offset, dst.len()), dst) }
-    }
-
-    /// Load `[u8; M]` from the word-aligned `offset`.
-    pub(crate) fn read_array<const M: usize>(&self, offset: usize) -> [u8; M] {
-        let mut out = [0; M];
-        self.read(offset, &mut out);
-        out
     }
 
     /// Overwrite the whole buffer with zeros, for example to drop key material.
@@ -136,7 +140,7 @@ impl<const N: usize> DmaBuf<N> {
         self.write(0, &[0; N]);
     }
 
-    #[inline]
+    #[inline(always)]
     fn slot(&self, offset: usize, len: usize) -> *mut u8 {
         assert!(offset.is_multiple_of(4) && offset <= N && len <= N - offset);
         // SAFETY: the offset is in bounds.
