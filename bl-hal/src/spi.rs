@@ -199,23 +199,26 @@ struct Exchange {
 
 impl Exchange {
     /// Queue TX bytes without outrunning the RX FIFO, then take what has arrived.
+    ///
+    /// Pending means that bytes are on the bus, so the RX interrupt will fire.
     fn step(&mut self, regs: pac::spi::Spi, data: &mut impl Duplex) -> Poll<()> {
-        while self.sent < self.len
-            && self.sent - self.received < SPI_FIFO_DEPTH
-            && regs.fifo_config_1().read().tx_fifo_cnt() > 0
-        {
-            regs.fifo_wdata().write_value(u32::from(data.tx(self.sent)));
-            self.sent += 1;
+        while self.received < self.len {
+            while self.sent < self.len
+                && self.sent - self.received < SPI_FIFO_DEPTH
+                && regs.fifo_config_1().read().tx_fifo_cnt() > 0
+            {
+                regs.fifo_wdata().write_value(u32::from(data.tx(self.sent)));
+                self.sent += 1;
+            }
+            while self.received < self.len && regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+                data.rx(self.received, regs.fifo_rdata().read() as u8);
+                self.received += 1;
+            }
+            if self.received < self.sent {
+                return Poll::Pending;
+            }
         }
-        while self.received < self.len && regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
-            data.rx(self.received, regs.fifo_rdata().read() as u8);
-            self.received += 1;
-        }
-        if self.received == self.len {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
+        Poll::Ready(())
     }
 }
 
