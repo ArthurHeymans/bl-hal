@@ -8,7 +8,7 @@ use bl_hal::bind_interrupts;
 use bl_hal::crypto;
 use bl_hal::efuse::Efuse;
 use bl_hal::uart::{Config as UartConfig, Uart};
-use bl_hal::wifi::{ApInfo, RATE_54M_OFDM, Wifi, WifiNetDriver};
+use bl_hal::wifi::{ApInfo, Credentials, JoinEntropy, RATE_54M_OFDM, Wifi, WifiNetDriver};
 use embassy_executor::{Executor, Spawner};
 use embassy_net::{Config as NetConfig, DhcpConfig, Runner, StackResources};
 use embassy_time::{Instant, Timer};
@@ -63,38 +63,31 @@ struct Station {
     ap: ApInfo,
     discovery: Discovery,
     target: Target,
+    credentials: Credentials<'static>,
+    #[cfg(feature = "wpa3")]
+    wpa3: Option<Credentials<'static>>,
     trng: bl_hal::trng::Trng<'static>,
 }
 
 impl Station {
     fn join(&mut self, wifi: &mut Wifi<'_>, timeout_ms: u32) -> Result<u16, bl_hal::wifi::Error> {
-        if self.target.passphrase.is_empty() {
-            return wifi.connect_open(&self.ap, timeout_ms);
+        let mut entropy = JoinEntropy {
+            snonce: [0; 32],
+            rand: [0; 32],
+            mask: [0; 32],
+        };
+        for random in [&mut entropy.snonce, &mut entropy.rand, &mut entropy.mask] {
+            self.trng
+                .fill_bytes(random)
+                .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
         }
-        let mut nonce = [0; 32];
-        self.trng
-            .fill_bytes(&mut nonce)
-            .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
+        let credentials = &self.credentials;
         #[cfg(feature = "wpa3")]
-        if self.ap.sae_supported {
-            let mut rand_seed = [0; 32];
-            let mut mask_seed = [0; 32];
-            self.trng
-                .fill_bytes(&mut rand_seed)
-                .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
-            self.trng
-                .fill_bytes(&mut mask_seed)
-                .map_err(|_| bl_hal::wifi::Error::ConnectFailed)?;
-            return wifi.connect_wpa3(
-                &self.ap,
-                self.target.passphrase,
-                rand_seed,
-                mask_seed,
-                nonce,
-                timeout_ms,
-            );
-        }
-        wifi.connect_wpa2(&self.ap, self.target.passphrase, nonce, timeout_ms)
+        let credentials = match &self.wpa3 {
+            Some(wpa3) if self.ap.sae_supported => wpa3,
+            _ => credentials,
+        };
+        wifi.join(&self.ap, credentials, entropy, timeout_ms)
     }
 }
 
@@ -759,9 +752,24 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
         let _ = console.write_all(line.as_bytes()).await;
         let _ = console.flush().await;
 
+        let ssid = target_ssid.as_bytes();
+        let credentials = if target_pass.is_empty() {
+            Credentials::OPEN
+        } else {
+            wifi.wpa2_credentials(ssid, target.passphrase)
+                .expect("WPA2 key derivation failed")
+        };
+        #[cfg(feature = "wpa3")]
+        let wpa3 = (!target_pass.is_empty()).then(|| {
+            wifi.wpa3_credentials(ssid, target.passphrase)
+                .expect("WPA3 key derivation failed")
+        });
         let station = STATION.init(Station {
             ap,
             target,
+            credentials,
+            #[cfg(feature = "wpa3")]
+            wpa3,
             discovery: Discovery::RetryKnown,
             trng: parts.trng,
         });

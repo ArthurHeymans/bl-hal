@@ -177,6 +177,16 @@ impl SaeCommit {
     }
 }
 
+/// A password element, forgotten on drop.
+pub(crate) struct SecretPoint(pub AffinePoint);
+
+impl Drop for SecretPoint {
+    fn drop(&mut self) {
+        use p256::elliptic_curve::zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
 /// Keys derived from a completed SAE exchange.
 pub struct SaeKeys {
     pub kck: [u8; 32],
