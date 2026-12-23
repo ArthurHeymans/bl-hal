@@ -25,4 +25,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "station"
+path = "fuzz_targets/station.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

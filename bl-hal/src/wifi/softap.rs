@@ -24,7 +24,9 @@ use crate::wifi_wpa2::{
     CcmpSession, CryptoBackend, KeyContext, Pairwise, Ptk, SoftCrypto, aes_key_wrap, derive_pmk,
 };
 #[cfg(all(feature = "wifi-net", feature = "wifi-wpa3"))]
-use crate::wifi_wpa3::{SaeCommit, SaeKeys, SaeSession, derive_pt_h2e, derive_pwe_hnp};
+use crate::wifi_wpa3::{
+    SaeCommit, SaeKeys, SaeSession, SecretPoint, derive_pt_h2e, derive_pwe_hnp,
+};
 
 /// Maximum number of concurrently associated SoftAP stations.
 pub const MAX_STATIONS: usize = 4;
@@ -224,16 +226,6 @@ pub enum SoftApEvent {
     TxMgmtPair(usize, usize),
     /// Decapsulated Ethernet II frame from an authorized client written into `rx_eth[..len]`.
     RxEthernet(usize),
-}
-
-#[cfg(all(feature = "wifi-net", feature = "wifi-wpa3"))]
-struct SecretPoint(p256::AffinePoint);
-
-#[cfg(all(feature = "wifi-net", feature = "wifi-wpa3"))]
-impl Drop for SecretPoint {
-    fn drop(&mut self) {
-        self.0 = p256::AffinePoint::IDENTITY;
-    }
 }
 
 #[allow(clippy::large_enum_variant)]

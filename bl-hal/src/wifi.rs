@@ -18,20 +18,12 @@ use crate::pac;
 use crate::peripherals::WB;
 use crate::rf::{self, CalSummary};
 use crate::wifi_agcmem::AGCMEM;
-#[cfg(feature = "wifi-net")]
-use crate::wifi_wpa2::Ptk;
-#[cfg(feature = "wifi-net")]
-use akm::Akm;
 #[cfg(feature = "wifi-ht")]
 use wire::BROADCAST;
-#[cfg(feature = "wifi-net")]
-use wire::eapol::{self, KeyFrame, KeyHeader, Message};
 use wire::ie::{self, Rsn, elements};
-#[cfg(feature = "wifi-net")]
-use wire::kde;
 use wire::{
-    AssocReq, AssocResp, Auth, Beacon, Capability, EthernetAddrs, FCS_LEN, Flags, Header, Kind,
-    LLC_SNAP, MacAddr, QosControl, QosHeader, SequenceControl, Writer, is_group, strip_snap,
+    Beacon, EthernetAddrs, FCS_LEN, Flags, Header, Kind, LLC_SNAP, MacAddr, QosControl, QosHeader,
+    SequenceControl, Writer, is_group, strip_snap,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -45,7 +37,9 @@ mod amsdu;
 mod ba;
 #[cfg(fuzzing)]
 pub mod fuzz;
+mod join;
 pub mod softap;
+mod station;
 pub(crate) mod wire;
 #[cfg(feature = "wifi-ht")]
 pub use amsdu::TxStorage;
@@ -56,6 +50,7 @@ pub use ba::{Mode, RxSetup, RxStorage};
 pub use softap::{SoftAp, SoftApConfig, SoftApEntropy, SoftApEvent, SoftApSecurity};
 #[cfg(all(feature = "wifi-net", feature = "embassy"))]
 pub use softap::{SoftApNetDriver, SoftApTxToken};
+pub use station::{Credentials, JoinEntropy};
 
 /// Snapshot receive agreement negotiation separately from the traffic counters.
 #[cfg(feature = "wifi-ht")]
@@ -811,6 +806,7 @@ pub struct Wifi<'d> {
     dtim: Option<Dtim>,
     last_rx_us: u64,
     associated: bool,
+    joining: Option<join::Joining>,
     irqs: Irqs,
     #[cfg(feature = "wifi-net")]
     ccmp: Option<crate::wifi_wpa2::CcmpSession>,
@@ -915,6 +911,7 @@ impl<'d> Wifi<'d> {
             dtim: None,
             last_rx_us: now_us(),
             associated: false,
+            joining: None,
             irqs: Irqs::Disabled,
             #[cfg(feature = "wifi-net")]
             ccmp: None,
@@ -1065,6 +1062,7 @@ impl<'d> Wifi<'d> {
             self.pmf = false;
         }
         self.associated = false;
+        self.joining = None;
     }
 
     /// Program the station MAC address in IDLE. A change drops the association.
@@ -1361,6 +1359,27 @@ impl<'d> Wifi<'d> {
         now_us()
     }
 
+    /// Whether a transmission ended or is overdue.
+    fn descriptor_settled(addr: u32, tx_start: u64) -> bool {
+        let hd = core::ptr::with_exposed_provenance::<TxHd>(addr as usize);
+        // SAFETY: `addr` is a TX descriptor in WRAM, which stays mapped.
+        let stat = unsafe { core::ptr::addr_of!((*hd).statinfo).read_volatile() };
+        stat & TX_STAT_DONE != 0 || now_us().wrapping_sub(tx_start) > TX_TIMEOUT_US
+    }
+
+    /// Whether the single frame on air was acknowledged, once that is known.
+    fn poll_single(&mut self) -> core::task::Poll<Result<bool, Error>> {
+        use core::task::Poll;
+        match &self.ac1 {
+            Ac1::Single(tx) if !Self::descriptor_settled(self.tx_hd_addr, tx.started) => {
+                Poll::Pending
+            }
+            Ac1::Single(_) => Poll::Ready(self.finish_data()),
+            // Someone else waited for it, and the result is gone.
+            _ => Poll::Ready(Ok(false)),
+        }
+    }
+
     fn wait_tx(&mut self, tx_start: u64) -> Result<Completion, Error> {
         self.wait_descriptor(self.tx_hd_addr, tx_start)
     }
@@ -1442,484 +1461,6 @@ impl<'d> Wifi<'d> {
             }
         }
         Ok((tx_acked, None))
-    }
-
-    /// Perform 802.11 Open System Authentication and Association with `ap`, returning the assigned
-    /// Association ID (AID) on success.
-    pub fn connect_open(&mut self, ap: &ApInfo, timeout_ms: u32) -> Result<u16, Error> {
-        let aid = self.auth_and_assoc(ap, None, timeout_ms)?;
-        self.last_rx_us = now_us();
-        self.associated = true;
-        Ok(aid)
-    }
-
-    /// Send a management frame to `bssid`. `body` writes what follows the header.
-    fn send_mgmt(
-        &mut self,
-        kind: Kind,
-        bssid: MacAddr,
-        body: impl FnOnce(&mut Writer<'_>),
-    ) -> Result<(), Error> {
-        let mut frame = [0u8; 192];
-        let mut w = Writer::new(&mut frame);
-        w.put(&self.header(kind, bssid));
-        body(&mut w);
-        let len = w.finish().ok_or(Error::InvalidFrame)?;
-        if self.send_raw_80211(&frame[..len], RATE_1M_DSSS)? {
-            Ok(())
-        } else {
-            Err(Error::ConnectFailed)
-        }
-    }
-
-    /// Wait for a management frame from `bssid` to us and return its body.
-    fn wait_mgmt<'b>(
-        &mut self,
-        kind: Kind,
-        bssid: MacAddr,
-        timeout_ms: u32,
-        buf: &'b mut [u8],
-    ) -> Result<&'b [u8], Error> {
-        let deadline = Deadline::after_ms(timeout_ms);
-        while !deadline.expired() {
-            if let Some((copied, _, _)) = self.poll_rx_raw(buf) {
-                let len = copied.saturating_sub(FCS_LEN);
-                if let Some((header, _)) = Header::split(&buf[..len])
-                    && header.is_from_ap(kind, &self.mac, &bssid)
-                {
-                    return Ok(&buf[size_of::<Header>()..len]);
-                }
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        Err(Error::ConnectFailed)
-    }
-
-    /// Open System authentication, then association. `security` holds the RSN elements of a
-    /// protected network.
-    fn auth_and_assoc(
-        &mut self,
-        ap: &ApInfo,
-        security: Option<&[u8]>,
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        self.reset_link();
-        self.set_channel(ap.channel)?;
-        self.set_bssid(ap.bssid);
-        self.set_sta_mode();
-
-        self.send_mgmt(Kind::AUTH, ap.bssid, |w| {
-            w.put(&Auth::new(Auth::OPEN_SYSTEM, 1, 0));
-        })?;
-        let mut buf = [0u8; 512];
-        let body = self.wait_mgmt(Kind::AUTH, ap.bssid, timeout_ms, &mut buf)?;
-        let (auth, _) = Auth::ref_from_prefix(body).map_err(|_| Error::ConnectFailed)?;
-        if (auth.transaction.get(), auth.status.get()) != (2, 0) {
-            return Err(Error::ConnectFailed);
-        }
-        self.associate(ap, security, timeout_ms)
-    }
-
-    fn associate(
-        &mut self,
-        ap: &ApInfo,
-        security: Option<&[u8]>,
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        #[cfg(feature = "wifi-ht")]
-        let offer_ht = self.ba.enabled() && security.is_some();
-        self.send_mgmt(Kind::ASSOC_REQ, ap.bssid, |w| {
-            w.put(&AssocReq {
-                capability: Capability::infrastructure(security.is_some()),
-                listen_interval: 10.into(),
-            });
-            w.element(ie::SSID, |w| {
-                w.put(ap.ssid());
-            });
-            w.element(ie::SUPPORTED_RATES, |w| {
-                w.put(&SUPPORTED_RATES_IE);
-            });
-            w.put(security.unwrap_or_default());
-            #[cfg(feature = "wifi-ht")]
-            if offer_ht {
-                ba::capabilities(w);
-            }
-        })?;
-
-        let mut buf = [0u8; 512];
-        let body = self.wait_mgmt(Kind::ASSOC_RESP, ap.bssid, timeout_ms, &mut buf)?;
-        let (response, _ies) =
-            AssocResp::ref_from_prefix(body).map_err(|_| Error::ConnectFailed)?;
-        if response.status != 0 {
-            return Err(Error::ConnectFailed);
-        }
-        let aid = response.aid();
-        #[cfg(feature = "wifi-ht")]
-        {
-            self.ba.clear();
-            let mode = if offer_ht {
-                ba::negotiated(_ies)
-            } else {
-                Mode::Legacy
-            };
-            if mode != Mode::Legacy {
-                self.register_peer(aid, mode)?;
-            }
-            self.mode = mode;
-            self.update_bss(_ies);
-        }
-        Ok(aid)
-    }
-
-    /// Connect to a WPA2-PSK (AES-CCMP) access point: Open Auth, Assoc with RSN IE, 4-way
-    /// EAPOL-Key handshake (PBKDF2-SHA1 PMK, PRF-384 PTK, RFC 3394 GTK unwrap), and install
-    /// CCMP keys for subsequent data frames. HT/HE stations offload pairwise CCMP to NXMAC.
-    ///
-    /// Pass a fresh 32-byte random `snonce` (e.g., from [`crate::trng::Trng`]).
-    #[cfg(feature = "wifi-net")]
-    pub fn connect_wpa2(
-        &mut self,
-        ap: &ApInfo,
-        passphrase: &[u8],
-        snonce: [u8; 32],
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        let result = self.join_wpa2(ap, passphrase, snonce, timeout_ms);
-        // Even after successful association, any EAPOL step can fail.
-        if result.is_err() {
-            self.reset_link();
-        }
-        result
-    }
-
-    /// Take one received frame into `buf` if it is an EAPOL-Key frame.
-    #[cfg(feature = "wifi-net")]
-    fn poll_eapol<'b>(&mut self, buf: &'b mut [u8]) -> Option<KeyFrame<'b>> {
-        let len = self.poll_rx_ethernet(buf)?;
-        let (_, payload) = EthernetAddrs::ref_from_prefix(&buf[..len]).ok()?;
-        KeyFrame::parse(payload.strip_prefix(&eapol::ETHERTYPE)?)
-    }
-
-    /// Sign and send an EAPOL-Key frame with the key data `data`.
-    #[cfg(feature = "wifi-net")]
-    fn send_eapol(
-        &mut self,
-        bssid: MacAddr,
-        akm: Akm,
-        kck: &[u8; 16],
-        key: &KeyHeader,
-        data: &[u8],
-    ) -> Result<(), Error> {
-        const EAPOL: usize = size_of::<EthernetAddrs>() + eapol::ETHERTYPE.len();
-        let mut frame = [0u8; 160];
-        let len = Writer::new(&mut frame)
-            .put(&EthernetAddrs {
-                dst: bssid,
-                src: self.mac,
-            })
-            .put(&eapol::ETHERTYPE)
-            .put(key)
-            .put(data)
-            .finish()
-            .ok_or(Error::InvalidFrame)?;
-        akm.sign(kck, &mut frame[EAPOL..len], &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
-        if self.send_ethernet(&frame[..len])? {
-            Ok(())
-        } else {
-            Err(Error::ConnectFailed)
-        }
-    }
-
-    /// Check message 3 and take the group keys out of it.
-    #[cfg(feature = "wifi-net")]
-    fn open_message_3(&mut self, akm: Akm, ptk: &Ptk, frame: &KeyFrame<'_>) -> Option<FourWayKeys> {
-        if usize::from(frame.header.key_len()) != ptk.tk.len()
-            || !akm.verify(&ptk.kck, frame, &mut self.crypto)
-        {
-            return None;
-        }
-        let mut plain = crate::crypto::SecretBuf::<400>::zeroed();
-        let len = crate::wifi_wpa2::aes_key_unwrap(
-            &ptk.kek,
-            frame.data,
-            &mut plain[..],
-            &mut self.crypto,
-        )?;
-        let gtk: &kde::Gtk = kde::find(&plain[..len])?;
-        Some(FourWayKeys {
-            tk: ptk.tk,
-            gtk: (gtk.key_id(), gtk.key),
-            #[cfg(feature = "wifi-wpa3")]
-            igtk: match akm {
-                Akm::Psk => None,
-                Akm::Sae => Some(crate::wifi_wpa3::IgtkSession::new(kde::find(
-                    &plain[..len],
-                )?)),
-            },
-        })
-    }
-
-    /// Run the 4-way handshake as the supplicant. `security` repeats the RSN elements of the
-    /// association request.
-    #[cfg(feature = "wifi-net")]
-    fn four_way_handshake(
-        &mut self,
-        ap: &ApInfo,
-        akm: Akm,
-        pmk: &[u8; 32],
-        snonce: &[u8; 32],
-        security: &[u8],
-        timeout_ms: u32,
-    ) -> Result<FourWayKeys, Error> {
-        // 802.1X-2001 for WPA2 and 802.1X-2004 for WPA3, which is what access points expect.
-        let version = match akm {
-            Akm::Psk => 1,
-            #[cfg(feature = "wifi-wpa3")]
-            Akm::Sae => 2,
-        };
-        let deadline = Deadline::after_ms(timeout_ms);
-        let mut buf = [0u8; 512];
-
-        let (m1_replay, anonce) = loop {
-            if deadline.expired() {
-                return Err(Error::ConnectFailed);
-            }
-            if let Some(frame) = self.poll_eapol(&mut buf)
-                && frame.message == Message::M1
-            {
-                break (frame.header.replay.get(), frame.header.nonce);
-            }
-        };
-
-        let context = crate::wifi_wpa2::KeyContext {
-            authenticator: &ap.bssid,
-            supplicant: &self.mac,
-            anonce: &anonce,
-            snonce,
-        };
-        let ptk = akm
-            .derive_ptk(pmk, &context, &mut self.crypto)
-            .map_err(|_| Error::ConnectFailed)?;
-
-        let info = Message::M2.key_info() | akm.descriptor();
-        let mut m2 = KeyHeader::new(
-            version,
-            info,
-            ptk.tk.len() as u16,
-            m1_replay,
-            security.len() as u16,
-        );
-        m2.nonce = *snonce;
-        self.send_eapol(ap.bssid, akm, &ptk.kck, &m2, security)?;
-
-        let (m3_replay, keys) = loop {
-            if deadline.expired() {
-                return Err(Error::ConnectFailed);
-            }
-            if let Some(frame) = self.poll_eapol(&mut buf)
-                && frame.message == Message::M3
-                && frame.header.replay.get() > m1_replay
-                && let Some(keys) = self.open_message_3(akm, &ptk, &frame)
-            {
-                break (frame.header.replay.get(), keys);
-            }
-        };
-
-        let info = Message::M4.key_info() | akm.descriptor();
-        let m4 = KeyHeader::new(version, info, 0, m3_replay, 0);
-        self.send_eapol(ap.bssid, akm, &ptk.kck, &m4, &[])?;
-        Ok(keys)
-    }
-
-    #[cfg(feature = "wifi-net")]
-    fn join_wpa2(
-        &mut self,
-        ap: &ApInfo,
-        passphrase: &[u8],
-        snonce: [u8; 32],
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        use crate::wifi_wpa2::{CcmpSession, derive_pmk};
-
-        self.reset_link();
-
-        // Precompute PMK (PBKDF2-HMAC-SHA1, 4096 rounds) before associating so AP EAPOL timeout
-        // does not fire while computing PBKDF2.
-        let pmk = crate::crypto::SecretBuf::new(
-            derive_pmk(passphrase, ap.ssid(), &mut self.crypto)
-                .map_err(|_| Error::ConnectFailed)?,
-        );
-        if ap.spp_amsdu_required {
-            return Err(Error::ConnectFailed);
-        }
-        let mut elements = [0u8; 32];
-        let mut w = Writer::new(&mut elements);
-        Akm::Psk.write_rsn(ap.rsn_group_cipher.unwrap_or(ie::CIPHER_CCMP), &mut w);
-        let len = w.finish().ok_or(Error::InvalidFrame)?;
-        let security = &elements[..len];
-
-        let aid = self.auth_and_assoc(ap, Some(security), timeout_ms)?;
-        let keys = self.four_way_handshake(ap, Akm::Psk, &pmk, &snonce, security, timeout_ms)?;
-
-        // Install CCMP session keys for all subsequent Data frames.
-        use crate::wifi_wpa2::Pairwise;
-        let pairwise = Pairwise::Host(keys.tk);
-        #[cfg(feature = "wifi-ht")]
-        let pairwise = if self.mode != Mode::Legacy {
-            Self::program_peer(Some(self.bssid), Some(&keys.tk))?;
-            Pairwise::Nxmac
-        } else {
-            pairwise
-        };
-        self.ccmp = Some(CcmpSession::new(pairwise, Some(keys.gtk)));
-        self.associated = true;
-        self.last_rx_us = now_us();
-        #[cfg(feature = "wifi-ht")]
-        {
-            self.finish_rx_setup();
-            self.request_tx_ba();
-        }
-        Ok(aid)
-    }
-
-    /// Connect to a WPA3-SAE (Group 19 NIST P-256 + PMF / BIP-CMAC-128) access point:
-    /// SAE Commit/Confirm, Association with WPA3 RSN IE (AKM 8, MFPC+MFPR), AKM 8 4-way
-    /// EAPOL-Key handshake (`KDF-SHA256-384`, AES-128-CMAC MIC, GTK + IGTK unwrap),
-    /// and CCMP + PMF session installation.
-    ///
-    /// Pass fresh 32-byte random values from [`crate::trng::Trng`] for `rand_seed`,
-    /// `mask_seed`, and `snonce`.
-    #[cfg(feature = "wifi-wpa3")]
-    pub fn connect_wpa3(
-        &mut self,
-        ap: &ApInfo,
-        passphrase: &[u8],
-        rand_seed: [u8; 32],
-        mask_seed: [u8; 32],
-        snonce: [u8; 32],
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        let result = self.join_wpa3(ap, passphrase, rand_seed, mask_seed, snonce, timeout_ms);
-        if result.is_err() {
-            self.reset_link();
-        }
-        result
-    }
-
-    #[cfg(feature = "wifi-wpa3")]
-    fn join_wpa3(
-        &mut self,
-        ap: &ApInfo,
-        passphrase: &[u8],
-        rand_seed: [u8; 32],
-        mask_seed: [u8; 32],
-        snonce: [u8; 32],
-        timeout_ms: u32,
-    ) -> Result<u16, Error> {
-        use crate::wifi_wpa2::{CcmpSession, Pairwise};
-        use crate::wifi_wpa3::{SaeCommit, SaeSession, derive_pt_h2e, derive_pwe_hnp};
-
-        self.reset_link();
-        if ap.spp_amsdu_required {
-            return Err(Error::ConnectFailed);
-        }
-
-        // Precompute PWE + SAE Commit before switching radio into active STA mode.
-        // Prefer constant-time Hash-to-Element (H2E, status=126) when the AP advertises RSNXE bit 5.
-        let (mut sae, commit_status) = if ap.sae_h2e {
-            let pt = derive_pt_h2e(passphrase, ap.ssid(), b"", &mut self.crypto)
-                .map_err(|_| Error::ConnectFailed)?;
-            let sess = SaeSession::from_pt(
-                &pt,
-                &self.mac,
-                &ap.bssid,
-                rand_seed,
-                mask_seed,
-                &mut self.crypto,
-            )
-            .ok_or(Error::ConnectFailed)?;
-            (sess, Auth::SAE_HASH_TO_ELEMENT)
-        } else {
-            let pwe = derive_pwe_hnp(passphrase, &self.mac, &ap.bssid, &mut self.crypto)
-                .map_err(|_| Error::ConnectFailed)?
-                .ok_or(Error::ConnectFailed)?;
-            let sess = SaeSession::new(pwe, rand_seed, mask_seed, &mut self.crypto)
-                .ok_or(Error::ConnectFailed)?;
-            (sess, 0)
-        };
-
-        self.set_channel(ap.channel)?;
-        self.set_bssid(ap.bssid);
-        self.set_sta_mode();
-
-        // 1. SAE Commit. The status says how the password element was derived.
-        let own_commit = sae.own_commit().to_bytes();
-        self.send_mgmt(Kind::AUTH, ap.bssid, |w| {
-            w.put(&Auth::new(Auth::SAE, 1, commit_status));
-            w.put(&own_commit);
-        })?;
-        let mut buf = [0u8; 512];
-        let body = self.wait_mgmt(Kind::AUTH, ap.bssid, timeout_ms, &mut buf)?;
-        let (auth, commit) = Auth::ref_from_prefix(body).map_err(|_| Error::ConnectFailed)?;
-        if *auth != Auth::new(Auth::SAE, 1, commit_status) {
-            return Err(Error::ConnectFailed);
-        }
-        let peer_commit = SaeCommit::from_bytes(commit).ok_or(Error::ConnectFailed)?;
-        let sae_keys = sae
-            .process_peer_commit(&peer_commit, &mut self.crypto)
-            .ok_or(Error::ConnectFailed)?;
-
-        // 2. SAE Confirm.
-        let own_confirm = sae
-            .build_confirm(&sae_keys.kck, &peer_commit, &mut self.crypto)
-            .ok_or(Error::ConnectFailed)?;
-        self.send_mgmt(Kind::AUTH, ap.bssid, |w| {
-            w.put(&Auth::new(Auth::SAE, 2, 0)).put(&own_confirm);
-        })?;
-        let body = self.wait_mgmt(Kind::AUTH, ap.bssid, timeout_ms, &mut buf)?;
-        let (auth, confirm) = Auth::ref_from_prefix(body).map_err(|_| Error::ConnectFailed)?;
-        if *auth != Auth::new(Auth::SAE, 2, 0)
-            || !sae.verify_peer_confirm(&sae_keys.kck, &peer_commit, confirm, &mut self.crypto)
-        {
-            return Err(Error::ConnectFailed);
-        }
-
-        // 3. Association, announcing hash-to-element if we used it.
-        let mut elements = [0u8; 32];
-        let mut w = Writer::new(&mut elements);
-        Akm::Sae.write_rsn(ap.rsn_group_cipher.unwrap_or(ie::CIPHER_CCMP), &mut w);
-        if ap.sae_h2e {
-            akm::write_h2e(&mut w);
-        }
-        let len = w.finish().ok_or(Error::InvalidFrame)?;
-        let security = &elements[..len];
-        let aid = self.associate(ap, Some(security), timeout_ms)?;
-
-        // 4. 4-way handshake.
-        let mut keys =
-            self.four_way_handshake(ap, Akm::Sae, &sae_keys.pmk, &snonce, security, timeout_ms)?;
-
-        let pairwise = Pairwise::Host(keys.tk);
-        #[cfg(feature = "wifi-ht")]
-        let pairwise = if self.mode != Mode::Legacy {
-            Self::program_peer(Some(self.bssid), Some(&keys.tk))?;
-            Pairwise::Nxmac
-        } else {
-            pairwise
-        };
-        self.ccmp = Some(CcmpSession::new(pairwise, Some(keys.gtk)));
-        self.igtk = keys.igtk.take();
-        self.pmf = true;
-        self.associated = true;
-        self.last_rx_us = now_us();
-        #[cfg(feature = "wifi-ht")]
-        {
-            self.finish_rx_setup();
-            self.request_tx_ba();
-        }
-        Ok(aid)
     }
 
     fn tx_rate(&self) -> u32 {
@@ -2023,8 +1564,11 @@ impl<'d> Wifi<'d> {
         };
         let done = self.wait_tx(tx.started)?;
         let acked = done.acked;
+        // Management frames go out at a fixed rate, which says nothing about others.
         #[cfg(feature = "wifi-ht")]
-        if tx.unicast && self.ccmp.is_some() {
+        let data = !matches!(tx.kind, TxKind::Raw);
+        #[cfg(feature = "wifi-ht")]
+        if data && tx.unicast && self.ccmp.is_some() {
             match self.mode {
                 Mode::Legacy => (),
                 Mode::Ht20 => self.rate_control.observe(&done, 7),
@@ -2033,12 +1577,13 @@ impl<'d> Wifi<'d> {
             }
         }
         #[cfg(feature = "wifi-he")]
-        if acked && matches!(self.mode, Mode::He20 { .. }) && self.ccmp.is_some() {
+        if data && acked && matches!(self.mode, Mode::He20 { .. }) && self.ccmp.is_some() {
             ba::HE_TX.fetch_add(1, Ordering::Relaxed);
         }
         // An A-MSDU needs an HT-capable receiver even when short.
         let rate = match tx.kind {
-            TxKind::Raw | TxKind::Single => RATE_6M_OFDM,
+            TxKind::Raw => tx.rate,
+            TxKind::Single => RATE_6M_OFDM,
             #[cfg(feature = "wifi-ht")]
             TxKind::Aggregate => RATE_HT_MCS0,
         };
@@ -2645,13 +2190,16 @@ mod embassy_net_impl {
         pub fn wifi_mut(&mut self) -> &mut Wifi<'d> {
             #[cfg(feature = "embassy")]
             self.power.activity(&mut self.wifi);
-            #[cfg(feature = "wifi-ht")]
-            {
-                self.wifi.flush_held();
-                let _ = self.wifi.flush_batch();
-                let _ = self.wifi.complete_batch();
+            // The frame of a join is not ours to wait for.
+            if self.wifi.joining.is_none() {
+                #[cfg(feature = "wifi-ht")]
+                {
+                    self.wifi.flush_held();
+                    let _ = self.wifi.flush_batch();
+                    let _ = self.wifi.complete_batch();
+                }
+                let _ = self.wifi.finish_data();
             }
-            let _ = self.wifi.finish_data();
             &mut self.wifi
         }
 
@@ -2888,22 +2436,6 @@ pub use embassy_net_impl::Reassociate;
 pub(crate) use embassy_net_impl::RxBudget;
 #[cfg(feature = "wifi-net")]
 pub use embassy_net_impl::{WifiNetDriver, WifiRxToken, WifiTxToken};
-
-#[cfg(feature = "wifi-net")]
-struct FourWayKeys {
-    tk: [u8; 16],
-    gtk: (u8, [u8; 16]),
-    #[cfg(feature = "wifi-wpa3")]
-    igtk: Option<crate::wifi_wpa3::IgtkSession>,
-}
-
-#[cfg(feature = "wifi-net")]
-impl Drop for FourWayKeys {
-    fn drop(&mut self) {
-        crate::crypto::scrub_bytes(&mut self.tk);
-        crate::crypto::scrub_bytes(&mut self.gtk.1);
-    }
-}
 
 #[cfg(all(feature = "embassy", feature = "wifi-net"))]
 struct Dtim {

@@ -79,7 +79,7 @@ jobs:
       - name: Fuzz the Wi-Fi parsers
         working-directory: bl-hal
         run: |
-          for target in parsers softap; do
+          for target in parsers softap station; do
             mkdir -p "fuzz/corpus/$target"
             # The prebuilt cargo-fuzz would default to its own musl target.
             cargo fuzz run --target x86_64-unknown-linux-gnu "$target" \

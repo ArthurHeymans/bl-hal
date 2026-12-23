@@ -454,10 +454,8 @@ impl Wifi<'_> {
         };
         // The waker was registered before this read. Only inspect the terminal
         // descriptor until the normal completion path takes ownership back.
-        let hd = core::ptr::with_exposed_provenance::<TxHd>(terminal as usize);
-        let status = unsafe { core::ptr::addr_of!((*hd).statinfo).read_volatile() };
         let elapsed = now_us().wrapping_sub(start);
-        if status & TX_STAT_DONE != 0 || elapsed > TX_TIMEOUT_US {
+        if Self::descriptor_settled(terminal, start) {
             match self.ac1 {
                 Ac1::Aggregate(_) => {
                     account_tx(self.complete_batch());
