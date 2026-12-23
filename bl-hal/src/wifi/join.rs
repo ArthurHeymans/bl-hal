@@ -98,6 +98,11 @@ impl Wifi<'_> {
         self.set_bssid(ap.bssid);
         self.set_sta_mode();
 
+        #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+        {
+            self.last_ap = Some(*ap);
+        }
+
         let mut message = [0; MAX_MESSAGE];
         let step = join.start(&mut message)?;
         self.joining = Some(Joining {
@@ -140,6 +145,18 @@ impl Wifi<'_> {
                 Poll::Ready(Err(e))
             }
         }
+    }
+
+    /// Continue a join with every frame that has arrived, up to a limit.
+    #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+    pub(super) fn drain_join(&mut self) -> Poll<Result<u16, Error>> {
+        for _ in 0..16 {
+            let result = self.poll_join();
+            if result.is_ready() || !self.ingress_pending() {
+                return result;
+            }
+        }
+        Poll::Pending
     }
 
     /// Returns the association ID once joined.

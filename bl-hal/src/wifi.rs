@@ -38,6 +38,8 @@ mod ba;
 #[cfg(fuzzing)]
 pub mod fuzz;
 mod join;
+#[cfg(all(feature = "wifi-net", feature = "embassy"))]
+mod recovery;
 pub mod softap;
 mod station;
 pub(crate) mod wire;
@@ -47,6 +49,8 @@ pub use amsdu::TxStorage;
 pub use ba::{BssColor, HeMaxMcs};
 #[cfg(feature = "wifi-ht")]
 pub use ba::{Mode, RxSetup, RxStorage};
+#[cfg(all(feature = "wifi-net", feature = "embassy"))]
+pub use recovery::Network;
 pub use softap::{SoftAp, SoftApConfig, SoftApEntropy, SoftApEvent, SoftApSecurity};
 #[cfg(all(feature = "wifi-net", feature = "embassy"))]
 pub use softap::{SoftApNetDriver, SoftApTxToken};
@@ -303,6 +307,31 @@ impl ApInfo {
         mfpc: false,
         mfpr: false,
     };
+
+    /// Add this observation to the first `count` entries of `aps`.
+    ///
+    /// Observations of one access point are combined, as not every frame tells everything. A
+    /// frame that hides WPA3 support must not win only because it is stronger.
+    fn add_to(self, aps: &mut [Self], count: &mut usize) {
+        if let Some(known) = aps[..*count].iter_mut().find(|e| e.bssid == self.bssid) {
+            known.rssi_dbm = known.rssi_dbm.max(self.rssi_dbm);
+            if self.rsn_group_cipher.is_some() {
+                known.rsn_group_cipher = self.rsn_group_cipher;
+                known.spp_amsdu_required |= self.spp_amsdu_required;
+                known.sae_supported |= self.sae_supported;
+                known.sae_h2e |= self.sae_h2e;
+                known.mfpc |= self.mfpc;
+                known.mfpr |= self.mfpr;
+            }
+            if known.ssid_len == 0 {
+                known.ssid = self.ssid;
+                known.ssid_len = self.ssid_len;
+            }
+        } else if let Some(free) = aps.get_mut(*count) {
+            *free = self;
+            *count += 1;
+        }
+    }
 
     /// The SSID without its padding.
     pub fn ssid(&self) -> &[u8] {
@@ -807,6 +836,9 @@ pub struct Wifi<'d> {
     last_rx_us: u64,
     associated: bool,
     joining: Option<join::Joining>,
+    /// The access point we joined or tried to join last.
+    #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+    last_ap: Option<ApInfo>,
     irqs: Irqs,
     #[cfg(feature = "wifi-net")]
     ccmp: Option<crate::wifi_wpa2::CcmpSession>,
@@ -912,6 +944,8 @@ impl<'d> Wifi<'d> {
             last_rx_us: now_us(),
             associated: false,
             joining: None,
+            #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+            last_ap: None,
             irqs: Irqs::Disabled,
             #[cfg(feature = "wifi-net")]
             ccmp: None,
@@ -960,7 +994,7 @@ impl<'d> Wifi<'d> {
         self.data_rate = rate_code;
     }
 
-    /// Milliseconds elapsed since the last valid Beacon or Data frame received from our BSSID.
+    /// Milliseconds elapsed since the last valid Beacon, Data frame or ACK from our access point.
     pub fn ms_since_last_rx(&self) -> u32 {
         (now_us().wrapping_sub(self.last_rx_us) / 1000) as u32
     }
@@ -983,15 +1017,28 @@ impl<'d> Wifi<'d> {
         }
     }
 
-    /// Send a Null Data frame. [`Flags::POWER_MANAGEMENT`] asks the AP to buffer our traffic.
+    /// Ask the access point for a sign of life without waiting for it.
+    #[cfg(all(feature = "embassy", feature = "wifi-net"))]
+    fn probe_link(&mut self) -> Result<(), Error> {
+        self.drain_ac1()?;
+        let frame = self.null_frame(Flags::empty());
+        self.ac1 = Ac1::Single(self.start_frame(frame.as_bytes(), RATE_6M_OFDM, TxKind::Raw)?);
+        Ok(())
+    }
+
+    /// A Null Data frame. [`Flags::POWER_MANAGEMENT`] asks the AP to buffer our traffic.
+    fn null_frame(&mut self, power: Flags) -> Header {
+        Header {
+            flags: Flags::TO_DS | power,
+            ..self.header(Kind::NULL, self.bssid)
+        }
+    }
+
     fn send_null(&mut self, power: Flags) -> Result<bool, Error> {
         if !self.associated {
             return Ok(false);
         }
-        let frame = Header {
-            flags: Flags::TO_DS | power,
-            ..self.header(Kind::NULL, self.bssid)
-        };
+        let frame = self.null_frame(power);
         let acked = self.send_raw_80211(frame.as_bytes(), RATE_6M_OFDM)?;
         if acked {
             self.last_rx_us = now_us();
@@ -1367,13 +1414,19 @@ impl<'d> Wifi<'d> {
         stat & TX_STAT_DONE != 0 || now_us().wrapping_sub(tx_start) > TX_TIMEOUT_US
     }
 
+    /// Whether no single frame is on air.
+    fn data_settled(&self) -> bool {
+        match &self.ac1 {
+            Ac1::Single(tx) => Self::descriptor_settled(self.tx_hd_addr, tx.started),
+            _ => true,
+        }
+    }
+
     /// Whether the single frame on air was acknowledged, once that is known.
     fn poll_single(&mut self) -> core::task::Poll<Result<bool, Error>> {
         use core::task::Poll;
         match &self.ac1 {
-            Ac1::Single(tx) if !Self::descriptor_settled(self.tx_hd_addr, tx.started) => {
-                Poll::Pending
-            }
+            _ if !self.data_settled() => Poll::Pending,
             Ac1::Single(_) => Poll::Ready(self.finish_data()),
             // Someone else waited for it, and the result is gone.
             _ => Poll::Ready(Ok(false)),
@@ -1564,6 +1617,9 @@ impl<'d> Wifi<'d> {
         };
         let done = self.wait_tx(tx.started)?;
         let acked = done.acked;
+        if acked && tx.unicast {
+            self.last_rx_us = now_us();
+        }
         // Management frames go out at a fixed rate, which says nothing about others.
         #[cfg(feature = "wifi-ht")]
         let data = !matches!(tx.kind, TxKind::Raw);
@@ -1595,7 +1651,9 @@ impl<'d> Wifi<'d> {
             unsafe { flags.write_volatile(flags.read_volatile() | 0x08) };
             let retry = self.kick(tx.len, true, rate, tx.kind);
             let delivered = self.wait_tx(retry.started)?.acked;
-            if !delivered {
+            if delivered {
+                self.last_rx_us = now_us();
+            } else {
                 TX_UNACKED.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(delivered);
@@ -1881,6 +1939,25 @@ impl<'d> Wifi<'d> {
         }
     }
 
+    /// Leave the current network and listen on `channel`.
+    fn start_discovery(&mut self, channel: u8) -> Result<(), Error> {
+        self.set_monitor_mode();
+        self.set_channel(channel)
+    }
+
+    /// Take one received frame, if there is one, and the access point it announces.
+    fn poll_discovery(&mut self, channel: u8) -> Option<Option<ApInfo>> {
+        let mut frame = [0; 1600];
+        let (copied, frmlen, rssi_dbm) = self.poll_rx_raw(&mut frame)?;
+        Some(if copied == frmlen {
+            copied
+                .checked_sub(FCS_LEN)
+                .and_then(|len| parse_beacon_or_probe_resp(&frame[..len], channel, rssi_dbm))
+        } else {
+            None
+        })
+    }
+
     /// Passively listen on `channel` (`1..=13`) for `duration_ms` and collect unique AP beacons /
     /// probe responses into `out`.
     pub fn scan_channel(
@@ -1889,45 +1966,14 @@ impl<'d> Wifi<'d> {
         duration_ms: u32,
         out: &mut [ApInfo],
     ) -> Result<ScanStats, Error> {
-        self.set_monitor_mode();
-        self.set_channel(channel)?;
-
+        self.start_discovery(channel)?;
         let mut stats = ScanStats::default();
-        let mut frame = [0u8; 1600];
-        let start_us = now_us();
-        let dur_us = u64::from(duration_ms).saturating_mul(1000);
-
-        while now_us().wrapping_sub(start_us) < dur_us {
-            if let Some((copied, frmlen, rssi1)) = self.poll_rx_raw(&mut frame) {
+        let deadline = Deadline::after_ms(duration_ms);
+        while !deadline.expired() {
+            if let Some(found) = self.poll_discovery(channel) {
                 stats.rx_frames = stats.rx_frames.saturating_add(1);
-                if copied == frmlen
-                    && copied >= 40
-                    && let Some(ap) =
-                        parse_beacon_or_probe_resp(&frame[..copied - 4], channel, rssi1)
-                {
-                    if let Some(existing) = out[..stats.aps_found]
-                        .iter_mut()
-                        .find(|e| e.bssid == ap.bssid)
-                    {
-                        if ap.rssi_dbm > existing.rssi_dbm {
-                            existing.rssi_dbm = ap.rssi_dbm;
-                        }
-                        if let Some(cipher) = ap.rsn_group_cipher {
-                            existing.rsn_group_cipher = Some(cipher);
-                            existing.spp_amsdu_required |= ap.spp_amsdu_required;
-                            existing.sae_supported |= ap.sae_supported;
-                            existing.sae_h2e |= ap.sae_h2e;
-                            existing.mfpc |= ap.mfpc;
-                            existing.mfpr |= ap.mfpr;
-                        }
-                        if existing.ssid_len == 0 && ap.ssid_len > 0 {
-                            existing.ssid = ap.ssid;
-                            existing.ssid_len = ap.ssid_len;
-                        }
-                    } else if stats.aps_found < out.len() {
-                        out[stats.aps_found] = ap;
-                        stats.aps_found += 1;
-                    }
+                if let Some(ap) = found {
+                    ap.add_to(out, &mut stats.aps_found);
                 }
             } else {
                 core::hint::spin_loop();
@@ -1960,91 +2006,11 @@ mod embassy_net_impl {
 
     use embassy_net_driver::{Capabilities, Driver, HardwareAddress, LinkState, RxToken, TxToken};
 
+    #[cfg(feature = "embassy")]
+    use super::recovery::Recovery;
     use super::{InterruptHandler, NET_WAKER, TX_BUF_LEN, Wifi};
     use crate::interrupt::typelevel::Binding;
     use crate::pac;
-
-    /// Application-owned association policy. The callback runs synchronously
-    /// on the network task while the link is down. Use bounded join attempts,
-    /// fresh nonces for WPA2, and do not call back into the Embassy stack.
-    #[cfg(feature = "embassy")]
-    pub trait Reassociate: Send {
-        /// Optionally refresh the target while disconnected. Return `Pending`
-        /// to yield between channels. The runner schedules the next step.
-        fn poll_discovery(
-            &mut self,
-            _wifi: &mut Wifi<'_>,
-        ) -> core::task::Poll<Result<(), super::Error>> {
-            core::task::Poll::Ready(Ok(()))
-        }
-
-        /// Attempt one association. On failure the driver backs off and retries.
-        fn rejoin(&mut self, wifi: &mut Wifi<'_>) -> Result<(), super::Error>;
-    }
-
-    #[cfg(feature = "embassy")]
-    enum Check {
-        Health,
-        Retry { delay_secs: u64 },
-    }
-
-    #[cfg(feature = "embassy")]
-    struct Recovery<'d> {
-        policy: &'d mut dyn Reassociate,
-        check: Check,
-        due: u64,
-    }
-
-    #[cfg(feature = "embassy")]
-    impl Recovery<'_> {
-        fn poll(&mut self, wifi: &mut Wifi<'_>, cx: &Context<'_>) {
-            use embassy_time_driver::{TICK_HZ, now, schedule_wake};
-            let time = now();
-            // Publish Down for at least one poll, even if an immediate join
-            // could succeed. Embassy must discard the previous DHCP lease.
-            if !wifi.associated && matches!(self.check, Check::Health) {
-                self.check = Check::Retry { delay_secs: 1 };
-                self.due = time + TICK_HZ;
-            } else if time >= self.due {
-                match self.check {
-                    Check::Health => {
-                        if !wifi.is_link_alive(3000) && !wifi.send_null_data().unwrap_or(false) {
-                            wifi.reset_link();
-                            self.check = Check::Retry { delay_secs: 1 };
-                        }
-                    }
-                    Check::Retry { delay_secs } => {
-                        let core::task::Poll::Ready(target) = self.policy.poll_discovery(wifi)
-                        else {
-                            self.due = now() + TICK_HZ.div_ceil(100);
-                            schedule_wake(self.due, cx.waker());
-                            return;
-                        };
-                        self.check = if target.is_ok()
-                            && self.policy.rejoin(wifi).is_ok()
-                            && wifi.associated
-                        {
-                            // Re-poll ingress and DHCP. The join consumed RX
-                            // descriptors directly and may have masked the IRQ.
-                            cx.waker().wake_by_ref();
-                            Check::Health
-                        } else {
-                            wifi.reset_link();
-                            Check::Retry {
-                                delay_secs: (delay_secs * 2).min(32),
-                            }
-                        };
-                    }
-                }
-                let delay = match self.check {
-                    Check::Health => 3,
-                    Check::Retry { delay_secs } => delay_secs,
-                };
-                self.due = now() + delay * TICK_HZ;
-            }
-            schedule_wake(self.due, cx.waker());
-        }
-    }
 
     #[cfg(feature = "embassy")]
     enum Power {
@@ -2158,15 +2124,11 @@ mod embassy_net_impl {
             self
         }
 
-        /// Monitor beacon/data activity, probe a quiet AP, and retry a lost
-        /// association with a 1 to 32 second exponential backoff.
+        /// Watch the connection, and find the network again after losing it. Attempts start
+        /// after 1 s and back off to one every 32 s.
         #[cfg(feature = "embassy")]
-        pub fn with_recovery(mut self, policy: &'d mut dyn Reassociate) -> Self {
-            self.recovery = Some(Recovery {
-                policy,
-                check: Check::Health,
-                due: embassy_time_driver::now() + 3 * embassy_time_driver::TICK_HZ,
-            });
+        pub fn with_recovery(mut self, network: &'d mut dyn super::Network) -> Self {
+            self.recovery = Some(Recovery::new(network));
             self
         }
 
@@ -2383,14 +2345,26 @@ mod embassy_net_impl {
         fn link_state(&mut self, cx: &mut Context<'_>) -> LinkState {
             // Embassy checks the link after each smoltcp egress batch. Submit
             // the tail even when no further packet arrives to trigger a retry.
+            // During a join the frame on air belongs to the join.
             #[cfg(feature = "wifi-ht")]
-            {
+            if self.wifi.associated {
                 self.wifi.flush_held();
                 self.wifi.poll_egress(cx);
             }
             #[cfg(not(feature = "wifi-ht"))]
-            {
+            if self.wifi.associated {
                 NET_WAKER.register(cx.waker());
+                #[cfg(feature = "embassy")]
+                if !self.wifi.data_settled() {
+                    // There is no transmit interrupt without HT.
+                    embassy_time_driver::schedule_wake(
+                        embassy_time_driver::now() + embassy_time_driver::TICK_HZ.div_ceil(1000),
+                        cx.waker(),
+                    );
+                } else {
+                    super::account_tx(self.wifi.finish_data());
+                }
+                #[cfg(not(feature = "embassy"))]
                 super::account_tx(self.wifi.finish_data());
             }
             #[cfg(feature = "embassy")]
@@ -2402,7 +2376,7 @@ mod embassy_net_impl {
                 let was_up = self.wifi.associated;
                 recovery.poll(&mut self.wifi, cx);
                 if !was_up && self.wifi.associated {
-                    // Give DHCP a full awake interval after the synchronous join.
+                    // Give DHCP a full awake interval after the join.
                     self.power.activity(&mut self.wifi);
                 }
             }
@@ -2430,8 +2404,6 @@ mod embassy_net_impl {
     }
 }
 
-#[cfg(all(feature = "wifi-net", feature = "embassy"))]
-pub use embassy_net_impl::Reassociate;
 #[cfg(all(feature = "wifi-net", feature = "embassy"))]
 pub(crate) use embassy_net_impl::RxBudget;
 #[cfg(feature = "wifi-net")]
