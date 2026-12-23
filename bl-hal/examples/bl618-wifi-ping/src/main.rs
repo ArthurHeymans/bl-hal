@@ -8,7 +8,7 @@ use bl_hal::bind_interrupts;
 use bl_hal::crypto;
 use bl_hal::efuse::Efuse;
 use bl_hal::uart::{Config as UartConfig, Uart};
-use bl_hal::wifi::{ApInfo, Credentials, JoinEntropy, RATE_54M_OFDM, Wifi, WifiNetDriver};
+use bl_hal::wifi::{ApInfo, Credentials, JoinEntropy, Network, RATE_54M_OFDM, Wifi, WifiNetDriver};
 use embassy_executor::{Executor, Spawner};
 use embassy_net::{Config as NetConfig, DhcpConfig, Runner, StackResources};
 use embassy_time::{Instant, Timer};
@@ -31,37 +31,27 @@ struct Target {
 }
 
 impl Target {
+    fn accepts(self, ap: &ApInfo) -> bool {
+        ap.ssid_str() == self.ssid
+            && (1..=13).contains(&ap.channel)
+            && (!self.passphrase.is_empty() || ap.rsn_group_cipher.is_none())
+            && self.bssid.is_none_or(|bssid| bssid == ap.bssid)
+    }
+
     fn scan(self, wifi: &mut Wifi<'_>, channel: u8, best: &mut Option<ApInfo>) {
         let mut aps = [ApInfo::EMPTY; 16];
         let Ok(stats) = wifi.scan_channel(channel, 150, &mut aps) else {
             return;
         };
         for ap in &aps[..stats.aps_found] {
-            if ap.ssid_str() == self.ssid
-                && (1..=13).contains(&ap.channel)
-                && (!self.passphrase.is_empty() || ap.rsn_group_cipher.is_none())
-                && self.bssid.is_none_or(|bssid| bssid == ap.bssid)
-                && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm)
-            {
+            if self.accepts(ap) && best.is_none_or(|b| ap.rssi_dbm > b.rssi_dbm) {
                 *best = Some(*ap);
             }
         }
     }
 }
 
-#[derive(Default)]
-enum Discovery {
-    #[default]
-    RetryKnown,
-    Scanning {
-        channel: u8,
-        best: Option<ApInfo>,
-    },
-}
-
 struct Station {
-    ap: ApInfo,
-    discovery: Discovery,
     target: Target,
     credentials: Credentials<'static>,
     #[cfg(feature = "wpa3")]
@@ -70,7 +60,21 @@ struct Station {
 }
 
 impl Station {
-    fn join(&mut self, wifi: &mut Wifi<'_>, timeout_ms: u32) -> Result<u16, bl_hal::wifi::Error> {
+    fn join(&mut self, wifi: &mut Wifi<'_>, ap: &ApInfo) -> Result<u16, bl_hal::wifi::Error> {
+        let (credentials, entropy) = self.credentials(ap)?;
+        wifi.join(ap, credentials, entropy, 5000)
+    }
+}
+
+impl Network for Station {
+    fn accepts(&self, ap: &ApInfo) -> bool {
+        self.target.accepts(ap)
+    }
+
+    fn credentials(
+        &mut self,
+        _ap: &ApInfo,
+    ) -> Result<(&Credentials<'_>, JoinEntropy), bl_hal::wifi::Error> {
         let mut entropy = JoinEntropy {
             snonce: [0; 32],
             rand: [0; 32],
@@ -84,47 +88,10 @@ impl Station {
         let credentials = &self.credentials;
         #[cfg(feature = "wpa3")]
         let credentials = match &self.wpa3 {
-            Some(wpa3) if self.ap.sae_supported => wpa3,
+            Some(wpa3) if _ap.sae_supported => wpa3,
             _ => credentials,
         };
-        wifi.join(&self.ap, credentials, entropy, timeout_ms)
-    }
-}
-
-impl bl_hal::wifi::Reassociate for Station {
-    fn poll_discovery(
-        &mut self,
-        wifi: &mut Wifi<'_>,
-    ) -> core::task::Poll<Result<(), bl_hal::wifi::Error>> {
-        use core::task::Poll;
-        let Discovery::Scanning { channel, best } = &mut self.discovery else {
-            return Poll::Ready(Ok(()));
-        };
-        self.target.scan(wifi, *channel, best);
-        if *channel < 13 {
-            *channel += 1;
-            return Poll::Pending;
-        }
-        *channel = 1;
-        let Some(ap) = best.take() else {
-            return Poll::Ready(Err(bl_hal::wifi::Error::ConnectFailed));
-        };
-        self.ap = ap;
-        Poll::Ready(Ok(()))
-    }
-
-    fn rejoin(&mut self, wifi: &mut Wifi<'_>) -> Result<(), bl_hal::wifi::Error> {
-        // Retry the last channel once. A failed join schedules discovery.
-        self.discovery = Discovery::Scanning {
-            channel: 1,
-            best: None,
-        };
-        self.join(wifi, 750)?;
-        if !wifi.send_null_data()? {
-            return Err(bl_hal::wifi::Error::ConnectFailed);
-        }
-        self.discovery = Discovery::RetryKnown;
-        Ok(())
+        Ok((credentials, entropy))
     }
 }
 
@@ -765,16 +732,14 @@ async fn wifi_main(#[allow(unused_variables)] spawner: Spawner) {
                 .expect("WPA3 key derivation failed")
         });
         let station = STATION.init(Station {
-            ap,
             target,
             credentials,
             #[cfg(feature = "wpa3")]
             wpa3,
-            discovery: Discovery::RetryKnown,
             trng: parts.trng,
         });
         let t_conn = Instant::now();
-        match station.join(&mut wifi, 5000) {
+        match station.join(&mut wifi, &ap) {
             Ok(aid) => {
                 let conn_ms = t_conn.elapsed().as_millis();
                 let null_ack = wifi.send_null_data().unwrap_or(false);
