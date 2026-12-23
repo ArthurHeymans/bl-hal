@@ -1,10 +1,13 @@
 //! Immediate compressed Block Ack, with independent receive agreements.
 //! NXMAC sends the on-air ACKs. Only authenticated unicast data enters the
 //! software window. Sequence numbers are 12 bits; comparisons span < 2048.
-use super::wire::Writer;
+use super::wire::block_ack::{
+    self, ActionFrame, AddbaRequest, AddbaResponse, Delba, Params, Variant, action,
+};
 use super::wire::ie::{self, HtCapabilities, elements};
 #[cfg(feature = "wifi-he")]
 use super::wire::ie::{HeCapabilities, HeOperation};
+use super::wire::{Flags, Header, Kind, Writer};
 use super::{Error, RATE_6M_OFDM, Wifi, now_us, pac};
 use crate::mtime::Deadline;
 use crate::wifi_wpa2::{CcmpSession, RxPn};
@@ -749,16 +752,18 @@ impl Wifi<'_> {
     // Called even while AC1 is retiring a bank. A BAR may advance an RX
     // window, but must never enter the action-frame response path on AC1.
     pub(super) fn block_ack_request(&mut self, frame: &[u8]) {
+        let Ok((request, _)) = block_ack::Request::ref_from_prefix(frame) else {
+            return;
+        };
+        let header = &request.header;
         if self.mode == Mode::Legacy
-            || frame.len() < 20
-            || frame[0] != 0x84
-            || frame[4..10] != self.mac
-            || frame[10..16] != self.bssid
-            || frame[16] & 0x1e != 4
+            || header.receiver != self.mac
+            || header.transmitter != self.bssid
+            || header.variant() != Some(Variant::Compressed)
         {
             return;
         }
-        let tid = frame[17] >> 4;
+        let tid = header.tid();
         // A BAR can arrive on RX2 while we drain the old agreement. It
         // belongs to the negotiated replacement, not the retired window.
         let agreement = self.ba.candidate(tid).and_then(|w| match &mut w.state {
@@ -769,7 +774,7 @@ impl Wifi<'_> {
             UNKNOWN_BAR.fetch_add(1, Relaxed);
             return;
         };
-        let ssn = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
+        let ssn = request.start.sequence();
         let d = ssn.wrapping_sub(a.head) & MASK;
         if d < HALF {
             a.advance = a.advance.max(d);
@@ -777,55 +782,73 @@ impl Wifi<'_> {
     }
 
     pub(super) fn block_ack_action(&mut self, frame: &[u8]) {
+        let Some((header, body)) = Header::split(frame) else {
+            return;
+        };
+        let unexpected = Flags::TO_DS | Flags::FROM_DS | Flags::MORE_FRAGMENTS | Flags::PROTECTED;
         if self.mode == Mode::Legacy
-            || frame.len() < 30
-            || frame[0] != 0xd0
-            || frame[4..10] != self.mac
-            || frame[10..16] != self.bssid
-            || frame[1] & 0x47 != 0
-            || frame[16..22] != self.bssid
-            || frame[24] != 3
+            || !header.is_from_ap(Kind::ACTION, &self.mac, &self.bssid)
+            || header.flags.intersects(unexpected)
         {
             return;
         }
-        self.tx_action(frame);
-        if frame[25] == 2
-            && frame[27] & 8 != 0
-            && let Some(w) = self.ba.candidate(frame[27] >> 4)
-        {
-            w.replace(None);
-            if !self
-                .ba
-                .0
-                .as_ref()
-                .is_some_and(|windows| windows.iter().any(|w| w.state.negotiated().is_some()))
-            {
-                pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(false));
+        let &[block_ack::CATEGORY, action, ..] = body else {
+            return;
+        };
+        match action {
+            action::ADDBA_REQUEST => {
+                if let Ok((request, _)) = AddbaRequest::ref_from_prefix(body) {
+                    self.addba_request(request, header.flags.contains(Flags::RETRY));
+                }
             }
-            return;
+            action::ADDBA_RESPONSE => {
+                if let Ok((response, _)) = AddbaResponse::ref_from_prefix(body) {
+                    self.addba_response(response);
+                }
+            }
+            action::DELBA => match Delba::ref_from_prefix(body) {
+                Ok((delba, _)) if delba.by_originator() => self.rx_delba(delba.tid()),
+                Ok((delba, _)) => self.tx_delba(delba),
+                Err(_) => {}
+            },
+            _ => {}
         }
-        if frame[25] != 0 || frame.len() < 33 {
+    }
+
+    /// The access point ended an agreement on frames it sends.
+    fn rx_delba(&mut self, tid: u8) {
+        let Some(w) = self.ba.candidate(tid) else {
             return;
+        };
+        w.replace(None);
+        if !self
+            .ba
+            .0
+            .as_ref()
+            .is_some_and(|windows| windows.iter().any(|w| w.state.negotiated().is_some()))
+        {
+            pac::WIFI.mac_cntrl_2().modify(|w| w.set_ba_enable(false));
         }
+    }
+
+    fn addba_request(&mut self, request: &AddbaRequest, retry: bool) {
         REQUESTS.fetch_add(1, Relaxed);
-        let token = frame[26];
-        let params = u16::from_le_bytes([frame[27], frame[28]]);
-        let tid = ((params >> 2) & 15) as u8;
+        let params = request.params;
+        let tid = params.tid();
         let capacity = self.ba.candidate(tid).map_or(0, |w| w.data.len() as u16);
-        let size = match params >> 6 {
+        let size = match params.size() {
             0 => capacity,
             n => n.min(capacity),
         };
-        let head = u16::from_le_bytes([frame[31], frame[32]]) >> 4;
         let proposal = Agreement {
             tid,
-            token,
+            token: request.token,
             size,
             requested_at: now_us(),
-            head,
+            head: request.start.sequence(),
             advance: 0,
         };
-        let eligible = tid < 8 && params & 2 != 0;
+        let eligible = tid < 8 && params.is_immediate();
         if eligible
             && !self.associated
             && self.ccmp.is_none()
@@ -834,7 +857,7 @@ impl Wifi<'_> {
             w.state = State::AwaitingKey(proposal);
             return;
         }
-        self.answer_addba(proposal, params & 62, frame[1] & 8 != 0);
+        self.answer_addba(proposal, params, retry);
     }
 
     pub(super) fn finish_rx_setup(&mut self) {
@@ -850,31 +873,34 @@ impl Wifi<'_> {
                     EXPIRED.fetch_add(1, Relaxed);
                     continue;
                 }
-                let params = (u16::from(proposal.tid) << 2) | 2;
+                let params = Params::immediate(proposal.tid, proposal.size, false);
                 self.answer_addba(proposal, params, false);
             }
         }
     }
 
-    fn answer_addba(&mut self, proposal: Agreement, params: u16, retry: bool) {
+    fn answer_addba(&mut self, proposal: Agreement, params: Params, retry: bool) {
         let Agreement {
             tid, token, size, ..
         } = proposal;
         let accept = self.associated
             && self.ccmp.is_some()
             && tid < 8
-            && params & 2 != 0
+            && params.is_immediate()
             && self.ba.candidate(tid).is_some();
-        let mut rsp = [0; 33];
-        rsp[0] = 0xd0;
-        rsp[4..10].copy_from_slice(&self.bssid);
-        rsp[10..16].copy_from_slice(&self.mac);
-        rsp[16..22].copy_from_slice(&self.bssid);
-        rsp[22..24].copy_from_slice(self.next_sequence().as_bytes());
-        rsp[24..29].copy_from_slice(&[3, 1, token, if accept { 0 } else { 37 }, 0]);
-        // Immediate BA only (1 MSDU per MPDU guarantees every advertised window
-        // slot has dedicated reorder storage without exceeding E907 stack budget).
-        rsp[29..31].copy_from_slice(&((size << 6) | (params & 62)).to_le_bytes());
+        // One MSDU per MPDU guarantees every advertised window slot has dedicated
+        // reorder storage without exceeding the E907 stack budget.
+        let frame = ActionFrame {
+            header: self.header(Kind::ACTION, self.bssid),
+            body: AddbaResponse {
+                category: block_ack::CATEGORY,
+                action: action::ADDBA_RESPONSE,
+                token,
+                status: if accept { 0 } else { AddbaResponse::DECLINED }.into(),
+                params: params.accept(size),
+                timeout_tu: 0.into(),
+            },
+        };
         // The AP can start transmitting even if its ACK to our response is
         // lost. Install before sending, but never rewind on a retry.
         if accept
@@ -891,7 +917,10 @@ impl Wifi<'_> {
         } else if !accept {
             DECLINED.fetch_add(1, Relaxed);
         }
-        if !self.send_raw_80211(&rsp, RATE_6M_OFDM).unwrap_or(false) {
+        if !self
+            .send_raw_80211(frame.as_bytes(), RATE_6M_OFDM)
+            .unwrap_or(false)
+        {
             UNACKED.fetch_add(1, Relaxed);
         }
     }

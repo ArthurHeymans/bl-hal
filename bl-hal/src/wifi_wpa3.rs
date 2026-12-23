@@ -6,19 +6,19 @@ use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p256::{AffinePoint, EncodedPoint, FieldElement, NonZeroScalar, ProjectivePoint, Scalar, U256};
 use subtle::{ConditionallySelectable, ConstantTimeEq};
-use zerocopy::FromBytes;
+use zerocopy::byteorder::little_endian::U16;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::crypto::{Error as CryptoError, scrub_bytes};
 use crate::pka::{P256_P_BE, ct_lt_be, ct_select_32};
+use crate::wifi::wire::ie::{BIP_MIC_LEN, Mmie};
 use crate::wifi::wire::kde::Igtk;
+use crate::wifi::wire::{Flags, Header, Writer, packet_number};
 use crate::wifi_wpa2::KeyContext;
 pub use crate::wifi_wpa2::{CryptoBackend, Ptk, SoftCrypto, WifiCrypto};
 
 /// IEEE 802.11 SAE finite cyclic group 19 (NIST P-256 / secp256r1).
 pub const SAE_GROUP_P256: u16 = 19;
-/// Management MIC Element (MMIE) Element ID.
-pub const IE_MMIE: u8 = 76;
-
 /// IEEE 802.11-2020 §12.7.1.7.2 `KDF-Hash-Length` with HMAC-SHA-256.
 pub fn kdf_sha256(
     key: &[u8],
@@ -146,8 +146,11 @@ pub fn derive_pwe_hnp(
     ))
 }
 
-/// Wire representation of a Group 19 SAE Commit message (98 bytes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Scalar and element of a Group 19 SAE Commit message.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
 pub struct SaeCommit {
     pub scalar: [u8; 32],
     pub element_x: [u8; 32],
@@ -155,36 +158,22 @@ pub struct SaeCommit {
 }
 
 impl SaeCommit {
-    /// Encode `group_id (LE16) || scalar (32B) || element_x (32B) || element_y (32B)`.
+    /// Encode the message: the group ID, then this struct.
     pub fn to_bytes(&self) -> [u8; 98] {
         let mut out = [0u8; 98];
-        out[0..2].copy_from_slice(&SAE_GROUP_P256.to_le_bytes());
-        out[2..34].copy_from_slice(&self.scalar);
-        out[34..66].copy_from_slice(&self.element_x);
-        out[66..98].copy_from_slice(&self.element_y);
+        Writer::new(&mut out)
+            .put(&U16::new(SAE_GROUP_P256))
+            .put(self);
         out
     }
 
     /// Decode a Group 19 SAE Commit payload (98 bytes starting at `group_id`).
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 98 {
+        let (group, rest) = U16::read_from_prefix(bytes).ok()?;
+        if group.get() != SAE_GROUP_P256 {
             return None;
         }
-        let group = u16::from_le_bytes([bytes[0], bytes[1]]);
-        if group != SAE_GROUP_P256 {
-            return None;
-        }
-        let mut scalar = [0u8; 32];
-        let mut element_x = [0u8; 32];
-        let mut element_y = [0u8; 32];
-        scalar.copy_from_slice(&bytes[2..34]);
-        element_x.copy_from_slice(&bytes[34..66]);
-        element_y.copy_from_slice(&bytes[66..98]);
-        Some(Self {
-            scalar,
-            element_x,
-            element_y,
-        })
+        Some(Self::read_from_prefix(rest).ok()?.0)
     }
 }
 
@@ -374,10 +363,11 @@ impl SaeSession {
         crypto: &mut impl CryptoBackend,
     ) -> Option<[u8; 34]> {
         self.send_confirm = self.send_confirm.saturating_add(1);
-        let mut out = [0u8; 34];
-        out[0..2].copy_from_slice(&self.send_confirm.to_le_bytes());
         let tag = compute_confirm(kck, self.send_confirm, &self.own_commit, peer, crypto).ok()?;
-        out[2..34].copy_from_slice(&tag);
+        let mut out = [0u8; 34];
+        Writer::new(&mut out)
+            .put(&U16::new(self.send_confirm))
+            .put(&tag);
         Some(out)
     }
 
@@ -389,17 +379,20 @@ impl SaeSession {
         payload: &[u8],
         crypto: &mut impl CryptoBackend,
     ) -> bool {
-        if payload.len() < 34 {
+        let Some((send_confirm, rest)) = payload.split_first_chunk() else {
             return false;
-        }
-        let peer_sc = u16::from_le_bytes([payload[0], payload[1]]);
+        };
+        let Some(tag) = rest.first_chunk::<32>() else {
+            return false;
+        };
+        let peer_sc = u16::from_le_bytes(*send_confirm);
         if peer_sc == u16::MAX {
             return false;
         }
         let Ok(expected) = compute_confirm(kck, peer_sc, peer, &self.own_commit, crypto) else {
             return false;
         };
-        bool::from(expected.ct_eq(&payload[2..34]))
+        bool::from(expected.ct_eq(tag))
     }
 }
 
@@ -411,13 +404,10 @@ fn compute_confirm(
     crypto: &mut impl CryptoBackend,
 ) -> Result<[u8; 32], CryptoError> {
     let mut msg = [0u8; 2 + 96 + 96];
-    msg[0..2].copy_from_slice(&send_confirm.to_le_bytes());
-    msg[2..34].copy_from_slice(&first.scalar);
-    msg[34..66].copy_from_slice(&first.element_x);
-    msg[66..98].copy_from_slice(&first.element_y);
-    msg[98..130].copy_from_slice(&second.scalar);
-    msg[130..162].copy_from_slice(&second.element_x);
-    msg[162..194].copy_from_slice(&second.element_y);
+    Writer::new(&mut msg)
+        .put(&U16::new(send_confirm))
+        .put(first)
+        .put(second);
     crypto.hmac_sha256(kck, &msg)
 }
 
@@ -449,74 +439,61 @@ impl Drop for IgtkSession {
 
 impl IgtkSession {
     pub(crate) fn new(kde: &Igtk) -> Self {
-        let [a, b, c, d, e, f] = kde.ipn;
         Self {
             key: kde.key,
             key_id: kde.key_id.get(),
-            ipn: u64::from_le_bytes([a, b, c, d, e, f, 0, 0]),
+            ipn: packet_number(kde.ipn),
         }
     }
 
-    /// Compute the 8-byte BIP-CMAC-128 MIC over a group-addressed robust management frame
-    /// (without FCS) whose trailing 18 bytes are the MMIE (`76, 16, key_id[2], ipn[6], mic[8]`).
-    pub fn compute_bip_mic(
+    /// Compute the BIP-CMAC-128 MIC over a group-addressed robust management frame that ends in
+    /// an MMIE, without its FCS. The MIC field itself counts as zero.
+    fn compute_bip_mic(
         key: &[u8; 16],
-        mgmt_frame_with_mmie: &[u8],
+        frame: &[u8],
         crypto: &mut impl CryptoBackend,
-    ) -> Option<[u8; 8]> {
-        if mgmt_frame_with_mmie.len() < 24 + 18 {
-            return None;
-        }
-        let mmie_start = mgmt_frame_with_mmie.len() - 18;
-        if mgmt_frame_with_mmie[mmie_start] != IE_MMIE || mgmt_frame_with_mmie[mmie_start + 1] != 16
-        {
-            return None;
-        }
-        let body_len = mmie_start + 10 - 24;
-        let total = 20 + body_len + 8;
-        if total > 256 {
-            return None;
-        }
-        // IEEE 802.11-2020 §12.5.4.2 AAD: masked FC (2B) || A1 (6B) || A2 (6B) || A3 (6B).
+    ) -> Option<[u8; BIP_MIC_LEN]> {
+        let (header, body) = Header::split(frame)?;
+        let body = body.get(..body.len().checked_sub(BIP_MIC_LEN)?)?;
         let mut msg = [0u8; 256];
-        msg[0] = mgmt_frame_with_mmie[0];
-        msg[1] = mgmt_frame_with_mmie[1] & 0xC7;
-        msg[2..20].copy_from_slice(&mgmt_frame_with_mmie[4..22]);
-        msg[20..20 + body_len].copy_from_slice(&mgmt_frame_with_mmie[24..mmie_start + 10]);
-        let full = crypto.aes128_cmac(key, &msg[..total]).ok()?;
-        let mut mic = [0u8; 8];
-        mic.copy_from_slice(&full[..8]);
+        // IEEE 802.11-2020 12.5.4.2: masked Frame Control and the addresses, then the body.
+        let len = Writer::new(&mut msg)
+            .put(&header.kind)
+            .put(&header.flags.difference(Flags::UNAUTHENTICATED))
+            .put(&header.addr1)
+            .put(&header.addr2)
+            .put(&header.addr3)
+            .put(body)
+            .put(&[0u8; BIP_MIC_LEN])
+            .finish()?;
+        let [mic @ .., _, _, _, _, _, _, _, _] = crypto.aes128_cmac(key, &msg[..len]).ok()?;
         Some(mic)
     }
 
     /// Verify the trailing MMIE of a received broadcast/multicast Deauth/Disassoc frame
     /// in constant time and enforce monotonic IPN replay protection.
-    pub fn verify_mmie(&mut self, mgmt_frame: &[u8], crypto: &mut impl CryptoBackend) -> bool {
-        if mgmt_frame.len() < 24 + 18 {
-            return false;
-        }
-        let mmie_start = mgmt_frame.len() - 18;
-        let mmie = &mgmt_frame[mmie_start..];
-        if mmie[0] != IE_MMIE || mmie[1] != 16 {
-            return false;
-        }
-        let key_id = u16::from_le_bytes([mmie[2], mmie[3]]);
-        if key_id != self.key_id {
-            return false;
-        }
-        let ipn = u64::from_le_bytes([mmie[4], mmie[5], mmie[6], mmie[7], mmie[8], mmie[9], 0, 0]);
-        if ipn <= self.ipn {
-            return false;
-        }
-        let Some(expected) = Self::compute_bip_mic(&self.key, mgmt_frame, crypto) else {
+    pub fn verify_mmie(&mut self, frame: &[u8], crypto: &mut impl CryptoBackend) -> bool {
+        let Some((_, body)) = Header::split(frame) else {
             return false;
         };
-        if bool::from(expected.ct_eq(&mmie[10..18])) {
-            self.ipn = ipn;
-            true
-        } else {
-            false
+        let Ok((_, mmie)) = Mmie::ref_from_suffix(body) else {
+            return false;
+        };
+        let ipn = packet_number(mmie.ipn);
+        if (mmie.id, mmie.len) != (Mmie::ID, Mmie::LEN)
+            || mmie.key_id.get() != self.key_id
+            || ipn <= self.ipn
+        {
+            return false;
         }
+        let Some(expected) = Self::compute_bip_mic(&self.key, frame, crypto) else {
+            return false;
+        };
+        let genuine = bool::from(expected.ct_eq(&mmie.mic));
+        if genuine {
+            self.ipn = ipn;
+        }
+        genuine
     }
 }
 
@@ -803,48 +780,23 @@ mod tests {
         assert!(!sta_sae.verify_peer_confirm(&sta_keys.kck, &ap_commit, &bad_confirm, &mut c));
     }
 
+    /// Broadcast Deauth sent by wpa_supplicant 2.12 when it stopped a WPA3 access point.
     #[test]
-    fn bip_cmac_128_mmie_verifies_and_rejects_replay_or_tamper() {
-        let mut c = SoftCrypto;
+    fn broadcast_deauth_needs_a_valid_and_fresh_mic() {
+        let frame = include_bytes!("../tests/data/deauth-bip.bin");
         let mut igtk = IgtkSession {
-            key: [0x77; 16],
-            key_id: 4,
-            ipn: 1,
+            key: 0x65a1e04df9df7664c6c883b1fe995a27u128.to_be_bytes(),
+            key_id: 5,
+            ipn: 0,
         };
-
-        // Broadcast Deauth (0xC0) with 2-byte reason code + 18-byte MMIE.
-        let mut frame = [0u8; 24 + 2 + 18];
-        frame[0] = 0xC0;
-        frame[4..10].copy_from_slice(&[0xFF; 6]);
-        frame[10..16].copy_from_slice(&[0x94, 0x83, 0xc4, 0xba, 0x5b, 0x0e]);
-        frame[16..22].copy_from_slice(&[0x94, 0x83, 0xc4, 0xba, 0x5b, 0x0e]);
-        frame[24..26].copy_from_slice(&3u16.to_le_bytes()); // reason
-        let mmie = 26;
-        frame[mmie] = IE_MMIE;
-        frame[mmie + 1] = 16;
-        frame[mmie + 2..mmie + 4].copy_from_slice(&4u16.to_le_bytes());
-        frame[mmie + 4..mmie + 10].copy_from_slice(&[2, 0, 0, 0, 0, 0]); // ipn = 2
-        let mic = IgtkSession::compute_bip_mic(&igtk.key, &frame, &mut c).expect("BIP MIC");
-        frame[mmie + 10..mmie + 18].copy_from_slice(&mic);
-
-        // Changing management subtype (0xC0 Deauth -> 0xA0 Disassoc) must change the BIP MIC.
-        let mut disassoc = frame;
-        disassoc[0] = 0xA0;
-        let disassoc_mic =
-            IgtkSession::compute_bip_mic(&igtk.key, &disassoc, &mut c).expect("disassoc MIC");
-        assert_ne!(mic, disassoc_mic);
-
-        assert!(igtk.verify_mmie(&frame, &mut c));
-        assert_eq!(igtk.ipn, 2);
-        // Replay with same IPN must fail.
-        assert!(!igtk.verify_mmie(&frame, &mut c));
-
-        // Next IPN with tampered reason code must fail.
-        frame[mmie + 4] = 3;
-        let mic3 = IgtkSession::compute_bip_mic(&igtk.key, &frame, &mut c).expect("BIP MIC 3");
-        frame[mmie + 10..mmie + 18].copy_from_slice(&mic3);
-        frame[24] ^= 0x01;
-        assert!(!igtk.verify_mmie(&frame, &mut c));
+        // Frame Control, the reason code, the packet number and the MIC itself.
+        for index in [0, 24, 30, 43] {
+            let mut forged = *frame;
+            forged[index] ^= 0x20;
+            assert!(!igtk.verify_mmie(&forged, &mut SoftCrypto));
+        }
+        assert!(igtk.verify_mmie(frame, &mut SoftCrypto));
+        assert!(!igtk.verify_mmie(frame, &mut SoftCrypto));
     }
 
     #[test]

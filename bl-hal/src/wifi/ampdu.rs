@@ -1,6 +1,9 @@
 //! AC1 immediate compressed Block Ack for TID 0. While NXMAC owns one
 //! bank, Embassy can build the next one. Only one bank is ever on air:
 //! missing sequence numbers are retried before advancing the TX window.
+use super::wire::block_ack::{
+    self, ActionFrame, AddbaRequest, AddbaResponse, Delba, Params, Variant,
+};
 use super::*;
 use core::ptr::{addr_of_mut, with_exposed_provenance_mut};
 
@@ -8,9 +11,6 @@ const N: usize = 10;
 const CAP: usize = 3104;
 const MIC_FCS: usize = 12;
 const REQUESTED: u16 = 16;
-const TID0_IMMEDIATE: u16 = 2;
-const ALLOW_AMSDU: u16 = 1;
-const COMPRESSED: u8 = 4;
 const ACK_BA: u32 = 3 << 9;
 const INTERRUPT: u32 = 1 << 8;
 const UNDER_BA: u32 = 1 << 22;
@@ -44,7 +44,7 @@ pub(super) struct Pool {
     head: TxHd,
     frames: [TxHd; N],
     bar: TxHd,
-    request: [u8; 20],
+    request: block_ack::Request,
     policy: TxPolicyTbl,
     bar_policy: TxPolicyTbl,
     payload: [[u8; CAP]; N],
@@ -66,8 +66,10 @@ struct Building {
 
 impl Building {
     fn ack_bitmap(&self, body: &[u8], missing: &mut u16) {
-        let sn = u16::from_le_bytes([body[0], body[1]]) >> 4;
-        let bits = &body[2..];
+        let Ok((start, bits)) = SequenceControl::read_from_prefix(body) else {
+            return;
+        };
+        let sn = start.sequence();
         let prefix = usize::from(sn.wrapping_sub(self.ssn) & 4095);
         if (1..self.count).contains(&prefix) {
             PREFIX.fetch_add(prefix as u32, Ordering::Relaxed);
@@ -183,55 +185,56 @@ impl Wifi<'_> {
             return;
         }
         self.batch.attempts += 1;
-        let mut req = [0; 33];
-        req[0] = 0xd0;
-        req[4..10].copy_from_slice(&self.bssid);
-        req[10..16].copy_from_slice(&self.mac);
-        req[16..22].copy_from_slice(&self.bssid);
-        req[22..24].copy_from_slice(self.next_sequence().as_bytes());
+        let header = self.header(Kind::ACTION, self.bssid);
         let token = (self.seq_num as u8).max(1);
-        req[24..27].copy_from_slice(&[3, 0, token]);
-        let params = (REQUESTED << 6) | TID0_IMMEDIATE | ALLOW_AMSDU;
-        req[27..29].copy_from_slice(&params.to_le_bytes());
-        req[31..33].copy_from_slice(&(self.qos_seq << 4).to_le_bytes());
+        let frame = ActionFrame {
+            header,
+            body: AddbaRequest {
+                category: block_ack::CATEGORY,
+                action: block_ack::action::ADDBA_REQUEST,
+                token,
+                params: Params::immediate(0, REQUESTED, true),
+                timeout_tu: 0.into(),
+                start: SequenceControl::new(self.qos_seq),
+            },
+        };
         // Lost ACKs don't imply that the AP missed our request. Only the
         // response with the matching dialog token activates the agreement.
-        let _ = self.send_raw_80211(&req, RATE_6M_OFDM);
+        let _ = self.send_raw_80211(frame.as_bytes(), RATE_6M_OFDM);
         self.batch.agreement = Agreement::Requested {
             token,
             sent: now_us(),
         };
     }
 
-    pub(super) fn tx_action(&mut self, frame: &[u8]) {
-        match frame[25] {
-            1 if frame.len() >= 33
-                && matches!(self.batch.agreement, Agreement::Requested { token, .. } if token == frame[26]) =>
-            {
-                let params = u16::from_le_bytes([frame[29], frame[30]]);
-                let status = u16::from_le_bytes([frame[27], frame[28]]);
-                self.batch.agreement =
-                    if status == 0 && params & 62 == TID0_IMMEDIATE && params >> 6 >= 2 {
-                        self.batch.attempts = 0;
-                        Agreement::Active {
-                            timeout_us: u64::from(u16::from_le_bytes([frame[31], frame[32]]))
-                                * 1024,
-                            last_tx: now_us(),
-                            limit: N.min((params >> 6) as usize),
-                            paired: params & ALLOW_AMSDU != 0,
-                        }
-                    } else {
-                        Agreement::Idle
-                    };
+    /// The access point answered our ADDBA request.
+    pub(super) fn addba_response(&mut self, response: &AddbaResponse) {
+        if !matches!(self.batch.agreement, Agreement::Requested { token, .. } if token == response.token)
+        {
+            return;
+        }
+        let params = response.params;
+        let usable = params.is_immediate() && params.tid() == 0 && params.size() >= 2;
+        self.batch.agreement = if response.status == 0 && usable {
+            self.batch.attempts = 0;
+            Agreement::Active {
+                timeout_us: u64::from(response.timeout_tu.get()) * 1024,
+                last_tx: now_us(),
+                limit: N.min(usize::from(params.size())),
+                paired: params.amsdu(),
             }
-            // DELBA from the recipient for TID 0.
-            2 if frame[27] & 0xf8 == 0 => {
-                // Frames already staged have sequence and packet numbers.
-                // Send them with normal ACKs rather than leaving a hole.
-                self.batch.agreement = Agreement::Idle;
-                let _ = self.drain_ac1();
-            }
-            _ => (),
+        } else {
+            Agreement::Idle
+        };
+    }
+
+    /// The access point ended an agreement on frames we send.
+    pub(super) fn tx_delba(&mut self, delba: &Delba) {
+        if delba.tid() == 0 {
+            // Frames already staged have sequence and packet numbers.
+            // Send them with normal ACKs rather than leaving a hole.
+            self.batch.agreement = Agreement::Idle;
+            let _ = self.drain_ac1();
         }
     }
 
@@ -255,17 +258,20 @@ impl Wifi<'_> {
                 return Ok(false);
             }
         };
+        let Some((header, _)) = Header::split(frame) else {
+            return Ok(false);
+        };
         // At least 512 bytes covers even 16 us MPDU start spacing at HE MCS9.
         if !(512..=CAP).contains(&frame.len())
-            || frame[0] != 0x88
-            || frame[1] & 64 == 0
+            || header.kind != Kind::QOS_DATA
+            || !header.flags.contains(Flags::PROTECTED)
             || (!paired && matches!(kind, TxKind::Aggregate))
         {
             return Ok(false);
         }
         let len = frame.len() + MIC_FCS;
         let padded = len.next_multiple_of(4) + 4;
-        let sn = u16::from_le_bytes([frame[22], frame[23]]) >> 4;
+        let sn = header.sequence.sequence();
         let b = &self.batch.building;
         // Ten full pairs need 30,960 bytes with delimiters. Even at
         // HT20 MCS7, 31,000 bytes take about 3.8 ms before the preamble.
@@ -340,7 +346,9 @@ impl Wifi<'_> {
                         addr_of_mut!((*p).payload[i]).cast::<u8>(),
                         usize::from(len),
                     );
-                    let kind = if buf[24] & 128 != 0 {
+                    let is_amsdu =
+                        QosHeader::ref_from_prefix(buf).is_ok_and(|(h, _)| h.control.is_amsdu());
+                    let kind = if is_amsdu {
                         TxKind::Aggregate
                     } else {
                         TxKind::Single
@@ -356,13 +364,8 @@ impl Wifi<'_> {
             let last = addr_of_mut!((*p).frames[frames.count - 1]);
             addr_of_mut!((*last).nextmpdudesc_ptr).write_volatile(bar as u32);
             addr_of_mut!((*last).macctrlinfo2).write_volatile(LAST);
-            let mut req = [0; 20];
-            req[0] = 0x84;
-            req[3] = 5;
-            req[4..10].copy_from_slice(&self.bssid);
-            req[10..16].copy_from_slice(&self.mac);
-            req[16] = COMPRESSED;
-            req[18..20].copy_from_slice(&(frames.ssn << 4).to_le_bytes());
+            let req =
+                block_ack::Request::new(self.bssid, self.mac, SequenceControl::new(frames.ssn));
             let payload = addr_of_mut!((*p).request);
             payload.write_volatile(req);
             let bp = addr_of_mut!((*p).bar_policy);
@@ -469,27 +472,32 @@ impl Wifi<'_> {
             let Some((len, total, _, _, st)) = self.rx2.poll_raw(&mut ba) else {
                 break;
             };
-            if len != total || len < 24 || ba[10..16] != self.bssid || st.0 & 0x2200 != 0x2000 {
+            if len != total || st.0 & 0x2200 != 0x2000 {
                 continue;
             }
-            if ba[0] == 0x84 {
-                self.block_ack_request(&ba[..len - 4]);
+            let frame = &ba[..len.saturating_sub(FCS_LEN)];
+            let Ok((header, body)) = block_ack::Header::ref_from_prefix(frame) else {
+                continue;
+            };
+            if header.transmitter != self.bssid {
+                continue;
+            }
+            if header.kind == Kind::BLOCK_ACK_REQ {
+                self.block_ack_request(frame);
                 continue;
             }
             // Valid immediate response, slot 8, good FCS.
-            if ba[0] != 0x94 || st.0 & 0x03ff8002 != 0x02040002 {
+            if header.kind != Kind::BLOCK_ACK || st.0 & 0x03ff8002 != 0x02040002 {
                 continue;
             }
-            let body = &ba[18..len - 4];
-            match ba[16] & 30 {
-                COMPRESSED
-                    if ba[4..10] == self.mac
-                        && ba[17] >> 4 == 0
-                        && matches!(body.len(), 6 | 10 | 18 | 34) =>
+            let to_us = header.receiver == self.mac;
+            match header.variant() {
+                Some(Variant::Compressed)
+                    if to_us && header.tid() == 0 && matches!(body.len(), 6 | 10 | 18 | 34) =>
                 {
                     frames.ack_bitmap(body, &mut missing)
                 }
-                0x16 if ba[4..10] == self.mac || ba[4..10] == [0xff; 6] => {
+                Some(Variant::MultiSta) if to_us || header.receiver == BROADCAST => {
                     frames.multi_sta(body, self.batch.aid, &mut missing)
                 }
                 _ => (),

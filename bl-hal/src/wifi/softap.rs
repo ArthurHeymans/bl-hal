@@ -1194,10 +1194,8 @@ impl SoftAp {
                 LLC_SNAP.len() + payload.len(),
                 out_mpdu,
                 &mut SoftCrypto,
-                |body| {
-                    let (snap, rest) = body.split_at_mut(LLC_SNAP.len());
-                    snap.copy_from_slice(&LLC_SNAP);
-                    rest.copy_from_slice(payload);
+                |w| {
+                    w.put(&LLC_SNAP).put(payload);
                 },
             );
         }
@@ -1643,9 +1641,9 @@ mod tests {
         hdr[10..16].copy_from_slice(&sta);
         hdr[16..22].copy_from_slice(&bssid);
         let dlen = sta_ccmp
-            .encrypt_data_mpdu(&hdr, 12, &mut sta_data, &mut SoftCrypto, |b| {
-                b[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-                b[6..12].copy_from_slice(&[0x08, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+            .encrypt_data_mpdu(&hdr, 12, &mut sta_data, &mut SoftCrypto, |w| {
+                w.put(&[0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+                w.put(&[0x08u8, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
             })
             .expect("encrypt STA->AP");
         assert_eq!(
@@ -1994,9 +1992,9 @@ mod tests {
         hdr[10..16].copy_from_slice(&sta);
         hdr[16..22].copy_from_slice(&bssid);
         let dlen = sta_ccmp
-            .encrypt_data_mpdu(&hdr, 12, &mut sta_data, &mut SoftCrypto, |b| {
-                b[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-                b[6..12].copy_from_slice(&[0x08, 0x00, 0x12, 0x34, 0x56, 0x78]);
+            .encrypt_data_mpdu(&hdr, 12, &mut sta_data, &mut SoftCrypto, |w| {
+                w.put(&[0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+                w.put(&[0x08u8, 0x00, 0x12, 0x34, 0x56, 0x78]);
             })
             .expect("encrypt STA->AP");
         assert_eq!(

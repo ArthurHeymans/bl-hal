@@ -22,6 +22,8 @@ use crate::wifi_agcmem::AGCMEM;
 use crate::wifi_wpa2::Ptk;
 #[cfg(feature = "wifi-net")]
 use akm::Akm;
+#[cfg(feature = "wifi-ht")]
+use wire::BROADCAST;
 #[cfg(feature = "wifi-net")]
 use wire::eapol::{self, KeyFrame, KeyHeader, Message};
 use wire::ie::{self, Rsn, elements};
@@ -1999,10 +2001,8 @@ impl<'d> Wifi<'d> {
                     LLC_SNAP.len() + payload.len(),
                     mpdu,
                     &mut self.crypto,
-                    |body| {
-                        let (snap, rest) = body.split_at_mut(LLC_SNAP.len());
-                        snap.copy_from_slice(&LLC_SNAP);
-                        rest.copy_from_slice(payload);
+                    |w| {
+                        w.put(&LLC_SNAP).put(payload);
                     },
                 )
                 .ok_or(Error::InvalidFrame);
