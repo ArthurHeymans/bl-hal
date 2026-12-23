@@ -11,8 +11,8 @@ use embassy_crypto::driver::{
 };
 
 use crate::crypto::{
-    AesKey, CryptoParts, Error as CryptoError, cmac_dbl, install_shared, scrub_bytes, with_aes,
-    with_pka, with_trng,
+    AesKey, CryptoParts, Error as CryptoError, SecretBuf, cmac_double, install_shared, scrub_bytes,
+    with_aes, with_pka, with_trng, xor_in_place,
 };
 use crate::pka::ct_is_valid_p256_scalar;
 
@@ -141,9 +141,7 @@ impl Aes128Cmac for BlAes128Cmac {
     fn update(ctx: &mut Self::Context, data: &[u8]) {
         for &b in data {
             if ctx.buf_len == 16 {
-                for i in 0..16 {
-                    ctx.state[i] ^= ctx.buf[i];
-                }
+                xor_in_place(&mut ctx.state, &ctx.buf);
                 let block = ctx.state;
                 aes128_ecb_block(&ctx.key, &block, &mut ctx.state, false);
                 ctx.buf_len = 0;
@@ -154,29 +152,20 @@ impl Aes128Cmac for BlAes128Cmac {
     }
 
     fn finalize(ctx: Self::Context, out: &mut [u8; 16]) {
-        let mut l = [0u8; 16];
-        aes128_ecb_block(&ctx.key, &[0u8; 16], &mut l, false);
-        let mut k1 = cmac_dbl(&l);
-        let mut k2 = cmac_dbl(&k1);
-        scrub_bytes(&mut l);
+        let mut subkey = SecretBuf::<16>::zeroed();
+        aes128_ecb_block(&ctx.key, &[0u8; 16], &mut subkey, false);
+        cmac_double(&mut subkey); // K1
 
-        let mut last = [0u8; 16];
-        if ctx.buf_len == 16 {
-            for i in 0..16 {
-                last[i] = ctx.buf[i] ^ k1[i] ^ ctx.state[i];
-            }
-        } else {
-            let n = usize::from(ctx.buf_len);
-            last[..n].copy_from_slice(&ctx.buf[..n]);
+        let n = usize::from(ctx.buf_len);
+        let mut last = SecretBuf::<16>::zeroed();
+        last[..n].copy_from_slice(&ctx.buf[..n]);
+        if n < 16 {
             last[n] = 0x80;
-            for i in 0..16 {
-                last[i] ^= k2[i] ^ ctx.state[i];
-            }
+            cmac_double(&mut subkey); // K2
         }
-        scrub_bytes(&mut k1);
-        scrub_bytes(&mut k2);
+        xor_in_place(&mut last[..], &subkey[..]);
+        xor_in_place(&mut last[..], &ctx.state);
         aes128_ecb_block(&ctx.key, &last, out, false);
-        scrub_bytes(&mut last);
     }
 
     fn reset(ctx: &mut Self::Context) {

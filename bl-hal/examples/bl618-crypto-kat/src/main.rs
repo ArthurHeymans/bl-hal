@@ -219,7 +219,7 @@ async fn kat_task(p: bl_hal::Peripherals) {
         let key = [0x33u8; 16];
         let nonce = [0x77u8; 13];
         let aad = b"ble-wifi-ccm-aad";
-        let orig = *b"Hello BL616 hardware AES-CCM KAT payload!";
+        let orig = [0x3Cu8; 300]; // more than one 256-byte engine run, partial last block
 
         let t0 = Instant::now();
         let mut hw8 = orig;

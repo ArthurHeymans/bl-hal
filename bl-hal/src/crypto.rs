@@ -2,10 +2,14 @@
 
 use core::cell::{RefCell, UnsafeCell};
 use core::marker::PhantomData;
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicU8, Ordering, compiler_fence};
 
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use subtle::ConstantTimeEq;
+use zerocopy::{Immutable, IntoBytes};
 
 use crate::Peri;
 use crate::dma_mem::{DmaBuf, fence_after_dma, fence_before_dma};
@@ -49,21 +53,19 @@ pub(crate) fn scrub_bytes(buf: &mut [u8]) {
 }
 
 /// Fixed-size secret byte buffer that volatile-scrubs itself on every exit path (including `?`).
-#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 pub(crate) struct SecretBuf<const N: usize>([u8; N]);
 
-#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> SecretBuf<N> {
     pub(crate) const fn zeroed() -> Self {
         Self([0u8; N])
     }
 
+    #[cfg(feature = "wifi-net")]
     pub(crate) const fn new(bytes: [u8; N]) -> Self {
         Self(bytes)
     }
 }
 
-#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> core::ops::Deref for SecretBuf<N> {
     type Target = [u8; N];
     fn deref(&self) -> &[u8; N] {
@@ -71,32 +73,37 @@ impl<const N: usize> core::ops::Deref for SecretBuf<N> {
     }
 }
 
-#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> core::ops::DerefMut for SecretBuf<N> {
     fn deref_mut(&mut self) -> &mut [u8; N] {
         &mut self.0
     }
 }
 
-#[cfg(any(feature = "embassy", feature = "wifi-net"))]
 impl<const N: usize> Drop for SecretBuf<N> {
     fn drop(&mut self) {
         scrub_bytes(&mut self.0);
     }
 }
 
-/// RFC 4493 §2.3 GF(2^128) doubling for AES-128-CMAC subkey derivation.
-pub(crate) fn cmac_dbl(inp: &[u8; 16]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let mut carry = 0u8;
-    for i in (0..16).rev() {
-        out[i] = (inp[i] << 1) | carry;
-        carry = inp[i] >> 7;
+/// RFC 4493 §2.3 GF(2^128) doubling for AES-128-CMAC subkey derivation, in place.
+pub(crate) fn cmac_double(block: &mut [u8; 16]) {
+    let reduce = block[0] & 0x80 != 0;
+    let mut carry = 0;
+    for byte in block.iter_mut().rev() {
+        let next = *byte >> 7;
+        *byte = (*byte << 1) | carry;
+        carry = next;
     }
-    if (inp[0] & 0x80) != 0 {
-        out[15] ^= 0x87;
+    if reduce {
+        block[15] ^= 0x87;
     }
-    out
+}
+
+/// XOR `mask` into `data`. In place, so neither operand is copied to the stack.
+pub(crate) fn xor_in_place(data: &mut [u8], mask: &[u8]) {
+    for (byte, mask) in data.iter_mut().zip(mask) {
+        *byte ^= mask;
+    }
 }
 
 /// Hardware cryptography error.
@@ -128,8 +135,8 @@ pub fn split<'d>(_peri: Peri<'d, SEC_ENG>) -> CryptoParts<'d> {
         trng: Trng::from_split(),
         sha: Sha256 {
             _marker: PhantomData,
-            mode: 0,
-            buf: [0; 64],
+            hash: Hash::Sha256,
+            buf: SecretBuf::zeroed(),
             buf_len: 0,
             total_bytes: 0,
             fed: false,
@@ -141,13 +148,35 @@ pub fn split<'d>(_peri: Peri<'d, SEC_ENG>) -> CryptoParts<'d> {
     }
 }
 
+/// Hash function, encoded as `SE_SHA_0` expects it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Hash {
+    Sha256 = 0,
+    Sha1 = 2,
+}
+
+impl Hash {
+    const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha1 => SHA1_LEN,
+        }
+    }
+}
+
+const SHA1_LEN: usize = 20;
+/// Block size of both hash functions, and so the HMAC pad size.
+const HASH_BLOCK: usize = 64;
+
 /// Hardware SHA-256 / SHA-1 accelerator (`SEC_ENG` SHA0).
 pub struct Sha256<'d> {
     _marker: PhantomData<&'d mut SEC_ENG>,
-    mode: u8,
-    buf: [u8; 64],
+    hash: Hash,
+    buf: SecretBuf<HASH_BLOCK>,
     buf_len: usize,
     total_bytes: u64,
+    /// The engine holds the state of an earlier block of this message.
     fed: bool,
 }
 
@@ -164,19 +193,16 @@ impl Sha256<'_> {
         Err(Error::Timeout)
     }
 
-    fn feed_block(&mut self, block: &[u8; 64]) -> Result<(), Error> {
+    fn feed_block(&mut self, block: &[u8; HASH_BLOCK]) -> Result<(), Error> {
         let regs = pac::SEC_ENG;
         Self::wait_idle()?;
 
-        let dst = SHA_BLK.as_ptr();
-        for (i, &b) in block.iter().enumerate() {
-            unsafe { dst.add(i).write_volatile(b) };
-        }
+        SHA_BLK.write(0, block);
         fence_before_dma();
 
-        regs.se_sha_0_msa().write_value(dst as u32);
+        regs.se_sha_0_msa().write_value(SHA_BLK.addr());
         regs.se_sha_0_ctrl().modify(|w| {
-            w.set_mode(self.mode); // 0 = SHA-256, 2 = SHA-1
+            w.set_mode(self.hash as u8);
             w.set_mode_ext(0);
             w.set_en(true);
             w.set_hash_sel(self.fed);
@@ -198,19 +224,19 @@ impl Sha256<'_> {
 
     /// Reset the hardware SHA-256 state for a new message.
     pub fn reset(&mut self) {
-        self.reset_mode(0);
+        self.start(Hash::Sha256);
     }
 
-    fn reset_mode(&mut self, mode: u8) {
+    fn start(&mut self, hash: Hash) {
         let regs = pac::SEC_ENG;
         let _ = Self::wait_idle();
-        self.mode = mode;
+        self.hash = hash;
         self.buf_len = 0;
         self.total_bytes = 0;
         self.fed = false;
         regs.se_sha_0_endian().write_value(1); // little-endian output word order
         regs.se_sha_0_ctrl().modify(|w| {
-            w.set_mode(mode);
+            w.set_mode(hash as u8);
             w.set_mode_ext(0);
             w.set_en(true);
             w.set_hash_sel(false);
@@ -221,225 +247,162 @@ impl Sha256<'_> {
     fn cleanup_sha(&mut self) {
         pac::SEC_ENG.se_sha_0_ctrl().modify(|w| w.set_en(false));
         SHA_BLK.scrub();
-        scrub_bytes(&mut self.buf);
-        self.mode = 0;
+        scrub_bytes(&mut self.buf[..]);
+        self.hash = Hash::Sha256;
         self.buf_len = 0;
         self.total_bytes = 0;
         self.fed = false;
     }
 
-    /// Compute a one-shot 20-byte SHA-1 digest using `SEC_ENG` SHA0 (`SHA_MODE_SHA1 = 2`).
-    pub fn digest_sha1(&mut self, data: &[u8]) -> Result<[u8; 20], Error> {
-        self.reset_mode(2);
-        let res = (|| {
-            self.update(data)?;
-            let bit_len = self.total_bytes.wrapping_mul(8);
-            let mut pad = [0u8; 64];
-            pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-            pad[self.buf_len] = 0x80;
-            if self.buf_len >= 56 {
-                self.feed_block(&pad)?;
-                pad = [0u8; 64];
-            }
-            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            self.feed_block(&pad)?;
+    /// Feed arbitrary bytes into the running hash.
+    pub fn update(&mut self, mut data: &[u8]) -> Result<(), Error> {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
 
-            let regs = pac::SEC_ENG;
-            let mut out = [0u8; 20];
-            for i in 0..5 {
-                let w = regs.se_sha_0_hash_l(i).read();
-                out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        if self.buf_len > 0 {
+            let (head, rest) = data.split_at(data.len().min(HASH_BLOCK - self.buf_len));
+            self.buf[self.buf_len..][..head.len()].copy_from_slice(head);
+            self.buf_len += head.len();
+            data = rest;
+            if self.buf_len < HASH_BLOCK {
+                return Ok(());
             }
-            Ok(out)
-        })();
+            self.buf_len = 0;
+            let mut block = SecretBuf::zeroed();
+            block.copy_from_slice(&self.buf[..]);
+            self.feed_block(&block)?;
+        }
+
+        let (blocks, tail) = data.as_chunks::<HASH_BLOCK>();
+        for block in blocks {
+            self.feed_block(block)?;
+        }
+        self.buf[..tail.len()].copy_from_slice(tail);
+        self.buf_len = tail.len();
+        Ok(())
+    }
+
+    /// Pad the message and read the digest.
+    fn finalize(&mut self, digest: &mut [u8]) -> Result<(), Error> {
+        assert_eq!(digest.len(), self.hash.digest_len());
+        let mut block = SecretBuf::<HASH_BLOCK>::zeroed();
+        block[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        block[self.buf_len] = 0x80;
+        if self.buf_len >= HASH_BLOCK - 8 {
+            self.feed_block(&block)?;
+            block.fill(0);
+        }
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        block[HASH_BLOCK - 8..].copy_from_slice(&bit_len.to_be_bytes());
+        self.feed_block(&block)?;
+
+        for (i, word) in digest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *word = pac::SEC_ENG.se_sha_0_hash_l(i).read().to_le_bytes();
+        }
+        Ok(())
+    }
+
+    /// Finalize padding and return the 32-byte SHA-256 digest.
+    pub fn finish(&mut self) -> Result<[u8; 32], Error> {
+        let mut digest = [0; 32];
+        // `update` and `finish` only ever run SHA-256: everything else is one-shot.
+        let result = self.finalize(&mut digest);
         self.cleanup_sha();
-        res
+        result.map(|()| digest)
     }
 
-    /// Compute HMAC-SHA1 using `SEC_ENG` hardware SHA-1.
-    pub fn hmac_sha1(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 20], Error> {
-        let mut k_block = [0u8; 64];
-        if key.len() > 64 {
-            let h = self.digest_sha1(key)?;
-            k_block[..20].copy_from_slice(&h);
+    /// Hash the concatenation of `parts`, leaving no message bytes in the engine.
+    fn hash(&mut self, hash: Hash, parts: &[&[u8]], digest: &mut [u8]) -> Result<(), Error> {
+        self.start(hash);
+        let result = parts
+            .iter()
+            .try_for_each(|part| self.update(part))
+            .and_then(|()| self.finalize(digest));
+        self.cleanup_sha();
+        result
+    }
+
+    /// RFC 2104 key block: the key itself, or its digest if it is longer than a block.
+    fn key_block(
+        &mut self,
+        hash: Hash,
+        key: &[u8],
+        block: &mut SecretBuf<HASH_BLOCK>,
+    ) -> Result<(), Error> {
+        if key.len() > HASH_BLOCK {
+            self.hash(hash, &[key], &mut block[..hash.digest_len()])
         } else {
-            k_block[..key.len()].copy_from_slice(key);
+            block[..key.len()].copy_from_slice(key);
+            Ok(())
         }
-
-        let mut ipad = [0x36u8; 64];
-        let mut opad = [0x5Cu8; 64];
-        for i in 0..64 {
-            ipad[i] ^= k_block[i];
-            opad[i] ^= k_block[i];
-        }
-
-        self.reset_mode(2);
-        let res = (|| {
-            self.update(&ipad)?;
-            self.update(data)?;
-            let bit_len = self.total_bytes.wrapping_mul(8);
-            let mut pad = [0u8; 64];
-            pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-            pad[self.buf_len] = 0x80;
-            if self.buf_len >= 56 {
-                self.feed_block(&pad)?;
-                pad = [0u8; 64];
-            }
-            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            self.feed_block(&pad)?;
-            let regs = pac::SEC_ENG;
-            let mut inner = [0u8; 20];
-            for i in 0..5 {
-                let w = regs.se_sha_0_hash_l(i).read();
-                inner[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-            }
-
-            let mut outer_in = [0u8; 84];
-            outer_in[..64].copy_from_slice(&opad);
-            outer_in[64..84].copy_from_slice(&inner);
-            let out = self.digest_sha1(&outer_in);
-            scrub_bytes(&mut pad);
-            scrub_bytes(&mut inner);
-            scrub_bytes(&mut outer_in);
-            out
-        })();
-        scrub_bytes(&mut k_block);
-        scrub_bytes(&mut ipad);
-        scrub_bytes(&mut opad);
-        res
     }
 
-    /// Run a single 2-block (128-byte) SHA-1 digest directly from uncached `src_addr`
-    /// and read the 5 little-endian digest words.
-    #[inline]
-    fn sha1_two_blocks_raw(src_addr: u32) -> Result<[u32; 5], Error> {
-        let regs = pac::SEC_ENG;
-        regs.se_sha_0_msa().write_value(src_addr);
-        let mut ctrl = pac::sec_eng::regs::SeShaCtrl(0);
-        ctrl.set_mode(2); // SHA-1
-        ctrl.set_en(true);
-        ctrl.set_hash_sel(false);
-        ctrl.set_msg_len(2);
-        regs.se_sha_0_ctrl().write_value(ctrl);
-        ctrl.set_trig_1t(true);
-        regs.se_sha_0_ctrl().write_value(ctrl);
-        Self::wait_idle()?;
-        Ok([
-            regs.se_sha_0_hash_l(0).read(),
-            regs.se_sha_0_hash_l(1).read(),
-            regs.se_sha_0_hash_l(2).read(),
-            regs.se_sha_0_hash_l(3).read(),
-            regs.se_sha_0_hash_l(4).read(),
-        ])
+    fn hmac(&mut self, hash: Hash, key: &[u8], data: &[u8], mac: &mut [u8]) -> Result<(), Error> {
+        let mut pad = SecretBuf::<HASH_BLOCK>::zeroed();
+        self.key_block(hash, key, &mut pad)?;
+        xor_in_place(&mut pad[..], &[IPAD; HASH_BLOCK]);
+        let mut inner = SecretBuf::<HASH_BLOCK>::zeroed();
+        let inner = &mut inner[..hash.digest_len()];
+        self.hash(hash, &[&pad[..], data], inner)?;
+        xor_in_place(&mut pad[..], &[IPAD ^ OPAD; HASH_BLOCK]);
+        self.hash(hash, &[&pad[..], inner], mac)
     }
 
-    /// Pre-fill inner (0..128) and outer (128..256) 2-block SHA-1 frames for PBKDF2-HMAC-SHA1.
-    /// Every iteration hashes 64 B pad || 20 B digest = 84 bytes (672 bits).
-    fn fill_pbkdf2_pads(base: *mut u8, k_block: &[u8; 64]) {
-        let bit_len_84 = (84u64 * 8).to_be_bytes();
-        for (i, &kb) in k_block.iter().enumerate() {
-            unsafe {
-                base.add(i).write_volatile(kb ^ 0x36);
-                base.add(128 + i).write_volatile(kb ^ 0x5C);
-            }
-        }
-        for off in [0usize, 128usize] {
-            unsafe {
-                base.add(off + 84).write_volatile(0x80);
-                for j in 85..120 {
-                    base.add(off + j).write_volatile(0);
-                }
-                for (j, &b) in bit_len_84.iter().enumerate() {
-                    base.add(off + 120 + j).write_volatile(b);
-                }
-            }
-        }
+    /// One-shot hardware SHA-256 digest.
+    pub fn digest(&mut self, data: &[u8]) -> Result<[u8; 32], Error> {
+        let mut digest = [0; 32];
+        self.hash(Hash::Sha256, &[data], &mut digest)?;
+        Ok(digest)
+    }
+
+    /// One-shot hardware SHA-1 digest.
+    pub fn digest_sha1(&mut self, data: &[u8]) -> Result<[u8; 20], Error> {
+        let mut digest = [0; 20];
+        self.hash(Hash::Sha1, &[data], &mut digest)?;
+        Ok(digest)
+    }
+
+    /// Hardware-accelerated HMAC-SHA256 (RFC 2104).
+    pub fn hmac_sha256(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 32], Error> {
+        let mut mac = [0; 32];
+        self.hmac(Hash::Sha256, key, data, &mut mac)?;
+        Ok(mac)
+    }
+
+    /// Hardware-accelerated HMAC-SHA1 (RFC 2104).
+    pub fn hmac_sha1(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 20], Error> {
+        let mut mac = [0; 20];
+        self.hmac(Hash::Sha1, key, data, &mut mac)?;
+        Ok(mac)
     }
 
     /// Derive a 32-byte key via PBKDF2-HMAC-SHA1 (e.g. WPA2-PSK PMK, 4096 iterations) using
     /// `SEC_ENG` hardware SHA-1 with precomputed `ipad`/`opad` and 2-block (128 B) DMA bursts.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`] if `salt` is longer than 64 bytes.
     pub fn pbkdf2_hmac_sha1(
         &mut self,
         password: &[u8],
         salt: &[u8],
         iterations: u32,
     ) -> Result<[u8; 32], Error> {
-        let mut k_block = [0u8; 64];
-        if password.len() > 64 {
-            let h = self.digest_sha1(password)?;
-            k_block[..20].copy_from_slice(&h);
-        } else {
-            k_block[..password.len()].copy_from_slice(password);
+        let mut job = Pbkdf2::new(self, password, salt)?;
+        job.load_key()?;
+        let mut key = SecretBuf::<32>::zeroed();
+        for (index, part) in (1..).zip(key.chunks_mut(SHA1_LEN)) {
+            job.start_block(index)?;
+            job.rounds(iterations.saturating_sub(1))?;
+            job.read_block(part);
         }
-
-        let base = SHA_BLK.as_ptr();
-        let inner_ptr = base;
-        let outer_ptr = unsafe { base.add(128) };
-
-        let mut salt_blk = [0u8; 68];
-        let slen = salt.len().min(64);
-        salt_blk[..slen].copy_from_slice(&salt[..slen]);
-
-        let mut out = [0u8; 32];
-        let res = (|| -> Result<[u8; 32], Error> {
-            for block_idx in 1u32..=2 {
-                salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
-                let u0_bytes = self.hmac_sha1(password, &salt_blk[..slen + 4])?;
-                Self::fill_pbkdf2_pads(base, &k_block);
-                pac::SEC_ENG.se_sha_0_endian().write_value(1);
-
-                let mut u = [0u32; 5];
-                for i in 0..5 {
-                    u[i] = u32::from_le_bytes([
-                        u0_bytes[i * 4],
-                        u0_bytes[i * 4 + 1],
-                        u0_bytes[i * 4 + 2],
-                        u0_bytes[i * 4 + 3],
-                    ]);
-                }
-                let mut t = u;
-                let inner_msg = unsafe { inner_ptr.add(64) as *mut u32 };
-                let outer_msg = unsafe { outer_ptr.add(64) as *mut u32 };
-                let inner_addr = inner_ptr as u32;
-                let outer_addr = outer_ptr as u32;
-
-                for _ in 1..iterations {
-                    for (i, &w) in u.iter().enumerate() {
-                        unsafe { inner_msg.add(i).write_volatile(w) };
-                    }
-                    fence_before_dma();
-                    let inner_h = Self::sha1_two_blocks_raw(inner_addr)?;
-                    for (i, &w) in inner_h.iter().enumerate() {
-                        unsafe { outer_msg.add(i).write_volatile(w) };
-                    }
-                    fence_before_dma();
-                    u = Self::sha1_two_blocks_raw(outer_addr)?;
-                    for j in 0..5 {
-                        t[j] ^= u[j];
-                    }
-                }
-
-                let mut t_bytes = [0u8; 20];
-                for i in 0..5 {
-                    t_bytes[i * 4..(i + 1) * 4].copy_from_slice(&t[i].to_le_bytes());
-                }
-                if block_idx == 1 {
-                    out[0..20].copy_from_slice(&t_bytes);
-                } else {
-                    out[20..32].copy_from_slice(&t_bytes[0..12]);
-                }
-                scrub_bytes(&mut t_bytes);
-            }
-            Ok(out)
-        })();
-        scrub_bytes(&mut k_block);
-        self.cleanup_sha();
-        res
+        Ok(*key)
     }
 
     /// Async counterpart to [`Sha256::pbkdf2_hmac_sha1`] that yields periodically so other
     /// thread-mode Embassy tasks (such as TrouBLE SMP or `embassy-net`) never starve during
     /// 4,096-round WPA2 key derivation.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`] if `salt` is longer than 64 bytes.
     #[cfg(feature = "embassy")]
     pub async fn pbkdf2_hmac_sha1_async(
         &mut self,
@@ -447,191 +410,174 @@ impl Sha256<'_> {
         salt: &[u8],
         iterations: u32,
     ) -> Result<[u8; 32], Error> {
-        let mut k_block = SecretBuf::<64>::zeroed();
-        if password.len() > 64 {
-            let h = SecretBuf::new(self.digest_sha1(password)?);
-            k_block[..20].copy_from_slice(&h[..]);
-        } else {
-            k_block[..password.len()].copy_from_slice(password);
+        const ROUNDS_PER_POLL: u32 = 64;
+
+        let mut job = Pbkdf2::new(self, password, salt)?;
+        job.load_key()?;
+        let mut key = SecretBuf::<32>::zeroed();
+        for (index, part) in (1..).zip(key.chunks_mut(SHA1_LEN)) {
+            job.start_block(index)?;
+            let mut left = iterations.saturating_sub(1);
+            while left > 0 {
+                let batch = left.min(ROUNDS_PER_POLL);
+                job.rounds(batch)?;
+                left -= batch;
+                embassy_futures::yield_now().await;
+            }
+            job.read_block(part);
         }
+        Ok(*key)
+    }
+}
 
-        let base = SHA_BLK.as_ptr();
-        let inner_ptr = base;
-        let outer_ptr = unsafe { base.add(128) };
+const IPAD: u8 = 0x36;
+const OPAD: u8 = 0x5C;
 
-        let mut salt_blk = SecretBuf::<68>::zeroed();
-        let slen = salt.len().min(64);
-        salt_blk[..slen].copy_from_slice(&salt[..slen]);
+/// SHA-1 output as the engine returns and accepts it.
+type Sha1Words = [u32; SHA1_LEN / 4];
 
-        // Disable SHA hardware and scrub DMA scratchpad/buffer on return, `?`, or cancellation.
-        struct ShaSession<'a, 'd>(&'a mut Sha256<'d>);
-        impl Drop for ShaSession<'_, '_> {
-            fn drop(&mut self) {
-                self.0.cleanup_sha();
-            }
+/// A digest that outlives one pass. Scrubbing every intermediate one would dominate PBKDF2.
+struct SecretWords(Sha1Words);
+
+impl Drop for SecretWords {
+    fn drop(&mut self) {
+        scrub_bytes(self.0.as_mut_bytes());
+    }
+}
+
+/// A two-block SHA-1 message in `SHA_BLK`: a 64-byte HMAC pad, a 20-byte digest and the padding
+/// for 84 bytes. PBKDF2 keeps one for each HMAC pass and only rewrites the digest.
+#[derive(Clone, Copy)]
+enum Pass {
+    Inner,
+    Outer,
+}
+
+impl Pass {
+    /// Where the message starts in `SHA_BLK`.
+    const fn offset(self) -> usize {
+        match self {
+            Self::Inner => 0,
+            Self::Outer => 2 * HASH_BLOCK,
         }
-        struct SecretWords([u32; 5]);
-        impl Drop for SecretWords {
-            fn drop(&mut self) {
-                for w in &mut self.0 {
-                    unsafe { core::ptr::write_volatile(w, 0) };
-                }
-                compiler_fence(Ordering::SeqCst);
-            }
-        }
-
-        let sha = ShaSession(self);
-        let mut out = SecretBuf::<32>::zeroed();
-        for block_idx in 1u32..=2 {
-            salt_blk[slen..slen + 4].copy_from_slice(&block_idx.to_be_bytes());
-            let u0_bytes = SecretBuf::new(sha.0.hmac_sha1(password, &salt_blk[..slen + 4])?);
-            Self::fill_pbkdf2_pads(base, &k_block);
-            pac::SEC_ENG.se_sha_0_endian().write_value(1);
-
-            let mut u = SecretWords([0u32; 5]);
-            for i in 0..5 {
-                u.0[i] = u32::from_le_bytes([
-                    u0_bytes[i * 4],
-                    u0_bytes[i * 4 + 1],
-                    u0_bytes[i * 4 + 2],
-                    u0_bytes[i * 4 + 3],
-                ]);
-            }
-            let mut t = SecretWords(u.0);
-            let inner_msg = unsafe { inner_ptr.add(64) as *mut u32 };
-            let outer_msg = unsafe { outer_ptr.add(64) as *mut u32 };
-            let inner_addr = inner_ptr as u32;
-            let outer_addr = outer_ptr as u32;
-
-            for iter in 1..iterations {
-                for (i, &w) in u.0.iter().enumerate() {
-                    unsafe { inner_msg.add(i).write_volatile(w) };
-                }
-                fence_before_dma();
-                let inner_h = Self::sha1_two_blocks_raw(inner_addr)?;
-                for (i, &w) in inner_h.iter().enumerate() {
-                    unsafe { outer_msg.add(i).write_volatile(w) };
-                }
-                fence_before_dma();
-                u.0 = Self::sha1_two_blocks_raw(outer_addr)?;
-                for j in 0..5 {
-                    t.0[j] ^= u.0[j];
-                }
-                if (iter & 0x3F) == 0 {
-                    embassy_futures::yield_now().await;
-                }
-            }
-
-            let mut t_bytes = SecretBuf::<20>::zeroed();
-            for i in 0..5 {
-                t_bytes[i * 4..(i + 1) * 4].copy_from_slice(&t.0[i].to_le_bytes());
-            }
-            if block_idx == 1 {
-                out[0..20].copy_from_slice(&t_bytes[..]);
-            } else {
-                out[20..32].copy_from_slice(&t_bytes[0..12]);
-            }
-        }
-        Ok(*out)
     }
 
-    /// Feed arbitrary bytes into the running SHA-256 hash.
-    pub fn update(&mut self, mut data: &[u8]) -> Result<(), Error> {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+    fn fill(self, key: &SecretBuf<HASH_BLOCK>) {
+        let pad = match self {
+            Self::Inner => IPAD,
+            Self::Outer => OPAD,
+        };
+        let mut message = SecretBuf::<{ 2 * HASH_BLOCK }>::zeroed();
+        for (byte, key) in message.iter_mut().zip(key.iter()) {
+            *byte = key ^ pad;
+        }
+        message[HASH_BLOCK + SHA1_LEN] = 0x80;
+        let bit_len = 8 * (HASH_BLOCK + SHA1_LEN) as u64;
+        message[2 * HASH_BLOCK - 8..].copy_from_slice(&bit_len.to_be_bytes());
+        SHA_BLK.write(self.offset(), &message[..]);
+    }
 
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let blk = self.buf;
-                self.buf_len = 0;
-                self.feed_block(&blk)?;
+    /// Replace `digest` with the hash of this pass over it. Working in place matters: returning
+    /// the words by value costs more `memcpy` time than the engine takes.
+    #[inline]
+    fn hash(self, digest: &mut Sha1Words) -> Result<(), Error> {
+        SHA_BLK.write_words(self.offset() + HASH_BLOCK, digest);
+        fence_before_dma();
+
+        let regs = pac::SEC_ENG;
+        regs.se_sha_0_msa()
+            .write_value(SHA_BLK.addr() + self.offset() as u32);
+        let mut ctrl = pac::sec_eng::regs::SeShaCtrl(0);
+        ctrl.set_mode(Hash::Sha1 as u8);
+        ctrl.set_en(true);
+        ctrl.set_hash_sel(false);
+        ctrl.set_msg_len(2);
+        regs.se_sha_0_ctrl().write_value(ctrl);
+        ctrl.set_trig_1t(true);
+        regs.se_sha_0_ctrl().write_value(ctrl);
+        Sha256::wait_idle()?;
+        for (i, word) in digest.iter_mut().enumerate() {
+            *word = regs.se_sha_0_hash_l(i).read();
+        }
+        Ok(())
+    }
+}
+
+/// PBKDF2-HMAC-SHA1 in steps, so the caller decides how long to hold the CPU.
+///
+/// Dropping it, also on cancellation, scrubs the engine and every intermediate value.
+struct Pbkdf2<'a, 'd> {
+    sha: &'a mut Sha256<'d>,
+    password: &'a [u8],
+    key: SecretBuf<HASH_BLOCK>,
+    /// The salt with room for the block index.
+    salt: SecretBuf<{ 64 + 4 }>,
+    salt_len: usize,
+    /// The latest HMAC output, and the XOR of all of them.
+    last: SecretWords,
+    sum: SecretWords,
+}
+
+impl Drop for Pbkdf2<'_, '_> {
+    fn drop(&mut self) {
+        self.sha.cleanup_sha();
+    }
+}
+
+impl<'a, 'd> Pbkdf2<'a, 'd> {
+    fn new(sha: &'a mut Sha256<'d>, password: &'a [u8], salt: &[u8]) -> Result<Self, Error> {
+        let mut salt_block = SecretBuf::zeroed();
+        salt_block[..64]
+            .get_mut(..salt.len())
+            .ok_or(Error::InvalidLength)?
+            .copy_from_slice(salt);
+        Ok(Self {
+            sha,
+            password,
+            key: SecretBuf::zeroed(),
+            salt: salt_block,
+            salt_len: salt.len(),
+            last: SecretWords([0; _]),
+            sum: SecretWords([0; _]),
+        })
+    }
+
+    /// Prepare the HMAC key. Separate from [`Self::new`], as moving the job afterwards would
+    /// leave an unscrubbed copy of the key behind.
+    fn load_key(&mut self) -> Result<(), Error> {
+        self.sha.key_block(Hash::Sha1, self.password, &mut self.key)
+    }
+
+    /// Compute the first iteration of output block `index`, counted from 1.
+    fn start_block(&mut self, index: u32) -> Result<(), Error> {
+        self.salt[self.salt_len..][..4].copy_from_slice(&index.to_be_bytes());
+        self.sha.hmac(
+            Hash::Sha1,
+            self.password,
+            &self.salt[..self.salt_len + 4],
+            self.last.0.as_mut_bytes(),
+        )?;
+        self.sum.0 = self.last.0;
+        Pass::Inner.fill(&self.key);
+        Pass::Outer.fill(&self.key);
+        pac::SEC_ENG.se_sha_0_endian().write_value(1);
+        Ok(())
+    }
+
+    fn rounds(&mut self, count: u32) -> Result<(), Error> {
+        for _ in 0..count {
+            Pass::Inner.hash(&mut self.last.0)?;
+            Pass::Outer.hash(&mut self.last.0)?;
+            for (sum, word) in self.sum.0.iter_mut().zip(&self.last.0) {
+                *sum ^= word;
             }
-        }
-
-        while data.len() >= 64 {
-            let mut blk = [0u8; 64];
-            blk.copy_from_slice(&data[..64]);
-            self.feed_block(&blk)?;
-            data = &data[64..];
-        }
-
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
         }
         Ok(())
     }
 
-    /// Finalize padding and return the 32-byte SHA-256 digest.
-    pub fn finish(&mut self) -> Result<[u8; 32], Error> {
-        let res = (|| {
-            let bit_len = self.total_bytes.wrapping_mul(8);
-            let mut pad = [0u8; 64];
-            pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-            pad[self.buf_len] = 0x80;
-
-            if self.buf_len >= 56 {
-                self.feed_block(&pad)?;
-                pad = [0u8; 64];
-            }
-            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            self.feed_block(&pad)?;
-
-            let regs = pac::SEC_ENG;
-            let mut out = [0u8; 32];
-            for i in 0..8 {
-                let w = regs.se_sha_0_hash_l(i).read();
-                out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-            }
-            Ok(out)
-        })();
-        self.cleanup_sha();
-        res
-    }
-
-    /// One-shot hardware SHA-256 digest.
-    pub fn digest(&mut self, data: &[u8]) -> Result<[u8; 32], Error> {
-        self.reset();
-        self.update(data)?;
-        self.finish()
-    }
-
-    /// Hardware-accelerated HMAC-SHA256 (`SEC_ENG` SHA0, RFC 2104).
-    pub fn hmac_sha256(&mut self, key: &[u8], data: &[u8]) -> Result<[u8; 32], Error> {
-        let mut k_block = [0u8; 64];
-        if key.len() > 64 {
-            let h = self.digest(key)?;
-            k_block[..32].copy_from_slice(&h);
-        } else {
-            k_block[..key.len()].copy_from_slice(key);
-        }
-
-        let mut ipad = [0x36u8; 64];
-        let mut opad = [0x5Cu8; 64];
-        for i in 0..64 {
-            ipad[i] ^= k_block[i];
-            opad[i] ^= k_block[i];
-        }
-
-        self.reset();
-        let res = (|| {
-            self.update(&ipad)?;
-            self.update(data)?;
-            let mut inner = self.finish()?;
-
-            self.reset();
-            self.update(&opad)?;
-            self.update(&inner)?;
-            scrub_bytes(&mut inner);
-            self.finish()
-        })();
-        scrub_bytes(&mut k_block);
-        scrub_bytes(&mut ipad);
-        scrub_bytes(&mut opad);
-        res
+    /// Copy the finished block, or its beginning, to `out`.
+    fn read_block(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.sum.0.as_bytes()[..out.len()]);
     }
 }
 
@@ -642,10 +588,73 @@ pub enum AesKey<'a> {
     Aes256(&'a [u8; 32]),
 }
 
-enum AesOutput<'a> {
-    All(&'a mut [u8]),
-    FinalBlock(&'a mut [u8; 16]),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Encrypt,
+    Decrypt,
 }
+
+/// Block cipher mode with exactly the parameters it takes.
+#[derive(Clone, Copy)]
+enum Cipher<'a> {
+    Ecb(Direction),
+    Cbc(Direction, &'a [u8; AES_BLOCK]),
+    /// Encryption and decryption are the same operation. Takes a partial last block.
+    Ctr(&'a [u8; AES_BLOCK]),
+}
+
+impl<'a> Cipher<'a> {
+    /// `SE_AES_0` block mode.
+    const fn mode(self) -> u8 {
+        match self {
+            Self::Ecb(_) => 0,
+            Self::Ctr(_) => 1,
+            Self::Cbc(..) => 2,
+        }
+    }
+
+    const fn iv(self) -> Option<&'a [u8; AES_BLOCK]> {
+        match self {
+            Self::Ecb(_) => None,
+            Self::Cbc(_, iv) | Self::Ctr(iv) => Some(iv),
+        }
+    }
+
+    fn decrypts(self) -> bool {
+        matches!(
+            self,
+            Self::Ecb(Direction::Decrypt) | Self::Cbc(Direction::Decrypt, _)
+        )
+    }
+}
+
+/// The data of one AES operation.
+enum AesData<'a> {
+    Copy {
+        input: &'a [u8],
+        output: &'a mut [u8],
+    },
+    InPlace(&'a mut [u8]),
+    /// Keep only the last output block, as CBC-MAC needs. The others stay on the engine side of
+    /// the uncached bus.
+    Mac {
+        input: &'a [u8],
+        last: &'a mut SecretBuf<AES_BLOCK>,
+    },
+}
+
+impl AesData<'_> {
+    fn input(&self) -> &[u8] {
+        match self {
+            Self::Copy { input, .. } | Self::Mac { input, .. } => input,
+            Self::InPlace(data) => data,
+        }
+    }
+}
+
+const AES_BLOCK: usize = 16;
+/// Bytes per engine run, the size of `AES_IN` and `AES_OUT`.
+const AES_RUN: usize = 256;
 
 /// Hardware AES accelerator (`SEC_ENG` AES0) supporting ECB, CBC, and CTR modes.
 pub struct Aes<'d> {
@@ -665,131 +674,107 @@ impl Aes<'_> {
         Err(Error::Timeout)
     }
 
-    fn run(
-        &mut self,
-        block_mode: u8,
-        decrypt: bool,
-        key: AesKey<'_>,
-        iv: Option<&[u8; 16]>,
-        input: &[u8],
-        mut output: AesOutput<'_>,
-    ) -> Result<(), Error> {
-        if matches!(&output, AesOutput::All(buf) if input.len() != buf.len())
-            || !input.len().is_multiple_of(16)
+    /// Run whole blocks through the engine. CTR also takes a partial last block.
+    fn run(&mut self, cipher: Cipher<'_>, key: AesKey<'_>, data: AesData<'_>) -> Result<(), Error> {
+        let len = data.input().len();
+        if matches!(&data, AesData::Copy { output, .. } if output.len() != len)
+            || (!matches!(cipher, Cipher::Ctr(_)) && !len.is_multiple_of(AES_BLOCK))
         {
             return Err(Error::InvalidLength);
         }
-        if input.is_empty() {
+        if len == 0 {
             return Ok(());
         }
 
-        let regs = pac::SEC_ENG;
         Self::wait_idle()?;
+        // Leave no key, IV or data behind on any path.
+        let _scrub = OnDrop::new(|| {
+            let regs = pac::SEC_ENG;
+            regs.se_aes_0_ctrl().modify(|w| {
+                w.set_trig_1t(false);
+                w.set_en(false);
+            });
+            for i in 0..8 {
+                regs.se_aes_0_key(i).write_value(0);
+            }
+            for i in 0..4 {
+                regs.se_aes_0_iv(i).write_value(0);
+            }
+            AES_IN.scrub();
+            AES_OUT.scrub();
+        });
+        Self::load_key(cipher, key);
+        Self::run_loaded(cipher, data)
+    }
+
+    fn load_key(cipher: Cipher<'_>, key: AesKey<'_>) {
+        let regs = pac::SEC_ENG;
         // Standard big-endian byte order for key/IV/data (matches bflb_sec_aes.c CONFIG_BFLB_AES_USE_BE).
         regs.se_aes_0_endian().write_value(0x1f);
-
-        let key_mode = match key {
-            AesKey::Aes128(_) => 0u8,
-            AesKey::Aes256(_) => 1u8,
+        let (key_mode, key): (u8, &[u8]) = match key {
+            AesKey::Aes128(key) => (0, key),
+            AesKey::Aes256(key) => (1, key),
         };
-
         regs.se_aes_0_ctrl().modify(|w| {
             w.set_en(true);
             w.set_trig_1t(false);
             w.set_hw_key_en(false);
             w.set_mode(key_mode);
-            w.set_block_mode(block_mode);
-            w.set_dec_key_sel(block_mode == 1); // CTR uses encrypt key schedule
+            w.set_block_mode(cipher.mode());
+            w.set_dec_key_sel(matches!(cipher, Cipher::Ctr(_))); // CTR uses encrypt key schedule
         });
-
-        let key_bytes: &[u8] = match key {
-            AesKey::Aes128(k) => k,
-            AesKey::Aes256(k) => k,
-        };
-        for (i, chunk) in key_bytes.as_chunks::<4>().0.iter().enumerate() {
-            regs.se_aes_0_key(i).write_value(u32::from_le_bytes(*chunk));
+        for (i, word) in key.as_chunks().0.iter().enumerate() {
+            regs.se_aes_0_key(i).write_value(u32::from_le_bytes(*word));
         }
+        for (i, word) in cipher
+            .iv()
+            .into_iter()
+            .flat_map(|iv| iv.as_chunks().0)
+            .enumerate()
+        {
+            regs.se_aes_0_iv(i).write_value(u32::from_le_bytes(*word));
+        }
+    }
 
-        let in_dma = AES_IN.as_ptr();
-        let out_dma = AES_OUT.as_ptr();
-
-        let mut offset = 0usize;
-        let mut first = true;
-        let mut result = Ok(());
-        while offset < input.len() {
-            let chunk_len = (input.len() - offset).min(256);
-            let blocks = (chunk_len / 16) as u16;
-
-            // Both DMA aliases retain AlignedBuf's 32-byte alignment. Each chunk
-            // is whole AES blocks (at most 256 bytes), but caller slices may
-            // be unaligned. Use word accesses only on the uncached DMA side.
-            let (words, _) = input[offset..offset + chunk_len].as_chunks::<4>();
-            for (i, word) in words.iter().enumerate() {
-                unsafe {
-                    in_dma
-                        .cast::<u32>()
-                        .add(i)
-                        .write_volatile(u32::from_ne_bytes(*word))
-                };
+    fn run_loaded(cipher: Cipher<'_>, mut data: AesData<'_>) -> Result<(), Error> {
+        let regs = pac::SEC_ENG;
+        let len = data.input().len();
+        for start in (0..len).step_by(AES_RUN) {
+            let range = start..len.min(start + AES_RUN);
+            let (blocks, tail) = data.input()[range.clone()].as_chunks::<AES_BLOCK>();
+            AES_IN.write(0, blocks.as_flattened());
+            if !tail.is_empty() {
+                let mut last = SecretBuf::<AES_BLOCK>::zeroed();
+                last[..tail.len()].copy_from_slice(tail);
+                AES_IN.write(size_of_val(blocks), &last[..]);
             }
             fence_before_dma();
 
-            let load_iv = first && iv.is_some();
             regs.se_aes_0_ctrl().modify(|w| {
                 w.set_trig_1t(false);
-                w.set_iv_sel(!load_iv);
-                w.set_dec_en(decrypt);
-                w.set_msg_len(blocks);
+                // Later runs chain from the engine's own IV state.
+                w.set_iv_sel(!(cipher.iv().is_some() && start == 0));
+                w.set_dec_en(cipher.decrypts());
+                w.set_msg_len(range.len().div_ceil(AES_BLOCK) as u16);
                 w.set_int_clr_1t(true);
             });
-
-            if load_iv && let Some(iv_bytes) = iv {
-                for (i, chunk) in iv_bytes.as_chunks::<4>().0.iter().enumerate() {
-                    regs.se_aes_0_iv(i).write_value(u32::from_le_bytes(*chunk));
-                }
-            }
-
-            regs.se_aes_0_msa().write_value(in_dma as u32);
-            regs.se_aes_0_mda().write_value(out_dma as u32);
+            regs.se_aes_0_msa().write_value(AES_IN.addr());
+            regs.se_aes_0_mda().write_value(AES_OUT.addr());
             regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(true));
-            if let Err(e) = Self::wait_idle() {
-                regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(false));
-                result = Err(e);
-                break;
-            }
+            Self::wait_idle()?;
             regs.se_aes_0_ctrl().modify(|w| w.set_trig_1t(false));
             fence_after_dma();
 
-            // CBC-MAC only needs the last ciphertext block. Leave all
-            // intermediate results on the engine side of the uncached bus.
-            let end = offset + chunk_len;
-            let (start, dst): (usize, &mut [u8]) = match &mut output {
-                AesOutput::All(buf) => (0, &mut buf[offset..end]),
-                AesOutput::FinalBlock(block) if end == input.len() => {
-                    (chunk_len - 16, &mut block[..])
+            match &mut data {
+                AesData::Copy { output, .. } => AES_OUT.read(0, &mut output[range]),
+                AesData::InPlace(data) => AES_OUT.read(0, &mut data[range]),
+                AesData::Mac { last, .. } if range.end == len => {
+                    AES_OUT.read(range.len() - AES_BLOCK, &mut last[..])
                 }
-                AesOutput::FinalBlock(_) => (0, &mut []),
-            };
-            for (i, word) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *word = unsafe { out_dma.cast::<u32>().add(start / 4 + i).read_volatile() }
-                    .to_ne_bytes();
+                AesData::Mac { .. } => (),
             }
-
-            offset += chunk_len;
-            first = false;
         }
-
-        // Disable engine and scrub key/IV registers + DMA buffers on exit (success or error).
-        regs.se_aes_0_ctrl().modify(|w| w.set_en(false));
-        for i in 0..8 {
-            regs.se_aes_0_key(i).write_value(0);
-        }
-        for i in 0..4 {
-            regs.se_aes_0_iv(i).write_value(0);
-        }
-        AES_IN.scrub();
-        AES_OUT.scrub();
-        result
+        Ok(())
     }
 
     /// AES-ECB encrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -799,7 +784,11 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(0, false, key, None, input, AesOutput::All(output))
+        self.run(
+            Cipher::Ecb(Direction::Encrypt),
+            key,
+            AesData::Copy { input, output },
+        )
     }
 
     /// AES-ECB decrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -809,7 +798,11 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(0, true, key, None, input, AesOutput::All(output))
+        self.run(
+            Cipher::Ecb(Direction::Decrypt),
+            key,
+            AesData::Copy { input, output },
+        )
     }
 
     /// AES-CBC encrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -820,7 +813,11 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(2, false, key, Some(iv), input, AesOutput::All(output))
+        self.run(
+            Cipher::Cbc(Direction::Encrypt, iv),
+            key,
+            AesData::Copy { input, output },
+        )
     }
 
     /// AES-CBC decrypt (`input.len() == output.len()`, multiple of 16 bytes).
@@ -831,10 +828,14 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(2, true, key, Some(iv), input, AesOutput::All(output))
+        self.run(
+            Cipher::Cbc(Direction::Decrypt, iv),
+            key,
+            AesData::Copy { input, output },
+        )
     }
 
-    /// AES-CTR encrypt/decrypt (`input.len() == output.len()`, multiple of 16 bytes).
+    /// AES-CTR encrypt/decrypt (`input.len() == output.len()`, any length).
     pub fn apply_ctr(
         &mut self,
         key: AesKey<'_>,
@@ -842,97 +843,122 @@ impl Aes<'_> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), Error> {
-        self.run(1, false, key, Some(iv), input, AesOutput::All(output))
+        self.run(Cipher::Ctr(iv), key, AesData::Copy { input, output })
     }
 
-    /// Compute an RFC 3610 CBC-MAC tag (`L=2`) using `SEC_ENG` hardware AES-128 CBC.
-    /// `flags` is `0x59` for `M=8` (IEEE 802.11i CCMP) or `0x49` for `M=4` (BLE AES-CCM).
-    fn ccm_cbc_mac_128(
+    fn ctr_in_place(
         &mut self,
-        flags: u8,
+        key: AesKey<'_>,
+        counter: &[u8; AES_BLOCK],
+        data: &mut [u8],
+    ) -> Result<(), Error> {
+        self.run(Cipher::Ctr(counter), key, AesData::InPlace(data))
+    }
+
+    /// Continue a CBC-MAC over whole blocks.
+    fn cbc_mac(
+        &mut self,
+        key: &[u8; 16],
+        mac: &mut SecretBuf<AES_BLOCK>,
+        blocks: &[u8],
+    ) -> Result<(), Error> {
+        let mut iv = SecretBuf::zeroed();
+        iv.copy_from_slice(&mac[..]);
+        self.run(
+            Cipher::Cbc(Direction::Encrypt, &iv),
+            AesKey::Aes128(key),
+            AesData::Mac {
+                input: blocks,
+                last: mac,
+            },
+        )
+    }
+
+    /// RFC 3610 CBC-MAC (`L=2`) for an `M`-byte tag, before encryption.
+    fn ccm_mac<const M: usize>(
+        &mut self,
         key: &[u8; 16],
         nonce: &[u8; 13],
         aad: &[u8],
         plaintext: &[u8],
-    ) -> Result<[u8; 8], Error> {
-        if aad.is_empty() || aad.len() > 30 || plaintext.len() > 0xFFFF {
+        mac: &mut SecretBuf<AES_BLOCK>,
+    ) -> Result<(), Error> {
+        // B_0, then the length-prefixed AAD padded to whole blocks.
+        let mut header = [0u8; 3 * AES_BLOCK];
+        let plain_len = u16::try_from(plaintext.len()).map_err(|_| Error::InvalidLength)?;
+        let aad_end = 18 + aad.len();
+        if aad.is_empty() || aad_end > header.len() {
             return Err(Error::InvalidLength);
         }
-        // B_0 (16B) + B_1..B_2 (32B for 1..=30B AAD) = 48 bytes (3 AES blocks).
-        let mut hdr_blks = [0u8; 48];
-        hdr_blks[0] = flags;
-        hdr_blks[1..14].copy_from_slice(nonce);
-        hdr_blks[14..16].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
-        hdr_blks[16..18].copy_from_slice(&(aad.len() as u16).to_be_bytes());
-        hdr_blks[18..18 + aad.len()].copy_from_slice(aad);
+        // Flags: Adata | M' = (M - 2) / 2 | L' = L - 1.
+        header[0] = 0x40 | (((M as u8 - 2) / 2) << 3) | 1;
+        header[1..14].copy_from_slice(nonce);
+        header[14..16].copy_from_slice(&plain_len.to_be_bytes());
+        header[16..18].copy_from_slice(&(aad.len() as u16).to_be_bytes());
+        header[18..aad_end].copy_from_slice(aad);
 
-        let mut mac = [0u8; 16];
-        let mut absorb = |bytes: &[u8]| {
-            let iv = mac;
-            self.run(
-                2,
-                false,
-                AesKey::Aes128(key),
-                Some(&iv),
-                bytes,
-                AesOutput::FinalBlock(&mut mac),
-            )
-        };
-        let header_len = (18 + aad.len()).next_multiple_of(16);
-        absorb(&hdr_blks[..header_len])?;
-        let (blocks, tail) = plaintext.as_chunks::<16>();
-        if !blocks.is_empty() {
-            absorb(blocks.as_flattened())?;
-        }
+        self.cbc_mac(key, mac, &header[..aad_end.next_multiple_of(AES_BLOCK)])?;
+        let (blocks, tail) = plaintext.as_chunks::<AES_BLOCK>();
+        self.cbc_mac(key, mac, blocks.as_flattened())?;
         if !tail.is_empty() {
-            let mut last = [0; 16];
+            let mut last = SecretBuf::<AES_BLOCK>::zeroed();
             last[..tail.len()].copy_from_slice(tail);
-            absorb(&last)?;
+            self.cbc_mac(key, mac, &last[..])?;
         }
-        let mut tag = [0u8; 8];
-        tag.copy_from_slice(&mac[0..8]);
-        Ok(tag)
+        Ok(())
     }
 
-    /// Apply RFC 3610 AES-128 CTR (`L=2`, counter starting at 1) in-place using `SEC_ENG`.
-    fn ccm_apply_ctr_128(
+    /// Apply the CCM keystream to `payload`, and its first block `S_0` to the tag.
+    fn ccm_ctr(
         &mut self,
         key: &[u8; 16],
         nonce: &[u8; 13],
         payload: &mut [u8],
-    ) -> Result<[u8; 8], Error> {
-        // S_0 = AES_ECB(key, A_0) for encrypting/decrypting the 8-byte MIC tag.
-        let mut a0 = [0u8; 16];
-        a0[0] = 0x01; // L' = L - 1 = 1
-        a0[1..14].copy_from_slice(nonce);
-        let mut s0 = [0u8; 16];
-        self.encrypt_ecb(AesKey::Aes128(key), &a0, &mut s0)?;
+        tag: &mut SecretBuf<AES_BLOCK>,
+    ) -> Result<(), Error> {
+        let key = AesKey::Aes128(key);
+        let mut counter = [0u8; AES_BLOCK];
+        counter[0] = 1; // L' = L - 1
+        counter[1..14].copy_from_slice(nonce);
+        self.ctr_in_place(key, &counter, &mut tag[..])?;
+        counter[15] = 1;
+        self.ctr_in_place(key, &counter, payload)
+    }
 
-        let mut chunk_in = [0u8; 256];
-        let mut chunk_out = [0u8; 256];
-        let mut ctr: u16 = 1;
-        let mut offset = 0usize;
-        while offset < payload.len() {
-            let take = (payload.len() - offset).min(256);
-            let padded = (take + 15) & !15;
-            let mut iv = a0;
-            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
-            chunk_in[..take].copy_from_slice(&payload[offset..offset + take]);
-            chunk_in[take..padded].fill(0);
-            self.apply_ctr(
-                AesKey::Aes128(key),
-                &iv,
-                &chunk_in[..padded],
-                &mut chunk_out[..padded],
-            )?;
-            payload[offset..offset + take].copy_from_slice(&chunk_out[..take]);
-            ctr = ctr.wrapping_add((padded / 16) as u16);
-            offset += take;
+    fn ccm_encrypt<const M: usize>(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; M], Error> {
+        let mut tag = SecretBuf::zeroed();
+        self.ccm_mac::<M>(key, nonce, aad, payload, &mut tag)?;
+        self.ccm_ctr(key, nonce, payload, &mut tag)?;
+        Ok(core::array::from_fn(|i| tag[i]))
+    }
+
+    fn ccm_decrypt<const M: usize>(
+        &mut self,
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; M],
+    ) -> Result<bool, Error> {
+        // Unmask the received tag along with the payload, then compare it with the MAC.
+        let mut received = SecretBuf::<AES_BLOCK>::zeroed();
+        received[..M].copy_from_slice(tag);
+        let mut expected = SecretBuf::zeroed();
+        let result = self
+            .ccm_ctr(key, nonce, payload, &mut received)
+            .and_then(|()| self.ccm_mac::<M>(key, nonce, aad, payload, &mut expected))
+            .map(|()| bool::from(expected[..M].ct_eq(&received[..M])));
+        // Never hand out plaintext that was not authenticated, whatever the reason.
+        if !matches!(result, Ok(true)) {
+            scrub_bytes(payload);
         }
-
-        let mut s0_tag = [0u8; 8];
-        s0_tag.copy_from_slice(&s0[0..8]);
-        Ok(s0_tag)
+        result
     }
 
     /// Hardware-accelerated AES-128-CCM encrypt (`M=8, L=2`, IEEE 802.11i CCMP) in-place,
@@ -944,12 +970,7 @@ impl Aes<'_> {
         aad: &[u8],
         payload: &mut [u8],
     ) -> Result<[u8; 8], Error> {
-        let mut tag = self.ccm_cbc_mac_128(0x59, key, nonce, aad, payload)?;
-        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
-        for i in 0..8 {
-            tag[i] ^= s0[i];
-        }
-        Ok(tag)
+        self.ccm_encrypt(key, nonce, aad, payload)
     }
 
     /// Hardware-accelerated AES-128-CCM decrypt & verify (`M=8, L=2`, IEEE 802.11i CCMP) in-place.
@@ -962,78 +983,7 @@ impl Aes<'_> {
         payload: &mut [u8],
         tag: &[u8; 8],
     ) -> Result<bool, Error> {
-        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
-        let calc = self.ccm_cbc_mac_128(0x59, key, nonce, aad, payload)?;
-        let mut diff = 0u8;
-        for i in 0..8 {
-            diff |= (calc[i] ^ s0[i]) ^ tag[i];
-        }
-        if diff != 0 {
-            scrub_bytes(payload);
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    /// Hardware-accelerated RFC 4493 AES-128-CMAC (`SEC_ENG` AES0).
-    pub fn cmac_128(&mut self, key: &[u8; 16], data: &[u8]) -> Result<[u8; 16], Error> {
-        let zeros = [0u8; 16];
-        let mut l = [0u8; 16];
-        self.encrypt_ecb(AesKey::Aes128(key), &zeros, &mut l)?;
-        let mut k1 = cmac_dbl(&l);
-        let mut k2 = cmac_dbl(&k1);
-        scrub_bytes(&mut l);
-
-        let complete = !data.is_empty() && data.len().is_multiple_of(16);
-        let n_blocks = if data.is_empty() {
-            1
-        } else {
-            data.len().div_ceil(16)
-        };
-        let prefix_len = (n_blocks - 1) * 16;
-
-        let mut mac = [0u8; 16];
-        if prefix_len > 0 {
-            self.run(
-                2,
-                false,
-                AesKey::Aes128(key),
-                Some(&zeros),
-                &data[..prefix_len],
-                AesOutput::FinalBlock(&mut mac),
-            )?;
-        }
-
-        let mut last = [0u8; 16];
-        if complete {
-            last.copy_from_slice(&data[prefix_len..]);
-            for i in 0..16 {
-                last[i] ^= k1[i];
-            }
-        } else {
-            let rem = &data[prefix_len..];
-            last[..rem.len()].copy_from_slice(rem);
-            last[rem.len()] = 0x80;
-            for i in 0..16 {
-                last[i] ^= k2[i];
-            }
-        }
-
-        scrub_bytes(&mut k1);
-        scrub_bytes(&mut k2);
-
-        let iv = mac;
-        let res = self.run(
-            2,
-            false,
-            AesKey::Aes128(key),
-            Some(&iv),
-            &last,
-            AesOutput::FinalBlock(&mut mac),
-        );
-        scrub_bytes(&mut last);
-        res?;
-        Ok(mac)
+        self.ccm_decrypt(key, nonce, aad, payload, tag)
     }
 
     /// Hardware-accelerated AES-128-CCM encrypt (`M=4, L=2`, BLE Link Layer) in-place,
@@ -1045,14 +995,7 @@ impl Aes<'_> {
         aad: &[u8],
         payload: &mut [u8],
     ) -> Result<[u8; 4], Error> {
-        // Flags: Adata=1 (0x40), M'=(4-2)/2=1 (<<3 = 0x08), L'=2-1=1 -> 0x49
-        let mac = self.ccm_cbc_mac_128(0x49, key, nonce, aad, payload)?;
-        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
-        let mut tag = [0u8; 4];
-        for i in 0..4 {
-            tag[i] = mac[i] ^ s0[i];
-        }
-        Ok(tag)
+        self.ccm_encrypt(key, nonce, aad, payload)
     }
 
     /// Hardware-accelerated AES-128-CCM decrypt & verify (`M=4, L=2`, BLE Link Layer) in-place.
@@ -1065,36 +1008,54 @@ impl Aes<'_> {
         payload: &mut [u8],
         tag: &[u8; 4],
     ) -> Result<bool, Error> {
-        let s0 = self.ccm_apply_ctr_128(key, nonce, payload)?;
-        let calc = self.ccm_cbc_mac_128(0x49, key, nonce, aad, payload)?;
-        let mut diff = 0u8;
-        for i in 0..4 {
-            diff |= (calc[i] ^ s0[i]) ^ tag[i];
-        }
-        if diff != 0 {
-            scrub_bytes(payload);
-            return Ok(false);
-        }
-        Ok(true)
+        self.ccm_decrypt(key, nonce, aad, payload, tag)
     }
 
-    /// Run `SE_GMAC_0` hardware GHASH over `blocks` (multiple of 16 bytes) updating the
-    /// 16-byte accumulator inside `GMAC_LINK` in-place.
-    fn gmac_run_blocks(link_ptr: *mut u8, buf_ptr: *mut u8, len: usize) -> Result<(), Error> {
-        if len == 0 {
-            return Ok(());
+    /// Hardware-accelerated RFC 4493 AES-128-CMAC (`SEC_ENG` AES0).
+    pub fn cmac_128(&mut self, key: &[u8; 16], data: &[u8]) -> Result<[u8; 16], Error> {
+        let mut subkey = SecretBuf::<AES_BLOCK>::zeroed();
+        self.encrypt_ecb(AesKey::Aes128(key), &[0; AES_BLOCK], &mut subkey[..])?;
+        cmac_double(&mut subkey); // K1
+
+        // The last block is always handled apart, even when it is full or the message is empty.
+        let split = data.len().saturating_sub(1) / AES_BLOCK * AES_BLOCK;
+        let (blocks, tail) = data.split_at(split);
+        let mut last = SecretBuf::<AES_BLOCK>::zeroed();
+        last[..tail.len()].copy_from_slice(tail);
+        if tail.len() < AES_BLOCK {
+            last[tail.len()] = 0x80;
+            cmac_double(&mut subkey); // K2
         }
-        debug_assert!(len.is_multiple_of(16) && len <= 256);
-        let regs = pac::SEC_ENG;
-        let link_words = link_ptr as *mut u32;
-        let ctrl_word = ((len / 16) as u32) << 16;
-        unsafe {
-            link_words.add(0).write_volatile(ctrl_word);
-            link_words.add(1).write_volatile(buf_ptr as u32);
+        xor_in_place(&mut last[..], &subkey[..]);
+
+        let mut mac = SecretBuf::zeroed();
+        self.cbc_mac(key, &mut mac, blocks)?;
+        self.cbc_mac(key, &mut mac, &last[..])?;
+        Ok(*mac)
+    }
+
+    /// GHASH up to one buffer of whole blocks, continuing from the result in `GMAC_LINK`.
+    fn ghash_blocks(data: &[u8]) -> Result<(), Error> {
+        let (blocks, tail) = data.as_chunks::<AES_BLOCK>();
+        GMAC_BUF.write(0, blocks.as_flattened());
+        if !tail.is_empty() {
+            let mut last = [0u8; AES_BLOCK];
+            last[..tail.len()].copy_from_slice(tail);
+            GMAC_BUF.write(size_of_val(blocks), &last);
         }
+        let count = data.len().div_ceil(AES_BLOCK) as u32;
+        GMAC_LINK.write(
+            0,
+            GmacSource {
+                control: count << 16,
+                address: GMAC_BUF.addr(),
+            }
+            .as_bytes(),
+        );
         fence_before_dma();
 
-        regs.se_gmac_0_lca().write_value(link_ptr as u32);
+        let regs = pac::SEC_ENG;
+        regs.se_gmac_0_lca().write_value(GMAC_LINK.addr());
         regs.se_gmac_0_ctrl_0().modify(|w| w.set_trig_1t(true));
         delay_4_cycles();
         for _ in 0..TIMEOUT_SPINS {
@@ -1117,109 +1078,53 @@ impl Aes<'_> {
             w.set_x_endian(true);
             w.set_en(true);
         });
+        let _scrub = OnDrop::new(|| {
+            pac::SEC_ENG.se_gmac_0_ctrl_0().modify(|w| w.set_en(false));
+            GMAC_LINK.scrub();
+            GMAC_BUF.scrub();
+        });
 
-        let link_ptr = GMAC_LINK.as_ptr();
-        let buf_ptr = GMAC_BUF.as_ptr();
-
-        // Zero link struct (including 16-byte result accumulator at offset 0x18) and write H at 0x08.
-        // SE_GMAC_0 expects H in reversed 32-bit big-endian word order (key0 = H[12..16]..key3 = H[0..4]).
-        for i in 0..40 {
-            unsafe { link_ptr.add(i).write_volatile(0) };
+        let mut hash_key = SecretBuf::<AES_BLOCK>::zeroed();
+        for (to, from) in hash_key.iter_mut().zip(h.iter().rev()) {
+            *to = *from;
         }
-        let link_words = link_ptr as *mut u32;
-        unsafe {
-            link_words
-                .add(2)
-                .write_volatile(u32::from_be_bytes([h[12], h[13], h[14], h[15]]));
-            link_words
-                .add(3)
-                .write_volatile(u32::from_be_bytes([h[8], h[9], h[10], h[11]]));
-            link_words
-                .add(4)
-                .write_volatile(u32::from_be_bytes([h[4], h[5], h[6], h[7]]));
-            link_words
-                .add(5)
-                .write_volatile(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+        GMAC_LINK.write(offset_of!(GmacLink, hash_key), &hash_key[..]);
+        GMAC_LINK.write(offset_of!(GmacLink, result), &[0; AES_BLOCK]);
+
+        let lengths = [aad, ct].map(|part| (part.len() as u64 * 8).to_be_bytes());
+        for part in [aad, ct, lengths.as_flattened()] {
+            part.chunks(AES_RUN).try_for_each(Self::ghash_blocks)?;
         }
-
-        let feed_padded = |data: &[u8]| -> Result<(), Error> {
-            let mut off = 0usize;
-            while off < data.len() {
-                let take = (data.len() - off).min(256);
-                let padded = (take + 15) & !15;
-                for i in 0..take {
-                    unsafe { buf_ptr.add(i).write_volatile(data[off + i]) };
-                }
-                for i in take..padded {
-                    unsafe { buf_ptr.add(i).write_volatile(0) };
-                }
-                Self::gmac_run_blocks(link_ptr, buf_ptr, padded)?;
-                off += take;
-            }
-            Ok(())
-        };
-
-        let res = (|| -> Result<[u8; 16], Error> {
-            feed_padded(aad)?;
-            feed_padded(ct)?;
-            let mut len_blk = [0u8; 16];
-            len_blk[0..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
-            len_blk[8..16].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
-            for (i, &b) in len_blk.iter().enumerate() {
-                unsafe { buf_ptr.add(i).write_volatile(b) };
-            }
-            Self::gmac_run_blocks(link_ptr, buf_ptr, 16)?;
-
-            Ok(GMAC_LINK.read_array(24))
-        })();
-
-        regs.se_gmac_0_ctrl_0().modify(|w| w.set_en(false));
-        GMAC_LINK.scrub();
-        GMAC_BUF.scrub();
-        res
+        let mut hash = [0; AES_BLOCK];
+        GMAC_LINK.read(offset_of!(GmacLink, result), &mut hash);
+        Ok(hash)
     }
 
-    fn gcm_apply_ctr(
+    /// Apply the GCM keystream to `payload`. Its counter starts at 2.
+    fn gcm_ctr(
         &mut self,
         key: AesKey<'_>,
         nonce: &[u8; 12],
         payload: &mut [u8],
-    ) -> Result<[u8; 16], Error> {
-        // J0 = nonce || 0x00000001; S = AES_ECB(key, J0); payload CTR starts at counter = 2.
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(nonce);
-        j0[15] = 1;
-        let mut s = [0u8; 16];
-        self.encrypt_ecb(key, &j0, &mut s)?;
+    ) -> Result<(), Error> {
+        self.ctr_in_place(key, &gcm_counter(nonce, 2), payload)
+    }
 
-        let mut ctr = j0;
-        ctr[15] = 2;
-        let full = payload.len() & !15;
-        if full > 0 {
-            let mut off = 0usize;
-            while off < full {
-                let chunk = (full - off).min(256);
-                let mut tmp = [0u8; 256];
-                tmp[..chunk].copy_from_slice(&payload[off..off + chunk]);
-                let res = self.apply_ctr(key, &ctr, &tmp[..chunk], &mut payload[off..off + chunk]);
-                scrub_bytes(&mut tmp[..chunk]);
-                res?;
-                let next_c = u32::from_be_bytes([ctr[12], ctr[13], ctr[14], ctr[15]])
-                    .wrapping_add((chunk / 16) as u32);
-                ctr[12..16].copy_from_slice(&next_c.to_be_bytes());
-                off += chunk;
-            }
-        }
-        let rem = payload.len() - full;
-        if rem > 0 {
-            let mut ks = [0u8; 16];
-            self.encrypt_ecb(key, &ctr, &mut ks)?;
-            for i in 0..rem {
-                payload[full + i] ^= ks[i];
-            }
-            scrub_bytes(&mut ks);
-        }
-        Ok(s)
+    /// The GCM tag over `aad` and the ciphertext.
+    fn gcm_tag(
+        &mut self,
+        key: AesKey<'_>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<[u8; 16], Error> {
+        let mut h = SecretBuf::<AES_BLOCK>::zeroed();
+        self.encrypt_ecb(key, &[0; AES_BLOCK], &mut h[..])?;
+        let mut mask = SecretBuf::<AES_BLOCK>::zeroed();
+        self.encrypt_ecb(key, &gcm_counter(nonce, 1), &mut mask[..])?;
+        let mut tag = self.ghash(&h, aad, ciphertext)?;
+        xor_in_place(&mut tag, &mask[..]);
+        Ok(tag)
     }
 
     /// Hardware-accelerated AES-128/256-GCM authenticated encryption in-place
@@ -1231,24 +1136,8 @@ impl Aes<'_> {
         aad: &[u8],
         payload: &mut [u8],
     ) -> Result<[u8; 16], Error> {
-        let mut h = [0u8; 16];
-        self.encrypt_ecb(key, &[0u8; 16], &mut h)?;
-        let mut s = self.gcm_apply_ctr(key, nonce, payload)?;
-        let g = self.ghash(&h, aad, payload);
-        scrub_bytes(&mut h);
-        let g = match g {
-            Ok(g) => g,
-            Err(e) => {
-                scrub_bytes(&mut s);
-                return Err(e);
-            }
-        };
-        let mut tag = [0u8; 16];
-        for i in 0..16 {
-            tag[i] = g[i] ^ s[i];
-        }
-        scrub_bytes(&mut s);
-        Ok(tag)
+        self.gcm_ctr(key, nonce, payload)?;
+        self.gcm_tag(key, nonce, aad, payload)
     }
 
     /// Hardware-accelerated AES-128/256-GCM authenticated decryption in-place
@@ -1262,30 +1151,40 @@ impl Aes<'_> {
         payload: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<bool, Error> {
-        let mut h = [0u8; 16];
-        self.encrypt_ecb(key, &[0u8; 16], &mut h)?;
-        let g = self.ghash(&h, aad, payload);
-        scrub_bytes(&mut h);
-        let g = g?;
-
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(nonce);
-        j0[15] = 1;
-        let mut s = [0u8; 16];
-        self.encrypt_ecb(key, &j0, &mut s)?;
-        let mut diff = 0u8;
-        for i in 0..16 {
-            diff |= (g[i] ^ s[i]) ^ tag[i];
-        }
-        scrub_bytes(&mut s);
-        if diff != 0 {
+        let expected = self.gcm_tag(key, nonce, aad, payload)?;
+        if !bool::from(expected.ct_eq(tag)) {
             scrub_bytes(payload);
             return Ok(false);
         }
-        let mut s2 = self.gcm_apply_ctr(key, nonce, payload)?;
-        scrub_bytes(&mut s2);
+        self.gcm_ctr(key, nonce, payload)?;
         Ok(true)
     }
+}
+
+fn gcm_counter(nonce: &[u8; 12], count: u32) -> [u8; AES_BLOCK] {
+    let mut counter = [0u8; AES_BLOCK];
+    counter[..12].copy_from_slice(nonce);
+    counter[12..].copy_from_slice(&count.to_be_bytes());
+    counter
+}
+
+/// Where `SE_GMAC_0` reads its input.
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct GmacSource {
+    /// Block count in the upper half.
+    control: u32,
+    address: u32,
+}
+
+/// `SE_GMAC_0` link descriptor. Written field by field, so `H` never sits on the stack.
+#[repr(C)]
+struct GmacLink {
+    source: GmacSource,
+    /// `H` in reversed byte order.
+    hash_key: [u8; 16],
+    /// Running GHASH. The engine continues from here on the next trigger.
+    result: [u8; 16],
 }
 
 // ===========================================================================
