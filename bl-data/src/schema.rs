@@ -13,6 +13,7 @@ pub struct FamilyYaml {
     pub core: CoreYaml,
     pub memory_file: String,
     pub interrupts_file: String,
+    pub pin_functions: Vec<PinFunctionYaml>,
     pub peripherals: Vec<PeripheralYaml>,
 }
 
@@ -22,6 +23,14 @@ pub struct CoreYaml {
     pub arch: String,
     pub xtal_hz: u32,
     pub uart_mux_count: u8,
+}
+
+/// The pads one peripheral signal can be routed to.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PinFunctionYaml {
+    pub peripheral: String,
+    pub signal: String,
+    pub pins: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +78,7 @@ pub struct ResolvedChip {
     pub family: String,
     pub core: CoreYaml,
     pub pins: Vec<u8>,
+    pub pin_functions: Vec<PinFunctionYaml>,
     pub memory: Vec<MemoryRegionYaml>,
     pub interrupts: Vec<InterruptYaml>,
     pub peripherals: Vec<PeripheralYaml>,

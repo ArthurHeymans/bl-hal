@@ -6,6 +6,7 @@ pub struct Metadata {
     pub core: Core,
     pub memory: &'static [MemoryRegion],
     pub interrupts: &'static [Interrupt],
+    pub pin_functions: &'static [PinFunction],
     pub peripherals: &'static [Peripheral],
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,13 @@ pub struct Interrupt {
 pub struct PeripheralInterrupt {
     pub signal: &'static str,
     pub interrupt: &'static str,
+}
+/// The bonded pads one peripheral signal can be routed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinFunction {
+    pub peripheral: &'static str,
+    pub signal: &'static str,
+    pub pins: &'static [u8],
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peripheral {

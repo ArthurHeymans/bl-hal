@@ -10,6 +10,7 @@ use chiptool::generate::CommonModule;
 use chiptool::{generate, ir, transform};
 use proc_macro2::TokenStream;
 use schema::{ChipYaml, FamilyYaml, InterruptYaml, MemoryKind, MemoryRegionYaml, ResolvedChip};
+use serde::de::DeserializeOwned;
 
 fn main() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -35,6 +36,11 @@ fn main() {
     );
 }
 
+fn read_yaml<T: DeserializeOwned>(path: &Path) -> T {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_yml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
 fn load_chips(data_dir: &Path) -> Vec<ResolvedChip> {
     let chips_dir = data_dir.join("chips");
     let mut entries: Vec<PathBuf> = fs::read_dir(&chips_dir)
@@ -47,33 +53,13 @@ fn load_chips(data_dir: &Path) -> Vec<ResolvedChip> {
     entries
         .into_iter()
         .map(|path| {
-            let text = fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-            let yaml: ChipYaml = serde_yml::from_str(&text)
-                .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-            let chip_dir = path.parent().unwrap();
-
-            let family_path = chip_dir.join(&yaml.include_family);
-            let family: FamilyYaml = serde_yml::from_str(
-                &fs::read_to_string(&family_path)
-                    .unwrap_or_else(|e| panic!("read {}: {e}", family_path.display())),
-            )
-            .unwrap_or_else(|e| panic!("parse {}: {e}", family_path.display()));
-            let family_dir = family_path.parent().unwrap();
-
-            let mem_path = family_dir.join(&family.memory_file);
-            let memory: Vec<MemoryRegionYaml> = serde_yml::from_str(
-                &fs::read_to_string(&mem_path)
-                    .unwrap_or_else(|e| panic!("read {}: {e}", mem_path.display())),
-            )
-            .unwrap_or_else(|e| panic!("parse {}: {e}", mem_path.display()));
-
-            let irq_path = family_dir.join(&family.interrupts_file);
-            let interrupts: Vec<InterruptYaml> = serde_yml::from_str(
-                &fs::read_to_string(&irq_path)
-                    .unwrap_or_else(|e| panic!("read {}: {e}", irq_path.display())),
-            )
-            .unwrap_or_else(|e| panic!("parse {}: {e}", irq_path.display()));
+            let yaml: ChipYaml = read_yaml(&path);
+            let family_path = path.with_file_name(&yaml.include_family);
+            let family: FamilyYaml = read_yaml(&family_path);
+            let memory: Vec<MemoryRegionYaml> =
+                read_yaml(&family_path.with_file_name(&family.memory_file));
+            let interrupts: Vec<InterruptYaml> =
+                read_yaml(&family_path.with_file_name(&family.interrupts_file));
 
             let irq_names: BTreeSet<&str> = interrupts.iter().map(|i| i.name.as_str()).collect();
             for p in &family.peripherals {
@@ -104,12 +90,24 @@ fn load_chips(data_dir: &Path) -> Vec<ResolvedChip> {
             let mut pins = yaml.pins;
             pins.sort_unstable();
 
+            let mut pin_functions = family.pin_functions;
+            for f in &mut pin_functions {
+                assert!(
+                    f.pins.is_sorted_by(|a, b| a < b) && f.pins.iter().all(|&pin| pin < 35),
+                    "{} {}: pins must be ascending GLB pads",
+                    f.peripheral,
+                    f.signal
+                );
+                f.pins.retain(|pin| pins.contains(pin));
+            }
+
             ResolvedChip {
                 feature: yaml.name.to_ascii_lowercase(),
                 name: yaml.name,
                 family: family.family,
                 core: family.core,
                 pins,
+                pin_functions,
                 memory,
                 interrupts,
                 peripherals: family.peripherals,
@@ -212,6 +210,17 @@ fn generate_metadata(chips: &[ResolvedChip], out_dir: &Path) {
         }
         writeln!(chip_rs, "    ],").unwrap();
 
+        writeln!(chip_rs, "    pin_functions: &[").unwrap();
+        for f in &chip.pin_functions {
+            writeln!(
+                chip_rs,
+                "        PinFunction {{ peripheral: {:?}, signal: {:?}, pins: &{:?} }},",
+                f.peripheral, f.signal, f.pins
+            )
+            .unwrap();
+        }
+        writeln!(chip_rs, "    ],").unwrap();
+
         writeln!(chip_rs, "    peripherals: &[").unwrap();
         for p in &chip.peripherals {
             writeln!(chip_rs, "        Peripheral {{").unwrap();
@@ -254,6 +263,7 @@ fn generate_metadata(chips: &[ResolvedChip], out_dir: &Path) {
              pub core: Core,\n\
              pub memory: &'static [MemoryRegion],\n\
              pub interrupts: &'static [Interrupt],\n\
+             pub pin_functions: &'static [PinFunction],\n\
              pub peripherals: &'static [Peripheral],\n\
          }\n\n\
          #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
@@ -285,6 +295,13 @@ fn generate_metadata(chips: &[ResolvedChip], out_dir: &Path) {
          pub struct PeripheralInterrupt {\n\
              pub signal: &'static str,\n\
              pub interrupt: &'static str,\n\
+         }\n\n\
+         /// The bonded pads one peripheral signal can be routed to.\n\
+         #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
+         pub struct PinFunction {\n\
+             pub peripheral: &'static str,\n\
+             pub signal: &'static str,\n\
+             pub pins: &'static [u8],\n\
          }\n\n\
          #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
          pub struct Peripheral {\n\

@@ -279,6 +279,123 @@ pub const METADATA: Metadata = Metadata {
             number: 79,
         },
     ],
+    pin_functions: &[
+        PinFunction {
+            peripheral: "I2C",
+            signal: "SCL",
+            pins: &[0, 2, 10, 12, 14, 16, 20, 22, 28, 30],
+        },
+        PinFunction {
+            peripheral: "I2C",
+            signal: "SDA",
+            pins: &[1, 3, 11, 13, 15, 17, 21, 27, 29],
+        },
+        PinFunction {
+            peripheral: "SPI",
+            signal: "SCLK",
+            pins: &[1, 13, 17, 21, 29],
+        },
+        PinFunction {
+            peripheral: "SPI",
+            signal: "MISO",
+            pins: &[2, 10, 14, 22, 30],
+        },
+        PinFunction {
+            peripheral: "SPI",
+            signal: "MOSI",
+            pins: &[3, 11, 15, 27],
+        },
+        PinFunction {
+            peripheral: "PWM",
+            signal: "CH0",
+            pins: &[0, 12, 16, 20, 28],
+        },
+        PinFunction {
+            peripheral: "PWM",
+            signal: "CH1",
+            pins: &[1, 13, 17, 21, 29],
+        },
+        PinFunction {
+            peripheral: "PWM",
+            signal: "CH2",
+            pins: &[2, 10, 14, 22, 30],
+        },
+        PinFunction {
+            peripheral: "PWM",
+            signal: "CH3",
+            pins: &[3, 11, 15, 27],
+        },
+        PinFunction {
+            peripheral: "IRRX",
+            signal: "IN",
+            pins: &[10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22],
+        },
+        PinFunction {
+            peripheral: "I2S",
+            signal: "BCLK",
+            pins: &[0, 12, 16, 20, 28],
+        },
+        PinFunction {
+            peripheral: "I2S",
+            signal: "FS",
+            pins: &[1, 13, 17, 21, 29],
+        },
+        PinFunction {
+            peripheral: "I2S",
+            signal: "DI",
+            pins: &[2, 10, 14, 22, 30],
+        },
+        PinFunction {
+            peripheral: "I2S",
+            signal: "DO",
+            pins: &[3, 11, 15, 27],
+        },
+        PinFunction {
+            peripheral: "DBI",
+            signal: "SCL",
+            pins: &[12],
+        },
+        PinFunction {
+            peripheral: "DBI",
+            signal: "CS",
+            pins: &[13],
+        },
+        PinFunction {
+            peripheral: "DBI",
+            signal: "SDA",
+            pins: &[10, 14],
+        },
+        PinFunction {
+            peripheral: "DBI",
+            signal: "DC",
+            pins: &[11, 15],
+        },
+        PinFunction {
+            peripheral: "PDM",
+            signal: "CLK",
+            pins: &[20],
+        },
+        PinFunction {
+            peripheral: "PDM",
+            signal: "DATA",
+            pins: &[21],
+        },
+        PinFunction {
+            peripheral: "AUADC",
+            signal: "CH0",
+            pins: &[20],
+        },
+        PinFunction {
+            peripheral: "AUADC",
+            signal: "CH4",
+            pins: &[27],
+        },
+        PinFunction {
+            peripheral: "AUADC",
+            signal: "CH7",
+            pins: &[30],
+        },
+    ],
     peripherals: &[
         Peripheral {
             name: "GLB",
