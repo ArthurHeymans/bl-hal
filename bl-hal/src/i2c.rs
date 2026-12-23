@@ -13,6 +13,7 @@ use embedded_hal::i2c::{
 use crate::gpio::{self, PadDirection, Pin, Pull};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
+use crate::mtime::Deadline;
 use crate::pac;
 use crate::pac::glb::vals::GpioFunc;
 use crate::{Peri, PeripheralType};
@@ -195,47 +196,6 @@ fn clear_interrupts(regs: pac::i2c::I2c) {
     });
 }
 
-struct Deadline {
-    #[cfg(feature = "time-driver-mtime")]
-    end_ticks: u64,
-    #[cfg(not(feature = "time-driver-mtime"))]
-    remaining_spins: u32,
-}
-
-impl Deadline {
-    fn ms(ms: u64) -> Self {
-        #[cfg(feature = "time-driver-mtime")]
-        {
-            let ticks = ms * (embassy_time_driver::TICK_HZ / 1000);
-            Self {
-                end_ticks: embassy_time_driver::now().saturating_add(ticks),
-            }
-        }
-        #[cfg(not(feature = "time-driver-mtime"))]
-        {
-            Self {
-                remaining_spins: (ms as u32).saturating_mul(20_000),
-            }
-        }
-    }
-
-    fn expired(&mut self) -> bool {
-        #[cfg(feature = "time-driver-mtime")]
-        {
-            embassy_time_driver::now() >= self.end_ticks
-        }
-        #[cfg(not(feature = "time-driver-mtime"))]
-        {
-            if self.remaining_spins == 0 {
-                true
-            } else {
-                self.remaining_spins -= 1;
-                false
-            }
-        }
-    }
-}
-
 /// Hardware-supported I2C transaction shapes validated before touching the bus.
 enum TransactionPlan {
     /// One or more coalesced `Operation::Write` buffers (1..=256 bytes total).
@@ -329,7 +289,7 @@ impl Drop for CancelGuard {
 
 fn stop_and_recover(regs: pac::i2c::I2c) {
     // Give the controller a short window to finish emitting STOP before disabling m_en.
-    let mut deadline = Deadline::ms(10);
+    let deadline = Deadline::after_ms(10);
     while !regs.int_sts().read().end() && !deadline.expired() {
         core::hint::spin_loop();
     }
@@ -701,7 +661,7 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
     }
 
     fn wait_end_blocking(regs: pac::i2c::I2c) -> Result<(), Error> {
-        let mut deadline = Deadline::ms(100);
+        let deadline = Deadline::after_ms(100);
         loop {
             check_errors(regs)?;
             if regs.int_sts().read().end() {
@@ -722,7 +682,7 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
         word: u32,
         started: &mut bool,
     ) -> Result<(), Error> {
-        let mut deadline = Deadline::ms(100);
+        let deadline = Deadline::after_ms(100);
         while regs.fifo_config_1().read().tx_fifo_cnt() == 0 {
             check_errors(regs)?;
             if deadline.expired() {
@@ -789,7 +749,7 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
             if let Operation::Read(buf) = op {
                 for slot in buf.iter_mut() {
                     if remaining_in_word == 0 {
-                        let mut deadline = Deadline::ms(100);
+                        let deadline = Deadline::after_ms(100);
                         while regs.fifo_config_1().read().rx_fifo_cnt() == 0 {
                             check_errors(regs)?;
                             if deadline.expired() {

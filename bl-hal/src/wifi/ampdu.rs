@@ -199,7 +199,7 @@ impl Wifi<'_> {
         let _ = self.send_raw_80211(&req, RATE_6M_OFDM);
         self.batch.agreement = Agreement::Requested {
             token,
-            sent: mtime_now_us(),
+            sent: now_us(),
         };
     }
 
@@ -216,7 +216,7 @@ impl Wifi<'_> {
                         Agreement::Active {
                             timeout_us: u64::from(u16::from_le_bytes([frame[31], frame[32]]))
                                 * 1024,
-                            last_tx: mtime_now_us(),
+                            last_tx: now_us(),
                             limit: N.min((params >> 6) as usize),
                             paired: params & ALLOW_AMSDU != 0,
                         }
@@ -236,7 +236,7 @@ impl Wifi<'_> {
     }
 
     pub(super) fn queue_mpdu(&mut self, frame: &[u8], kind: TxKind) -> Result<bool, Error> {
-        let now = mtime_now_us();
+        let now = now_us();
         let (limit, paired) = match &mut self.batch.agreement {
             Agreement::Requested { sent, .. } if now.wrapping_sub(*sent) < 500_000 => {
                 return Ok(false);
@@ -294,8 +294,8 @@ impl Wifi<'_> {
         // staging index changes only after handing a bank to DMA. No pointer
         // in that chain references the other bank. Each slot is CAP bytes.
         unsafe {
-            let dst = addr_of_mut!((*p).payload[i]).cast::<u32>();
-            write_tx_payload(dst, frame);
+            let dst = addr_of_mut!((*p).payload[i]).cast::<u8>();
+            copy_to_uncached(dst, frame);
             let hd = addr_of_mut!((*p).frames[i]);
             hd.write_volatile(TxHd {
                 upatterntx: TX_HD_PATTERN,
@@ -435,7 +435,7 @@ impl Wifi<'_> {
         // descriptor until the normal completion path takes ownership back.
         let hd = core::ptr::with_exposed_provenance::<TxHd>(terminal as usize);
         let status = unsafe { core::ptr::addr_of!((*hd).statinfo).read_volatile() };
-        let elapsed = mtime_now_us().wrapping_sub(start);
+        let elapsed = now_us().wrapping_sub(start);
         if status & TX_STAT_DONE != 0 || elapsed > TX_TIMEOUT_US {
             match self.ac1 {
                 Ac1::Aggregate(_) => {

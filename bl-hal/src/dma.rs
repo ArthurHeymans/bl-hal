@@ -1,13 +1,15 @@
 //! DMA controller driver (blocking and interrupt-driven async) for BL616/BL618 DMA v2.
 
-use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
+pub use crate::dma_mem::uncached_addr;
+use crate::dma_mem::{DmaBuf, fence_after_dma, fence_before_dma};
 use crate::interrupt::typelevel::{Binding, DMA0_ALL, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
@@ -20,57 +22,15 @@ const MEMCPY_TIMEOUT_SPINS: u32 = 4_000_000;
 /// Size in bytes of each DMA channel's private uncached staging buffer.
 pub(crate) const STAGE_BYTES: usize = 256;
 
-/// Map a BL616/BL618 cached OCRAM/WRAM address (`0x6xxx_xxxx`) to its uncached alias (`0x2xxx_xxxx`).
-#[inline]
-pub fn uncached_addr<T>(ptr: *mut T) -> *mut T {
-    let addr = ptr as usize;
-    if (addr & 0xF000_0000) == 0x6000_0000 {
-        (addr & !0x4000_0000) as *mut T
-    } else {
-        ptr
-    }
-}
-
-#[repr(align(32))]
-struct StageBuf(UnsafeCell<[u8; STAGE_BYTES]>);
-unsafe impl Sync for StageBuf {}
-
 // Each DMA channel singleton exclusively owns its own 32-byte-aligned staging buffer,
 // accessed through the uncached alias (`0x2xxx_xxxx`) for E907 D-cache coherency and
 // forget-safe async slice transfers.
-static STAGE_BUFS: [StageBuf; NUM_CHANNELS] = [
-    StageBuf(UnsafeCell::new([0; STAGE_BYTES])),
-    StageBuf(UnsafeCell::new([0; STAGE_BYTES])),
-    StageBuf(UnsafeCell::new([0; STAGE_BYTES])),
-    StageBuf(UnsafeCell::new([0; STAGE_BYTES])),
-];
-
-/// Order normal memory writes before MMIO DMA trigger (`fence w,o`).
-#[inline]
-pub(crate) fn fence_before_dma() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
-    }
-}
-
-/// Order DMA completion / MMIO status reads before reading destination memory (`fence i,r`).
-#[inline]
-pub(crate) fn fence_after_dma() {
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence i, r", options(nostack, preserves_flags));
-    }
-    compiler_fence(Ordering::SeqCst);
-}
+static STAGE_BUFS: [DmaBuf<STAGE_BYTES>; NUM_CHANNELS] = [const { DmaBuf::new() }; NUM_CHANNELS];
 
 static ACTIVE_MASK: AtomicU32 = AtomicU32::new(0);
 static ERROR_MASK: AtomicU32 = AtomicU32::new(0);
 
-#[allow(clippy::declare_interior_mutable_const)]
-const NEW_WAKER: AtomicWaker = AtomicWaker::new();
-static WAKERS: [AtomicWaker; NUM_CHANNELS] = [NEW_WAKER; NUM_CHANNELS];
+static WAKERS: [AtomicWaker; NUM_CHANNELS] = [const { AtomicWaker::new() }; NUM_CHANNELS];
 
 /// BL616/BL618 peripheral DMA request IDs (from `bouffalo_sdk` `bflb_dma.h`).
 #[repr(u8)]
@@ -111,7 +71,7 @@ trait SealedWord {
 
 /// Supported DMA transfer element widths (`u8`, `u16`, `u32`).
 #[allow(private_bounds)]
-pub trait Word: Copy + SealedWord {}
+pub trait Word: Copy + FromBytes + IntoBytes + Immutable + SealedWord {}
 
 impl SealedWord for u8 {
     const WIDTH: DataWidth = DataWidth::BITS8;
@@ -209,27 +169,6 @@ fn stop_and_clear(ch: usize) {
     ACTIVE_MASK.fetch_and(!bit, Ordering::AcqRel);
     ERROR_MASK.fetch_and(!bit, Ordering::AcqRel);
     fence_after_dma();
-}
-
-#[inline]
-fn stage_ptr<T: Word>(ch: usize, byte_offset: usize) -> *mut T {
-    let base = uncached_addr(STAGE_BUFS[ch].0.get().cast::<u8>());
-    unsafe { base.add(byte_offset).cast::<T>() }
-}
-
-fn write_stage<T: Word>(ch: usize, byte_offset: usize, src: &[T]) -> u32 {
-    let dst = stage_ptr::<T>(ch, byte_offset);
-    for (i, &v) in src.iter().enumerate() {
-        unsafe { dst.add(i).write_volatile(v) };
-    }
-    dst as u32
-}
-
-fn read_stage<T: Word>(ch: usize, byte_offset: usize, dst: &mut [T]) {
-    let src = stage_ptr::<T>(ch, byte_offset);
-    for (i, slot) in dst.iter_mut().enumerate() {
-        *slot = unsafe { src.add(i).read_volatile() };
-    }
 }
 
 struct TransferConfig {
@@ -381,8 +320,9 @@ impl<'d> DmaChannel<'d, Async> {
         let mut offset = 0usize;
         while offset < src.len() {
             let chunk = (src.len() - offset).min(max_words);
-            let src_addr = write_stage(ch, 0, &src[offset..offset + chunk]);
-            let dst_addr = stage_ptr::<T>(ch, half_bytes) as u32;
+            let src_addr = STAGE_BUFS[ch].addr();
+            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
+            let dst_addr = STAGE_BUFS[ch].addr() + half_bytes as u32;
             let cfg = TransferConfig {
                 src_addr,
                 dst_addr,
@@ -395,7 +335,7 @@ impl<'d> DmaChannel<'d, Async> {
                 dst_req: None,
             };
             self.run_chunk_async(&cfg).await?;
-            read_stage(ch, half_bytes, &mut dst[offset..offset + chunk]);
+            STAGE_BUFS[ch].read(half_bytes, dst[offset..offset + chunk].as_mut_bytes());
             offset += chunk;
         }
         Ok(())
@@ -417,7 +357,8 @@ impl<'d> DmaChannel<'d, Async> {
         let mut offset = 0usize;
         while offset < src.len() {
             let chunk = (src.len() - offset).min(max_words);
-            let src_addr = write_stage(ch, 0, &src[offset..offset + chunk]);
+            let src_addr = STAGE_BUFS[ch].addr();
+            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
             let cfg = TransferConfig {
                 src_addr,
                 dst_addr: periph_addr as u32,
@@ -450,7 +391,8 @@ impl<'d> DmaChannel<'d, Async> {
         count: usize,
     ) -> Result<(), Error> {
         let ch = usize::from(self.ch);
-        let src_addr = write_stage(ch, 0, &[word]);
+        let src_addr = STAGE_BUFS[ch].addr();
+        STAGE_BUFS[ch].write(0, word.as_bytes());
         let mut remaining = count;
         while remaining > 0 {
             let chunk = remaining.min(MAX_TRANSFER_WORDS);
@@ -484,7 +426,7 @@ impl<'d> DmaChannel<'d, Async> {
     ) -> Result<(), Error> {
         let ch = usize::from(self.ch);
         let max_words = (STAGE_BYTES / core::mem::size_of::<T>()).max(1);
-        let dst_addr = stage_ptr::<T>(ch, 0) as u32;
+        let dst_addr = STAGE_BUFS[ch].addr();
         let mut offset = 0usize;
         while offset < dst.len() {
             let chunk = (dst.len() - offset).min(max_words);
@@ -500,7 +442,7 @@ impl<'d> DmaChannel<'d, Async> {
                 dst_req: None,
             };
             self.run_chunk_async(&cfg).await?;
-            read_stage(ch, 0, &mut dst[offset..offset + chunk]);
+            STAGE_BUFS[ch].read(0, dst[offset..offset + chunk].as_mut_bytes());
             offset += chunk;
         }
         Ok(())
@@ -518,7 +460,7 @@ impl<'d> DmaChannel<'d, Async> {
         count: usize,
     ) -> Result<(), Error> {
         let ch = usize::from(self.ch);
-        let dst_addr = stage_ptr::<T>(ch, 0) as u32;
+        let dst_addr = STAGE_BUFS[ch].addr();
         let mut remaining = count;
         while remaining > 0 {
             let chunk = remaining.min(MAX_TRANSFER_WORDS);
@@ -584,8 +526,9 @@ impl<M: Mode> DmaChannel<'_, M> {
         let mut offset = 0usize;
         while offset < src.len() {
             let chunk = (src.len() - offset).min(max_words);
-            let src_addr = write_stage(ch, 0, &src[offset..offset + chunk]);
-            let dst_addr = stage_ptr::<T>(ch, half_bytes) as u32;
+            let src_addr = STAGE_BUFS[ch].addr();
+            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
+            let dst_addr = STAGE_BUFS[ch].addr() + half_bytes as u32;
             let cfg = TransferConfig {
                 src_addr,
                 dst_addr,
@@ -598,7 +541,7 @@ impl<M: Mode> DmaChannel<'_, M> {
                 dst_req: None,
             };
             self.run_chunk_blocking(&cfg, Some(MEMCPY_TIMEOUT_SPINS))?;
-            read_stage(ch, half_bytes, &mut dst[offset..offset + chunk]);
+            STAGE_BUFS[ch].read(half_bytes, dst[offset..offset + chunk].as_mut_bytes());
             offset += chunk;
         }
         Ok(())
@@ -622,7 +565,8 @@ impl<M: Mode> DmaChannel<'_, M> {
         let mut offset = 0usize;
         while offset < src.len() {
             let chunk = (src.len() - offset).min(max_words);
-            let src_addr = write_stage(ch, 0, &src[offset..offset + chunk]);
+            let src_addr = STAGE_BUFS[ch].addr();
+            STAGE_BUFS[ch].write(0, src[offset..offset + chunk].as_bytes());
             let cfg = TransferConfig {
                 src_addr,
                 dst_addr: periph_addr as u32,
@@ -655,7 +599,7 @@ impl<M: Mode> DmaChannel<'_, M> {
     ) -> Result<(), Error> {
         let ch = usize::from(self.ch);
         let max_words = (STAGE_BYTES / core::mem::size_of::<T>()).max(1);
-        let dst_addr = stage_ptr::<T>(ch, 0) as u32;
+        let dst_addr = STAGE_BUFS[ch].addr();
         let mut offset = 0usize;
         while offset < dst.len() {
             let chunk = (dst.len() - offset).min(max_words);
@@ -671,7 +615,7 @@ impl<M: Mode> DmaChannel<'_, M> {
                 dst_req: None,
             };
             self.run_chunk_blocking(&cfg, None)?;
-            read_stage(ch, 0, &mut dst[offset..offset + chunk]);
+            STAGE_BUFS[ch].read(0, dst[offset..offset + chunk].as_mut_bytes());
             offset += chunk;
         }
         Ok(())

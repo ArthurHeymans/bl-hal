@@ -8,54 +8,24 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
 use crate::Peri;
+use crate::dma_mem::{DmaBuf, fence_after_dma, fence_before_dma};
 use crate::pac;
 use crate::peripherals::SEC_ENG;
 use crate::trng::Trng;
 
 const TIMEOUT_SPINS: u32 = 2_000_000;
 
-#[repr(align(32))]
-struct AlignedBuf<const N: usize>(UnsafeCell<[u8; N]>);
-unsafe impl<const N: usize> Sync for AlignedBuf<N> {}
-
 // Static uncached-alias DMA buffers for SHA (256B = 4 blocks for 2-block PBKDF2 bursts),
 // AES (256B = 16 blocks), and GMAC link descriptor (40B padded to 64B) + data buffer (256B).
-static SHA_BLK: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
-static AES_IN: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
-static AES_OUT: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
-static GMAC_LINK: AlignedBuf<64> = AlignedBuf(UnsafeCell::new([0; 64]));
-static GMAC_BUF: AlignedBuf<256> = AlignedBuf(UnsafeCell::new([0; 256]));
+static SHA_BLK: DmaBuf<256> = DmaBuf::new();
+static AES_IN: DmaBuf<256> = DmaBuf::new();
+static AES_OUT: DmaBuf<256> = DmaBuf::new();
+static GMAC_LINK: DmaBuf<64> = DmaBuf::new();
+static GMAC_BUF: DmaBuf<256> = DmaBuf::new();
 
-#[inline]
-fn uncached_addr(ptr: *mut u8) -> *mut u8 {
-    let addr = ptr as usize;
-    if (addr & 0xF000_0000) == 0x6000_0000 {
-        (addr & !0x4000_0000) as *mut u8
-    } else {
-        ptr
-    }
-}
-
-#[inline]
-fn fence_before_dma() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
-    }
-}
-
-#[inline]
-fn fence_after_dma() {
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence i, r", options(nostack, preserves_flags));
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
+/// `SEC_ENG` needs four cycles after a trigger before `BUSY` reads back.
 #[inline(always)]
-fn delay_4_cycles() {
+pub(crate) fn delay_4_cycles() {
     #[cfg(target_arch = "riscv32")]
     unsafe {
         core::arch::asm!(
@@ -66,14 +36,6 @@ fn delay_4_cycles() {
     #[cfg(not(target_arch = "riscv32"))]
     for _ in 0..4 {
         core::hint::spin_loop();
-    }
-}
-
-#[inline]
-fn scrub_uncached(ptr: *mut u8, len: usize) {
-    let dst = uncached_addr(ptr);
-    for i in 0..len {
-        unsafe { dst.add(i).write_volatile(0) };
     }
 }
 
@@ -206,7 +168,7 @@ impl Sha256<'_> {
         let regs = pac::SEC_ENG;
         Self::wait_idle()?;
 
-        let dst = uncached_addr(SHA_BLK.0.get().cast::<u8>());
+        let dst = SHA_BLK.as_ptr();
         for (i, &b) in block.iter().enumerate() {
             unsafe { dst.add(i).write_volatile(b) };
         }
@@ -258,7 +220,7 @@ impl Sha256<'_> {
 
     fn cleanup_sha(&mut self) {
         pac::SEC_ENG.se_sha_0_ctrl().modify(|w| w.set_en(false));
-        scrub_uncached(SHA_BLK.0.get().cast::<u8>(), 256);
+        SHA_BLK.scrub();
         scrub_bytes(&mut self.buf);
         self.mode = 0;
         self.buf_len = 0;
@@ -410,7 +372,7 @@ impl Sha256<'_> {
             k_block[..password.len()].copy_from_slice(password);
         }
 
-        let base = uncached_addr(SHA_BLK.0.get().cast::<u8>());
+        let base = SHA_BLK.as_ptr();
         let inner_ptr = base;
         let outer_ptr = unsafe { base.add(128) };
 
@@ -493,7 +455,7 @@ impl Sha256<'_> {
             k_block[..password.len()].copy_from_slice(password);
         }
 
-        let base = uncached_addr(SHA_BLK.0.get().cast::<u8>());
+        let base = SHA_BLK.as_ptr();
         let inner_ptr = base;
         let outer_ptr = unsafe { base.add(128) };
 
@@ -748,8 +710,8 @@ impl Aes<'_> {
             regs.se_aes_0_key(i).write_value(u32::from_le_bytes(*chunk));
         }
 
-        let in_dma = uncached_addr(AES_IN.0.get().cast::<u8>());
-        let out_dma = uncached_addr(AES_OUT.0.get().cast::<u8>());
+        let in_dma = AES_IN.as_ptr();
+        let out_dma = AES_OUT.as_ptr();
 
         let mut offset = 0usize;
         let mut first = true;
@@ -825,8 +787,8 @@ impl Aes<'_> {
         for i in 0..4 {
             regs.se_aes_0_iv(i).write_value(0);
         }
-        scrub_uncached(AES_IN.0.get().cast::<u8>(), 256);
-        scrub_uncached(AES_OUT.0.get().cast::<u8>(), 256);
+        AES_IN.scrub();
+        AES_OUT.scrub();
         result
     }
 
@@ -1156,8 +1118,8 @@ impl Aes<'_> {
             w.set_en(true);
         });
 
-        let link_ptr = uncached_addr(GMAC_LINK.0.get().cast::<u8>());
-        let buf_ptr = uncached_addr(GMAC_BUF.0.get().cast::<u8>());
+        let link_ptr = GMAC_LINK.as_ptr();
+        let buf_ptr = GMAC_BUF.as_ptr();
 
         // Zero link struct (including 16-byte result accumulator at offset 0x18) and write H at 0x08.
         // SE_GMAC_0 expects H in reversed 32-bit big-endian word order (key0 = H[12..16]..key3 = H[0..4]).
@@ -1208,16 +1170,12 @@ impl Aes<'_> {
             }
             Self::gmac_run_blocks(link_ptr, buf_ptr, 16)?;
 
-            let mut out = [0u8; 16];
-            for (i, b) in out.iter_mut().enumerate() {
-                *b = unsafe { link_ptr.add(24 + i).read_volatile() };
-            }
-            Ok(out)
+            Ok(GMAC_LINK.read_array(24))
         })();
 
         regs.se_gmac_0_ctrl_0().modify(|w| w.set_en(false));
-        scrub_uncached(GMAC_LINK.0.get().cast::<u8>(), 40);
-        scrub_uncached(GMAC_BUF.0.get().cast::<u8>(), 256);
+        GMAC_LINK.scrub();
+        GMAC_BUF.scrub();
         res
     }
 

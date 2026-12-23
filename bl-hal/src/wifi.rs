@@ -7,11 +7,13 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::dma_mem::{copy_to_uncached, fence_after_dma, fence_before_dma, uncached_addr};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
+use crate::mtime::{Deadline, delay_us, now_us};
 use crate::pac;
 use crate::peripherals::WB;
 use crate::rf::{self, CalSummary};
@@ -380,30 +382,6 @@ struct TxPolicyTbl {
 #[repr(align(4))]
 struct AlignedFrame<const N: usize>([u8; N]);
 
-// SAFETY: dst must point to a word-aligned, CPU-owned WRAM slot with room
-// for the entire frame. Neither the source nor the length need be aligned.
-unsafe fn write_tx_payload(dst: *mut u32, frame: &[u8]) {
-    let (words, tail) = frame.as_chunks::<4>();
-    let src = frame.as_ptr().cast::<u32>();
-    if src.is_aligned() {
-        // E907 otherwise assembles each word with four loads and six shifts/ORs.
-        for i in 0..words.len() {
-            unsafe { dst.add(i).write_volatile(src.add(i).read()) };
-        }
-    } else {
-        for (i, word) in words.iter().enumerate() {
-            unsafe { dst.add(i).write_volatile(u32::from_ne_bytes(*word)) };
-        }
-    }
-    for (i, &byte) in tail.iter().enumerate() {
-        unsafe {
-            dst.cast::<u8>()
-                .add(words.len() * 4 + i)
-                .write_volatile(byte)
-        };
-    }
-}
-
 const TX_BUF_LEN: usize = 1600;
 #[cfg(feature = "wifi-ht")]
 const DMA_TX_LEN: usize = amsdu::MPDU;
@@ -561,15 +539,6 @@ unsafe impl Sync for WifiDmaCell {}
 static WIFI_DMA: WifiDmaCell = WifiDmaCell(UnsafeCell::new(MaybeUninit::uninit()));
 
 #[inline]
-fn fence_before_dma() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
-    }
-}
-
-#[inline]
 fn dma_base() -> Result<u32, Error> {
     // SRAM_CFG3 assigns the top of WRAM to radio exchange memory. Do not
     // change the partition: another radio may already be using it.
@@ -580,12 +549,7 @@ fn dma_base() -> Result<u32, Error> {
         ExchangeMemory::EM_64K => 96,
         _ => return Err(Error::InvalidDmaMemory),
     };
-    let raw = WIFI_DMA.0.get() as usize as u32;
-    let uncached = if (raw & 0xF000_0000) == 0x6000_0000 {
-        raw & !0x4000_0000
-    } else {
-        raw
-    };
+    let uncached = uncached_addr(WIFI_DMA.0.get()) as u32;
     let end = uncached
         .checked_add(size_of::<WifiDmaMem>() as u32)
         .ok_or(Error::InvalidDmaMemory)?;
@@ -596,28 +560,6 @@ fn dma_base() -> Result<u32, Error> {
         return Err(Error::InvalidDmaMemory);
     }
     Ok(uncached)
-}
-
-#[inline]
-fn fence_after_dma() {
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence i, r", options(nostack, preserves_flags));
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-#[inline]
-fn mtime_now_us() -> u64 {
-    let lo = core::ptr::without_provenance::<u32>(0xE000_BFF8);
-    let hi = core::ptr::without_provenance::<u32>(0xE000_BFFC);
-    loop {
-        let h = unsafe { hi.read_volatile() };
-        let l = unsafe { lo.read_volatile() };
-        if h == unsafe { hi.read_volatile() } {
-            return (u64::from(h) << 32) | u64::from(l);
-        }
-    }
 }
 
 struct RxRing {
@@ -879,9 +821,9 @@ impl<'d> Wifi<'d> {
         // 1. Ungate Wi-Fi AHB clock (GLB_CGEN_CFG2 bit 4) and release Wi-Fi reset (GLB_SWRST_CFG0 bit 4).
         rf::mmio_rmw(0x2000_0588, !0x10, 0x10);
         rf::mmio_rmw(0x2000_0540, !0x10, 0x10);
-        rf::delay_us(5);
+        delay_us(5);
         rf::mmio_rmw(0x2000_0540, !0x10, 0x00);
-        rf::delay_us(5);
+        delay_us(5);
 
         // Complete rf_pri_init + modem_init_core tail (RF FSM, Wi-Fi DFE, RF-to-PHY bridge, RC2 timing).
         rf::mmio_rmw(0x2000_1220, 0xF3FF_E61C, 0x0800_0000);
@@ -953,7 +895,7 @@ impl<'d> Wifi<'d> {
             ba: ba::Rx::default(),
             #[cfg(all(feature = "embassy", feature = "wifi-net"))]
             dtim: None,
-            last_rx_us: mtime_now_us(),
+            last_rx_us: now_us(),
             associated: false,
             irqs: Irqs::Disabled,
             #[cfg(feature = "wifi-net")]
@@ -1005,7 +947,7 @@ impl<'d> Wifi<'d> {
 
     /// Milliseconds elapsed since the last valid Beacon or Data frame received from our BSSID.
     pub fn ms_since_last_rx(&self) -> u32 {
-        (mtime_now_us().wrapping_sub(self.last_rx_us) / 1000) as u32
+        (now_us().wrapping_sub(self.last_rx_us) / 1000) as u32
     }
 
     /// True if associated and a valid frame from our BSSID was heard within `max_idle_ms`.
@@ -1040,7 +982,7 @@ impl<'d> Wifi<'d> {
         frame[22..24].copy_from_slice(&seq);
         let acked = self.send_raw_80211(&frame, RATE_6M_OFDM)?;
         if acked {
-            self.last_rx_us = mtime_now_us();
+            self.last_rx_us = now_us();
         }
         Ok(acked)
     }
@@ -1259,15 +1201,9 @@ impl<'d> Wifi<'d> {
 
     fn wait_idle(&self) -> Result<(), Error> {
         // Wait briefly for AC1/BE channel to be idle (bits 9:8 != 2 active).
-        let wait_start = mtime_now_us();
-        while ((pac::WIFI.dma_status_2().read() >> 8) & 0x3) == 2 {
-            if mtime_now_us().wrapping_sub(wait_start) > 20_000 {
-                return Err(Error::TxTimeout);
-            }
-            core::hint::spin_loop();
-        }
-
-        Ok(())
+        Deadline::after_us(20_000)
+            .wait(|| (pac::WIFI.dma_status_2().read() >> 8) & 0x3 != 2)
+            .map_err(|_| Error::TxTimeout)
     }
 
     #[cfg(feature = "wifi-net")]
@@ -1311,7 +1247,7 @@ impl<'d> Wifi<'d> {
         // SAFETY: wait_idle returned the slot, the length was checked above,
         // and tx_buf follows the word-sized TX descriptor and policy.
         let dst = core::ptr::with_exposed_provenance_mut(self.tx_buf_addr as usize);
-        unsafe { write_tx_payload(dst, frame) };
+        unsafe { copy_to_uncached(dst, frame) };
 
         Ok(self.kick(frame.len(), frame[4] & 1 == 0, rate_code, kind))
     }
@@ -1402,7 +1338,7 @@ impl<'d> Wifi<'d> {
         fence_before_dma();
         pac::WIFI.tx_ac1_head_ptr().write_value(head);
         pac::WIFI.dma_cntrl_set().write_value(0x0000_0400);
-        mtime_now_us()
+        now_us()
     }
 
     fn wait_tx(&mut self, tx_start: u64) -> Result<Completion, Error> {
@@ -1421,16 +1357,12 @@ impl<'d> Wifi<'d> {
                     retries: (stat >> 8) as u8, // NUM_MPDU_RETRIES
                 });
             }
-            if mtime_now_us().wrapping_sub(tx_start) > TX_TIMEOUT_US {
+            if now_us().wrapping_sub(tx_start) > TX_TIMEOUT_US {
                 // Halt AC1 cleanly (txl_cntrl_halt_ac(1)) so DMA no longer owns tx_hd/tx_buf.
                 pac::WIFI.dma_cntrl_set().write_value(0x0002_0000);
-                let halt_start = mtime_now_us();
-                while ((pac::WIFI.dma_status_2().read() >> 8) & 0x3) != 0 {
-                    if mtime_now_us().wrapping_sub(halt_start) > 10_000 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
+                // The frame is lost either way.
+                let _ = Deadline::after_us(10_000)
+                    .wait(|| (pac::WIFI.dma_status_2().read() >> 8) & 0x3 == 0);
                 pac::WIFI.dma_cntrl_clear().write_value(0x0002_0000);
                 return Err(Error::TxTimeout);
             }
@@ -1484,9 +1416,9 @@ impl<'d> Wifi<'d> {
         let tx_acked = self.send_raw_80211(&req[..pos], RATE_1M_DSSS)?;
 
         let mut rx_buf = [0u8; 1600];
-        let start_us = mtime_now_us();
+        let start_us = now_us();
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+        while now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, frmlen, rssi)) = self.poll_rx_raw(&mut rx_buf) {
                 if copied == frmlen
                     && copied >= 40
@@ -1509,7 +1441,7 @@ impl<'d> Wifi<'d> {
     /// Association ID (AID) on success.
     pub fn connect_open(&mut self, ap: &ApInfo, timeout_ms: u32) -> Result<u16, Error> {
         let aid = self.auth_and_assoc(ap, None, timeout_ms)?;
-        self.last_rx_us = mtime_now_us();
+        self.last_rx_us = now_us();
         self.associated = true;
         Ok(aid)
     }
@@ -1542,10 +1474,10 @@ impl<'d> Wifi<'d> {
         }
 
         let mut rx_buf = [0u8; 512];
-        let start_us = mtime_now_us();
+        let start_us = now_us();
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
         let mut authed = false;
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+        while now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
                 if copied >= 34
                     && rx_buf[0] == 0xB0
@@ -1620,8 +1552,8 @@ impl<'d> Wifi<'d> {
             return Err(Error::ConnectFailed);
         }
 
-        let start_us = mtime_now_us();
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+        let start_us = now_us();
+        while now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
                 // Need 30-byte header + 4-byte FCS before slicing `[30..copied - 4]`.
                 if copied >= 34
@@ -1724,12 +1656,12 @@ impl<'d> Wifi<'d> {
         };
 
         let mut eth_buf = [0u8; 512];
-        let start_us = mtime_now_us();
+        let start_us = now_us();
         let dur_us = u64::from(timeout_ms).saturating_mul(1000);
 
         // Wait for EAPOL-Key Message 1 (Pairwise + Ack, no MIC).
         let (msg1_replay, anonce) = loop {
-            if mtime_now_us().wrapping_sub(start_us) >= dur_us {
+            if now_us().wrapping_sub(start_us) >= dur_us {
                 return Err(Error::ConnectFailed);
             }
             if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
@@ -1802,7 +1734,7 @@ impl<'d> Wifi<'d> {
         // Wait for EAPOL-Key Message 3 (Pairwise + Install + Ack + MIC + Secure + Encrypted).
         // Construct `FourWayKeys` right inside the loop so GTK is scrubbed if M4 fails.
         let (msg3_replay, keys) = loop {
-            if mtime_now_us().wrapping_sub(start_us) >= dur_us {
+            if now_us().wrapping_sub(start_us) >= dur_us {
                 return Err(Error::ConnectFailed);
             }
             if let Some(n) = self.poll_rx_ethernet(&mut eth_buf) {
@@ -1958,7 +1890,7 @@ impl<'d> Wifi<'d> {
         };
         self.ccmp = Some(CcmpSession::new(pairwise, Some(keys.gtk)));
         self.associated = true;
-        self.last_rx_us = mtime_now_us();
+        self.last_rx_us = now_us();
         #[cfg(feature = "wifi-ht")]
         {
             self.finish_rx_setup();
@@ -2058,9 +1990,9 @@ impl<'d> Wifi<'d> {
             return Err(Error::ConnectFailed);
         }
 
-        let start_us = mtime_now_us();
+        let start_us = now_us();
         let mut peer_commit = None;
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+        while now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
                 if copied >= 30 + 98 + 4
                     && rx_buf[0] == 0xB0
@@ -2104,9 +2036,9 @@ impl<'d> Wifi<'d> {
             return Err(Error::ConnectFailed);
         }
 
-        let start_us = mtime_now_us();
+        let start_us = now_us();
         let mut confirmed = false;
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+        while now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, _, _)) = self.poll_rx_raw(&mut rx_buf) {
                 if copied >= 30 + 34 + 4
                     && rx_buf[0] == 0xB0
@@ -2171,7 +2103,7 @@ impl<'d> Wifi<'d> {
         self.igtk = keys.igtk.take();
         self.pmf = true;
         self.associated = true;
-        self.last_rx_us = mtime_now_us();
+        self.last_rx_us = now_us();
         #[cfg(feature = "wifi-ht")]
         {
             self.finish_rx_setup();
@@ -2352,7 +2284,7 @@ impl<'d> Wifi<'d> {
             && mpdu[10..16] == self.bssid
             && mpdu[16..22] == self.bssid
         {
-            self.last_rx_us = mtime_now_us();
+            self.last_rx_us = now_us();
             #[cfg(all(feature = "embassy", feature = "wifi-net"))]
             {
                 self.dtim = Dtim::from_beacon(&mpdu[24..mpdu_len], self.last_rx_us);
@@ -2470,7 +2402,7 @@ impl<'d> Wifi<'d> {
         };
 
         // A rejected or unauthenticated frame must not keep the link alive.
-        self.last_rx_us = mtime_now_us();
+        self.last_rx_us = now_us();
         #[cfg(feature = "wifi-ht")]
         if is_amsdu {
             let pn = authenticated?;
@@ -2604,10 +2536,10 @@ impl<'d> Wifi<'d> {
 
         let mut stats = ScanStats::default();
         let mut frame = [0u8; 1600];
-        let start_us = mtime_now_us();
+        let start_us = now_us();
         let dur_us = u64::from(duration_ms).saturating_mul(1000);
 
-        while mtime_now_us().wrapping_sub(start_us) < dur_us {
+        while now_us().wrapping_sub(start_us) < dur_us {
             if let Some((copied, frmlen, rssi1)) = self.poll_rx_raw(&mut frame) {
                 stats.rx_frames = stats.rx_frames.saturating_add(1);
                 if copied == frmlen
@@ -3212,7 +3144,7 @@ impl Dtim {
     fn allows_idle(&self) -> bool {
         // Bound both the age of this estimate and the idle + wake budget.
         // The extra 25 ms covers MAC activation and receive scheduling slack.
-        let age = mtime_now_us().wrapping_sub(self.observed_us);
+        let age = now_us().wrapping_sub(self.observed_us);
         age < self.interval_us && self.next_us.saturating_sub(age) > 45_000
     }
 }
@@ -3401,9 +3333,9 @@ fn crm_init() {
 
 fn crm_mdm_reset() {
     rf::mmio_write(0x2494_0018, 0x11);
-    rf::delay_us(1);
+    delay_us(1);
     rf::mmio_write(0x2494_0018, 0x00);
-    rf::delay_us(1);
+    delay_us(1);
 }
 
 fn crm_clk_set_20m() {
@@ -3704,14 +3636,9 @@ const HAL_MACHW_INIT_REGS: &[(usize, u32, u32)] = &[
 fn machw_set_state(target: u32) -> Result<(), Error> {
     let w = pac::WIFI;
     w.state_cntrl().write_value((target & 0xF) << 4);
-    let start = mtime_now_us();
-    while (w.state_cntrl().read() & 0xF) != (target & 0xF) {
-        if mtime_now_us().wrapping_sub(start) > 20_000 {
-            return Err(Error::MacTimeout);
-        }
-        core::hint::spin_loop();
-    }
-    Ok(())
+    Deadline::after_us(20_000)
+        .wait(|| w.state_cntrl().read() & 0xF == target & 0xF)
+        .map_err(|_| Error::MacTimeout)
 }
 
 fn machw_init_monitor(
@@ -3724,13 +3651,9 @@ fn machw_init_monitor(
 
     // Platform DMA/MAC software reset (self-clearing; poll until bit 0 clears).
     w.dma_sw_rst().write_value(1);
-    let rst_start = mtime_now_us();
-    while (w.dma_sw_rst().read() & 0xFF) != 0 {
-        if mtime_now_us().wrapping_sub(rst_start) > 10_000 {
-            return Err(Error::MacTimeout);
-        }
-        core::hint::spin_loop();
-    }
+    Deadline::after_us(10_000)
+        .wait(|| w.dma_sw_rst().read() & 0xFF == 0)
+        .map_err(|_| Error::MacTimeout)?;
 
     for &(addr, pres, set) in HAL_MACHW_INIT_REGS {
         rf::mmio_rmw(addr, pres, set);

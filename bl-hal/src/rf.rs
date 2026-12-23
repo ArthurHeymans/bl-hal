@@ -4,6 +4,7 @@
 //! stateless RF calibration, power-table, PTA, and BZ-modem register sequences.
 
 use crate::efuse::Package;
+use crate::mtime::delay_us;
 
 /// Summary of the 2.4 GHz RF LO frequency and amplitude calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,15 +424,6 @@ pub(crate) fn mmio_write(addr: usize, val: u32) {
 pub(crate) fn mmio_rmw(addr: usize, preserve: u32, set: u32) {
     let v = mmio_read(addr);
     mmio_write(addr, (v & preserve) | set);
-}
-
-pub(crate) fn delay_us(us: u32) {
-    // E907 MTIME (0xE000_BFF8) ticks at 1 MHz (1 us per tick).
-    let lo = core::ptr::without_provenance::<u32>(0xE000_BFF8);
-    let start = unsafe { lo.read_volatile() };
-    while unsafe { lo.read_volatile() }.wrapping_sub(start) < us {
-        core::hint::spin_loop();
-    }
 }
 
 fn save_cal_state() -> [u32; 26] {

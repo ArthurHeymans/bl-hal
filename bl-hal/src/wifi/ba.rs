@@ -1,7 +1,8 @@
 //! Immediate compressed Block Ack, with independent receive agreements.
 //! NXMAC sends the on-air ACKs. Only authenticated unicast data enters the
 //! software window. Sequence numbers are 12 bits; comparisons span < 2048.
-use super::{Error, RATE_6M_OFDM, Wifi, mtime_now_us, pac};
+use super::{Error, RATE_6M_OFDM, Wifi, now_us, pac};
+use crate::mtime::Deadline;
 use crate::wifi_wpa2::{CcmpSession, RxPn};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -649,13 +650,9 @@ impl Wifi<'_> {
     }
 
     fn wait_peer_idle() -> Result<(), Error> {
-        let start = mtime_now_us();
-        while pac::WIFI.peer_command().read().write() {
-            if mtime_now_us().wrapping_sub(start) > 10000 {
-                return Err(Error::ConnectFailed);
-            }
-        }
-        Ok(())
+        Deadline::after_us(10_000)
+            .wait(|| !pac::WIFI.peer_command().read().write())
+            .map_err(|_| Error::ConnectFailed)
     }
 
     // Called even while AC1 is retiring a bank. A BAR may advance an RX
@@ -733,7 +730,7 @@ impl Wifi<'_> {
             tid,
             token,
             size,
-            requested_at: mtime_now_us(),
+            requested_at: now_us(),
             head,
             advance: 0,
         };
@@ -758,7 +755,7 @@ impl Wifi<'_> {
             if matches!(state, State::AwaitingKey(_))
                 && let State::AwaitingKey(proposal) = core::mem::take(state)
             {
-                if mtime_now_us().wrapping_sub(proposal.requested_at) >= SETUP_TIMEOUT_US {
+                if now_us().wrapping_sub(proposal.requested_at) >= SETUP_TIMEOUT_US {
                     EXPIRED.fetch_add(1, Relaxed);
                     continue;
                 }

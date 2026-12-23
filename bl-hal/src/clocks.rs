@@ -2,6 +2,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::mtime::delay_us;
 use crate::pac;
 use crate::pac::hbn::vals::RootClkSel1;
 
@@ -118,14 +119,6 @@ pub fn clocks() -> Clocks {
         xclk_hz: XCLK_HZ.load(Ordering::Relaxed),
         uart_hz: UART_HZ.load(Ordering::Relaxed),
     }
-}
-
-#[inline]
-fn pll_delay_us(us: u32) {
-    #[cfg(target_arch = "riscv32")]
-    crate::rf::delay_us(us);
-    #[cfg(not(target_arch = "riscv32"))]
-    let _ = us;
 }
 
 /// Target Audio PLL (`AUPLL`) output rate family.
@@ -288,20 +281,20 @@ pub(crate) fn acquire_audio_pll(rate: AudioPllRate) -> Result<AudioPllLease, Aud
 
         // Power-up and SDM/FBDV reset sequence matching GLB_Power_On_AUPLL.
         cci.audio_pll_cfg0().modify(|w| w.set_pu_sfreg(true));
-        pll_delay_us(3);
+        delay_us(3);
         cci.audio_pll_cfg0().modify(|w| w.set_pu(true));
-        pll_delay_us(3);
+        delay_us(3);
 
         cci.audio_pll_cfg0().modify(|w| w.set_sdm_rstb(true));
-        pll_delay_us(2);
+        delay_us(2);
         cci.audio_pll_cfg0().modify(|w| w.set_sdm_rstb(false));
-        pll_delay_us(2);
+        delay_us(2);
         cci.audio_pll_cfg0().modify(|w| w.set_sdm_rstb(true));
 
         cci.audio_pll_cfg0().modify(|w| w.set_fbdv_rstb(true));
-        pll_delay_us(2);
+        delay_us(2);
         cci.audio_pll_cfg0().modify(|w| w.set_fbdv_rstb(false));
-        pll_delay_us(2);
+        delay_us(2);
         cci.audio_pll_cfg0().modify(|w| w.set_fbdv_rstb(true));
         cci.audio_pll_cfg8().modify(|w| {
             w.set_en_div1(true);
@@ -318,10 +311,10 @@ pub(crate) fn acquire_audio_pll(rate: AudioPllRate) -> Result<AudioPllLease, Aud
         let _clear = embassy_hal_internal::drop::OnDrop::new(|| {
             AUPLL_STATE.fetch_and(!AUPLL_SETTLING, Ordering::Release);
         });
-        pll_delay_us(75);
+        delay_us(75);
     } else if wait_settle {
         // Safe even if preempting the first configurator on a single-hart MCU.
-        pll_delay_us(75);
+        delay_us(75);
     }
 
     Ok(lease)

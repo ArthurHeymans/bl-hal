@@ -1,7 +1,7 @@
 //! Pure-Rust IEEE 802.11 SoftAP (Access Point) state machine supporting Open and
 //! WPA2-PSK (AES-CCMP) networks with up to four concurrent stations.
 
-use super::{Error, RATE_1M_DSSS, RATE_24M_OFDM, SUPPORTED_RATES_IE, Wifi, mtime_now_us, pac, rf};
+use super::{Error, RATE_1M_DSSS, RATE_24M_OFDM, SUPPORTED_RATES_IE, Wifi, now_us, pac, rf};
 #[cfg(feature = "wifi-net")]
 use crate::crypto::Error as CryptoError;
 #[cfg(feature = "wifi-net")]
@@ -1463,7 +1463,7 @@ impl Wifi<'_> {
         ap: &mut SoftAp,
         rx_eth: &mut [u8],
     ) -> Result<Option<usize>, Error> {
-        let now = mtime_now_us();
+        let now = now_us();
         ap.expire_stations(now);
         let interval_us = u64::from(ap.beacon_interval_tu) * 1024;
         if now.wrapping_sub(ap.last_beacon_us) >= interval_us {
@@ -1541,7 +1541,7 @@ mod net {
     use embassy_net_driver::{Capabilities, Driver, HardwareAddress, LinkState, TxToken};
 
     use super::super::{InterruptHandler, NET_WAKER, RxBudget, WifiRxToken};
-    use super::{Error, SoftAp, Wifi, mtime_now_us};
+    use super::{Error, SoftAp, Wifi, now_us};
     use crate::interrupt::typelevel::{Binding, WIFI};
 
     /// `embassy-net` [`Driver`] for a running [`SoftAp`].
@@ -1654,7 +1654,7 @@ mod net {
             // may run at another rate from another epoch.
             let interval = u64::from(self.ap.beacon_interval_tu) * 1024;
             let due = self.ap.last_beacon_us.wrapping_add(interval);
-            let remaining_us = due.saturating_sub(mtime_now_us());
+            let remaining_us = due.saturating_sub(now_us());
             let remaining = remaining_us.saturating_mul(embassy_time_driver::TICK_HZ) / 1_000_000;
             embassy_time_driver::schedule_wake(
                 embassy_time_driver::now().saturating_add(remaining),

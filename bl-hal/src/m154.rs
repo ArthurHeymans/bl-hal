@@ -897,19 +897,8 @@ mod openthread_impl {
         RX_ACTIVE, RX_RING, RX_WAKER, Radio, rx_off,
     };
     use crate::mode::Async;
+    use crate::mtime::{Deadline, now_us};
     use crate::pac;
-
-    fn mtime_now_us() -> u64 {
-        let lo = core::ptr::without_provenance::<u32>(0xE000_BFF8);
-        let hi = core::ptr::without_provenance::<u32>(0xE000_BFFC);
-        loop {
-            let h = unsafe { hi.read_volatile() };
-            let l = unsafe { lo.read_volatile() };
-            if h == unsafe { hi.read_volatile() } {
-                return (u64::from(h) << 32) | u64::from(l);
-            }
-        }
-    }
 
     impl RadioError for Error {
         fn kind(&self) -> RadioErrorKind {
@@ -930,7 +919,7 @@ mod openthread_impl {
             caps.receive_sensitivity = -98;
             caps.default_tx_power = 15;
             caps.default_cca_threshold = -75;
-            caps.clock = Some(RadioClock(mtime_now_us));
+            caps.clock = Some(RadioClock(now_us));
             Ok(caps)
         }
 
@@ -1042,8 +1031,7 @@ mod openthread_impl {
                 guard.radio.set_channel(ch);
             }
 
-            let start_us = mtime_now_us();
-            let dur_us = u64::from(duration_millis).saturating_mul(1000).max(128);
+            let deadline = Deadline::after_us((u64::from(duration_millis) * 1000).max(128));
             let mut max_rssi = i8::MIN;
             let mut sampled = false;
             loop {
@@ -1051,7 +1039,7 @@ mod openthread_impl {
                     max_rssi = max_rssi.max(cca.rssi_dbm);
                     sampled = true;
                 }
-                if mtime_now_us().wrapping_sub(start_us) >= dur_us {
+                if deadline.expired() {
                     break;
                 }
                 embassy_futures::yield_now().await;
@@ -1155,7 +1143,7 @@ mod openthread_impl {
                     let deadline_ticks = embassy_time_driver::now()
                         .saturating_add((2 * embassy_time_driver::TICK_HZ).div_ceil(1_000).max(1));
                     #[cfg(not(feature = "embassy"))]
-                    let start_us = mtime_now_us();
+                    let deadline = Deadline::after_us(2000);
                     let ack_pkt = core::future::poll_fn(|cx| {
                         ACK_WAKER.register(cx.waker());
                         let ready = critical_section::with(|_| {
@@ -1178,7 +1166,7 @@ mod openthread_impl {
                         }
                         #[cfg(not(feature = "embassy"))]
                         {
-                            if mtime_now_us().wrapping_sub(start_us) >= 2000 {
+                            if deadline.expired() {
                                 return Poll::Ready(None);
                             }
                             cx.waker().wake_by_ref();

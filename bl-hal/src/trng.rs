@@ -1,6 +1,7 @@
 //! Hardware True Random Number Generator (`SEC_ENG` TRNG) driver for BL616/BL618.
 
 use crate::Peri;
+use crate::crypto::{delay_4_cycles, scrub_bytes};
 use crate::pac;
 use crate::peripherals::SEC_ENG;
 
@@ -36,24 +37,9 @@ impl<'d> Trng<'d> {
         }
     }
 
-    #[inline(always)]
-    fn delay_4_cycles() {
-        #[cfg(target_arch = "riscv32")]
-        unsafe {
-            core::arch::asm!(
-                "nop; nop; nop; nop",
-                options(nomem, nostack, preserves_flags)
-            );
-        }
-        #[cfg(not(target_arch = "riscv32"))]
-        for _ in 0..4 {
-            core::hint::spin_loop();
-        }
-    }
-
     fn wait_idle() -> Result<(), Error> {
         // 4-cycle gap after trigger before BUSY asserts (per bflb_sec_trng.c).
-        Self::delay_4_cycles();
+        delay_4_cycles();
         let regs = pac::SEC_ENG;
         for _ in 0..TIMEOUT_SPINS {
             let ctrl = regs.se_trng_0_ctrl_0().read();
@@ -116,9 +102,7 @@ impl<'d> Trng<'d> {
             }
             Ok(())
         })();
-        for b in &mut block {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        scrub_bytes(&mut block);
         res
     }
 

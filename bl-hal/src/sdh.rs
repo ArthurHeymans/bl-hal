@@ -22,6 +22,7 @@ use embassy_hal_internal::Peri;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt, SDH as SdhIrq};
+use crate::mtime::delay_us;
 use crate::pac;
 use crate::pac::glb::vals::GpioFunc;
 use crate::pac::sdh::regs::IntStatus;
@@ -376,14 +377,6 @@ impl Drop for TransferDropGuard {
             }
         }
     }
-}
-
-#[inline]
-fn delay_us(us: u32) {
-    #[cfg(target_arch = "riscv32")]
-    crate::rf::delay_us(us);
-    #[cfg(not(target_arch = "riscv32"))]
-    let _ = us;
 }
 
 /// Async SD/MMC Host Controller (SDH) driver.
