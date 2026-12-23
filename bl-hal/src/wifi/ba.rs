@@ -1,10 +1,16 @@
 //! Immediate compressed Block Ack, with independent receive agreements.
 //! NXMAC sends the on-air ACKs. Only authenticated unicast data enters the
 //! software window. Sequence numbers are 12 bits; comparisons span < 2048.
+use super::wire::Writer;
+use super::wire::ie::{self, HtCapabilities, elements};
+#[cfg(feature = "wifi-he")]
+use super::wire::ie::{HeCapabilities, HeOperation};
 use super::{Error, RATE_6M_OFDM, Wifi, now_us, pac};
 use crate::mtime::Deadline;
 use crate::wifi_wpa2::{CcmpSession, RxPn};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use zerocopy::byteorder::little_endian::{U16, U32};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 // Reserve enough room for every full-sized frame we acknowledge. Traffic on
 // the secondary TID must never consume best-effort reorder capacity.
@@ -22,7 +28,8 @@ fn supports_he() -> bool {
 const MAX_FRAME: usize = 1536;
 const HALF: u16 = 2048;
 const MASK: u16 = 4095;
-const WMM: [u8; 9] = [221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0];
+// Microsoft OUI, WMM, information element, version 1, no U-APSD.
+const WMM_INFORMATION: [u8; 7] = [0, 0x50, 0xf2, 2, 0, 1, 0];
 
 pub(super) static HE_RX: AtomicU32 = AtomicU32::new(0);
 pub(super) static HE_TX: AtomicU32 = AtomicU32::new(0);
@@ -364,28 +371,45 @@ impl Window {
     }
 }
 
-pub(super) fn capabilities(out: &mut [u8]) -> usize {
+/// Write the HT, HE and WMM elements of an association request.
+pub(super) fn capabilities(w: &mut Writer<'_>) {
     // HT20, disabled SM power save, 64 KiB A-MPDU, 16 us spacing,
     // one stream, MCS 0..7, identical TX/RX sets.
-    out[..28].fill(0);
-    out[..6].copy_from_slice(&[45, 26, 12, 0, 0x1f, 255]);
-    out[17] = 1;
-    let mut end = 28;
+    let mut mcs_set = [0; 16];
+    mcs_set[0] = 0xFF;
+    mcs_set[12] = 1;
+    w.element(ie::HT_CAPABILITIES, |w| {
+        w.put(&HtCapabilities {
+            info: 12.into(),
+            ampdu: 0x1F,
+            mcs_set,
+            extended: U16::ZERO,
+            beamforming: U32::ZERO,
+            antenna_selection: 0,
+        });
+    });
     #[cfg(feature = "wifi-he")]
     if supports_he() {
-        // Extension ID 35, six HE MAC and eleven HE PHY octets, then
         // BL616 WIFI6_HE_MCS=1: one spatial stream, MCS 0..9, 20 MHz only.
-        let he = &mut out[end..end + 24];
-        he.fill(0);
-        he[..3].copy_from_slice(&[255, 22, 35]);
-        he[10] = 0x40 | (u8::from(pac::WIFI.hdm_config().read().ldpc_rx()) << 5);
-        he[18] = 0x80; // nominal packet padding: 16 us
-        he[20..].copy_from_slice(&[0xfd, 0xff, 0xfd, 0xff]);
-        end += 24;
+        const MCS_0_TO_9: U16 = U16::new(0xFFFD);
+        let mut phy = [0; 11];
+        phy[1] = HeCapabilities::PHY1_SHORT_GI;
+        if pac::WIFI.hdm_config().read().ldpc_rx() {
+            phy[1] |= HeCapabilities::PHY1_LDPC;
+        }
+        phy[9] = 0x80; // nominal packet padding: 16 us
+        w.element(ie::EXTENSION, |w| {
+            w.put(&ie::EXT_HE_CAPABILITIES).put(&HeCapabilities {
+                mac: [0; 6],
+                phy,
+                rx_mcs: MCS_0_TO_9,
+                tx_mcs: MCS_0_TO_9,
+            });
+        });
     }
-    out[end..end + WMM.len()].copy_from_slice(&WMM);
-    end += WMM.len();
-    end
+    w.element(ie::VENDOR, |w| {
+        w.put(&WMM_INFORMATION);
+    });
 }
 
 /// BSS Color Information from the HE Operation element.
@@ -444,56 +468,118 @@ pub enum Mode {
     },
 }
 
-use super::elements;
+/// WMM parameters of the four access categories, best effort first.
+fn wmm_parameters(ie: &[u8]) -> Option<&[AcParameters; 4]> {
+    // Microsoft OUI, WMM, parameter element, version 1. QoS info and a reserved octet follow.
+    let (_, records) = ie
+        .strip_prefix(&[0, 0x50, 0xf2, 2, 1, 1])?
+        .split_first_chunk::<2>()?;
+    <[AcParameters; 4]>::ref_from_bytes(records).ok()
+}
 
-fn wmm_parameters(ie: &[u8]) -> bool {
-    ie.len() == 24 && ie.starts_with(&[0, 0x50, 0xf2, 2, 1, 1])
+/// One access category of the WMM parameter element.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct AcParameters {
+    /// AIFSN, admission control and the category.
+    aci_aifsn: u8,
+    /// Exponents of the contention window limits, minimum in the low nibble.
+    ecw: u8,
+    _txop_limit: U16,
+}
+
+/// What the access point's elements say about its PHY.
+#[derive(Default)]
+struct PeerPhy {
+    ht: bool,
+    wmm: bool,
+    #[cfg(feature = "wifi-he")]
+    he: Option<PeerHe>,
+    #[cfg(feature = "wifi-he")]
+    color: Option<BssColor>,
+}
+
+#[cfg(feature = "wifi-he")]
+struct PeerHe {
+    short_gi: bool,
+    ldpc: bool,
+    max_mcs: HeMaxMcs,
+}
+
+impl PeerPhy {
+    fn parse(ies: &[u8]) -> Self {
+        let mut peer = Self::default();
+        for (id, ie) in elements(ies) {
+            match id {
+                ie::HT_CAPABILITIES => {
+                    if let Ok(caps) = HtCapabilities::ref_from_bytes(ie) {
+                        peer.ht = caps.mcs_set[0] & 128 != 0;
+                    }
+                }
+                ie::VENDOR => peer.wmm |= wmm_parameters(ie).is_some(),
+                #[cfg(feature = "wifi-he")]
+                ie::EXTENSION => match ie.split_first() {
+                    Some((&ie::EXT_HE_CAPABILITIES, body)) => {
+                        peer.he = PeerHe::parse(body).or(peer.he);
+                    }
+                    Some((&ie::EXT_HE_OPERATION, body)) => {
+                        peer.color = usable_bss_color(body).or(peer.color);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        peer
+    }
+}
+
+#[cfg(feature = "wifi-he")]
+impl PeerHe {
+    fn parse(body: &[u8]) -> Option<Self> {
+        let (caps, _) = HeCapabilities::ref_from_prefix(body).ok()?;
+        // Two bits per spatial stream: MCS 0..7, 0..9, 0..11 or none.
+        const NONE: u16 = 3;
+        let (rx, tx) = (caps.rx_mcs.get() & 3, caps.tx_mcs.get() & 3);
+        if rx == NONE || tx == NONE {
+            return None;
+        }
+        Some(Self {
+            short_gi: caps.phy[1] & HeCapabilities::PHY1_SHORT_GI != 0,
+            ldpc: caps.phy[1] & HeCapabilities::PHY1_LDPC != 0,
+            max_mcs: if rx == 0 {
+                HeMaxMcs::Mcs7
+            } else {
+                HeMaxMcs::Mcs9
+            },
+        })
+    }
+}
+
+/// BSS color of an HE Operation element, unless it demands something we cannot do: target wake
+/// time, or basic rates above our single-stream MCS 0..9.
+#[cfg(feature = "wifi-he")]
+fn usable_bss_color(body: &[u8]) -> Option<BssColor> {
+    let (operation, _) = HeOperation::ref_from_prefix(body).ok()?;
+    (operation.params[0] & HeOperation::TWT_REQUIRED == 0
+        && matches!(operation.basic_mcs.get(), 0xfffc | 0xfffd | 0xffff))
+    .then(|| BssColor::decode(operation.bss_color))
 }
 
 pub(super) fn negotiated(ies: &[u8]) -> Mode {
-    #[cfg(feature = "wifi-he")]
-    let (mut he, mut operation) = (None, None);
-    let (mut ht, mut wmm) = (false, false);
-    for (id, ie) in elements(ies) {
-        match id {
-            #[cfg(feature = "wifi-he")]
-            255 if ie.len() >= 22 && ie[0] == 35 && ie[18] & 3 != 3 && ie[20] & 3 != 3 => {
-                let max_mcs = if ie[18] & 3 == 0 {
-                    HeMaxMcs::Mcs7
-                } else {
-                    HeMaxMcs::Mcs9
-                };
-                he = Some((
-                    ie[8] & 0x40 != 0,
-                    ie[8] & 0x20 != 0 && pac::WIFI.hdm_config().read().ldpc_tx(),
-                    max_mcs,
-                ))
-            }
-            #[cfg(feature = "wifi-he")]
-            255 if ie.len() >= 7 && ie[0] == 36 => {
-                // No mandatory TWT or basic rates above our 1SS MCS0..9 map.
-                let basic = u16::from_le_bytes([ie[5], ie[6]]);
-                if ie[1] & 8 == 0 && matches!(basic, 0xfffc | 0xfffd | 0xffff) {
-                    operation = Some(BssColor::decode(ie[4]));
-                }
-            }
-            45 if ie.len() == 26 => ht = ie[3] & 128 != 0,
-            221 if wmm_parameters(ie) => wmm = true,
-            _ => (),
-        }
-    }
-    if !ht || !wmm {
+    let peer = PeerPhy::parse(ies);
+    if !peer.ht || !peer.wmm {
         return Mode::Legacy;
     }
     #[cfg(feature = "wifi-he")]
-    if let (Some((short_gi, ldpc, max_mcs)), Some(color)) = (he, operation)
+    if let (Some(he), Some(color)) = (peer.he, peer.color)
         && supports_he()
     {
         return Mode::He20 {
             color,
-            short_gi,
-            ldpc,
-            max_mcs,
+            short_gi: he.short_gi,
+            ldpc: he.ldpc && pac::WIFI.hdm_config().read().ldpc_tx(),
+            max_mcs: he.max_mcs,
         };
     }
     Mode::Ht20
@@ -508,28 +594,33 @@ impl Wifi<'_> {
         }
         for (id, ie) in elements(ies) {
             match id {
-                45 if ie.len() == 26 => self.batch.peer_max = (8192usize << (ie[2] & 3)) - 1,
-                221 if wmm_parameters(ie) => {
-                    for ac in ie[8..].as_chunks::<4>().0 {
-                        let aifsn = ac[0] & 15;
-                        let min = ac[1] & 15;
-                        let max = ac[1] >> 4;
-                        if ac[0] & 0x70 != 0 || aifsn < 2 || min > max {
-                            continue;
-                        }
+                ie::HT_CAPABILITIES => {
+                    if let Ok(caps) = HtCapabilities::ref_from_bytes(ie) {
+                        self.batch.peer_max = (8192usize << (caps.ampdu & 3)) - 1;
+                    }
+                }
+                ie::VENDOR => {
+                    // Best effort comes first. Skip a category we may not send in.
+                    let usable = wmm_parameters(ie).into_iter().flatten().find(|ac| {
+                        let (min, max) = (ac.ecw & 15, ac.ecw >> 4);
+                        ac.aci_aifsn & 0x70 == 0 && ac.aci_aifsn & 15 >= 2 && min <= max
+                    });
+                    if let Some(ac) = usable {
                         // AC1 transmits a single PPDU per contention.
                         // Keep TXOP zero, even when the AP permits bursts.
-                        let value = u32::from(aifsn) | (u32::from(ac[1]) << 4);
+                        let value = u32::from(ac.aci_aifsn & 15) | (u32::from(ac.ecw) << 4);
                         if pac::WIFI.edca_ac1().read() != value {
                             pac::WIFI.edca_ac1().write_value(value);
                         }
-                        break;
                     }
                 }
                 #[cfg(feature = "wifi-he")]
-                255 if ie.len() >= 7 && ie[0] == 36 => {
-                    if let Mode::He20 { ref mut color, .. } = self.mode {
-                        let announced = BssColor::decode(ie[4]);
+                ie::EXTENSION => {
+                    if let Some((&ie::EXT_HE_OPERATION, body)) = ie.split_first()
+                        && let Ok((op, _)) = HeOperation::ref_from_prefix(body)
+                        && let Mode::He20 { ref mut color, .. } = self.mode
+                    {
+                        let announced = BssColor::decode(op.bss_color);
                         if *color != announced {
                             announced.program();
                             *color = announced;
@@ -779,7 +870,7 @@ impl Wifi<'_> {
         rsp[4..10].copy_from_slice(&self.bssid);
         rsp[10..16].copy_from_slice(&self.mac);
         rsp[16..22].copy_from_slice(&self.bssid);
-        rsp[22..24].copy_from_slice(&self.next_seq_ctrl());
+        rsp[22..24].copy_from_slice(self.next_sequence().as_bytes());
         rsp[24..29].copy_from_slice(&[3, 1, token, if accept { 0 } else { 37 }, 0]);
         // Immediate BA only (1 MSDU per MPDU guarantees every advertised window
         // slot has dedicated reorder storage without exceeding E907 stack budget).

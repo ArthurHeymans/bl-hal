@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 aes = { version = "0.8", default-features = false, optional = true }
+bitflags = "2"
 bl-metapac = { path = "../bl-metapac" }
 bytemuck = { version = "1", default-features = false, features = ["min_const_generics"] }
 bt-hci = { version = "0.11", default-features = false, optional = true }

@@ -11,9 +11,12 @@ use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
-use crate::crypto::{Aes, AesKey, Error as CryptoError, Sha256};
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+
+use crate::crypto::{Aes, AesKey, Error as CryptoError, SecretBuf, Sha256};
 #[cfg(feature = "wifi-wpa3")]
 use crate::pka::Pka;
+use crate::wifi::wire::{MacAddr, Writer};
 
 type HmacSha1 = Hmac<Sha1>;
 type Aes128Ccm = Ccm<Aes128, U8, U13>;
@@ -343,10 +346,9 @@ impl CryptoBackend for WifiCrypto<'_> {
     }
 }
 
-/// Standard CCMP (AES-128) cipher suite selector (`00-0F-AC-04`).
-pub const CIPHER_CCMP: [u8; 4] = [0x00, 0x0F, 0xAC, 0x04];
-
-/// Pairwise Transient Key (PTK) derived via IEEE 802.11i PRF-384 (48 bytes), scrubbed on drop.
+/// Pairwise Transient Key (PTK), scrubbed on drop.
+#[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
 pub struct Ptk {
     /// EAPOL-Key Confirmation Key (KCK, 16 bytes) for HMAC-SHA1-128 MIC.
     pub kck: [u8; 16],
@@ -376,80 +378,44 @@ pub fn derive_pmk(
     Ok(pmk)
 }
 
-/// Derive the 48-byte PTK (KCK || KEK || TK) using IEEE 802.11i PRF-384.
-pub fn derive_ptk(
+/// The public inputs of the pairwise key derivation.
+pub(crate) struct KeyContext<'a> {
+    pub authenticator: &'a MacAddr,
+    pub supplicant: &'a MacAddr,
+    pub anonce: &'a [u8; 32],
+    pub snonce: &'a [u8; 32],
+}
+
+impl KeyContext<'_> {
+    /// `min(addresses) || max(addresses) || min(nonces) || max(nonces)`.
+    pub(crate) fn to_bytes(&self) -> [u8; 76] {
+        let mut out = [0; 76];
+        Writer::new(&mut out)
+            .put(self.authenticator.min(self.supplicant))
+            .put(self.authenticator.max(self.supplicant))
+            .put(self.anonce.min(self.snonce))
+            .put(self.anonce.max(self.snonce));
+        out
+    }
+}
+
+/// Derive the PTK using IEEE 802.11i PRF-384.
+pub(crate) fn derive_ptk(
     pmk: &[u8; 32],
-    aa: &[u8; 6],
-    spa: &[u8; 6],
-    anonce: &[u8; 32],
-    snonce: &[u8; 32],
+    context: &KeyContext<'_>,
     crypto: &mut impl CryptoBackend,
 ) -> Result<Ptk, CryptoError> {
-    let (mac_min, mac_max) = if aa <= spa { (aa, spa) } else { (spa, aa) };
-    let (nonce_min, nonce_max) = if anonce <= snonce {
-        (anonce, snonce)
-    } else {
-        (snonce, anonce)
-    };
+    const LABEL: &[u8; 23] = b"Pairwise key expansion\0";
+    let mut msg = [0u8; LABEL.len() + 76 + 1];
+    Writer::new(&mut msg).put(LABEL).put(&context.to_bytes());
 
-    let mut msg = [0u8; 23 + 12 + 64 + 1];
-    msg[..23].copy_from_slice(b"Pairwise key expansion\0");
-    msg[23..29].copy_from_slice(mac_min);
-    msg[29..35].copy_from_slice(mac_max);
-    msg[35..67].copy_from_slice(nonce_min);
-    msg[67..99].copy_from_slice(nonce_max);
-
-    let mut ptk_bytes = crate::crypto::SecretBuf::<60>::zeroed();
-    for i in 0u8..3 {
-        msg[99] = i;
-        let out = crate::crypto::SecretBuf::new(crypto.hmac_sha1(pmk, &msg)?);
-        let off = usize::from(i) * 20;
-        ptk_bytes[off..off + 20].copy_from_slice(&out[..]);
+    let mut bytes = SecretBuf::<60>::zeroed();
+    for (i, block) in (0u8..).zip(bytes.as_chunks_mut::<20>().0) {
+        msg[LABEL.len() + 76] = i;
+        *block = crypto.hmac_sha1(pmk, &msg)?;
     }
-
-    let mut kck = [0u8; 16];
-    let mut kek = [0u8; 16];
-    let mut tk = [0u8; 16];
-    kck.copy_from_slice(&ptk_bytes[0..16]);
-    kek.copy_from_slice(&ptk_bytes[16..32]);
-    tk.copy_from_slice(&ptk_bytes[32..48]);
-    Ok(Ptk { kck, kek, tk })
-}
-
-/// Compute the 16-byte EAPOL-Key MIC (HMAC-SHA1-128, Key Descriptor Version 2) over an EAPOL
-/// frame whose MIC field (`bytes[81..97]`) is zeroed.
-pub fn eapol_key_mic(
-    kck: &[u8; 16],
-    eapol_frame: &[u8],
-    crypto: &mut impl CryptoBackend,
-) -> Result<[u8; 16], CryptoError> {
-    if eapol_frame.len() > 512 {
-        return Err(CryptoError::InvalidLength);
-    }
-    let mut tmp = [0u8; 512];
-    tmp[..eapol_frame.len()].copy_from_slice(eapol_frame);
-    if eapol_frame.len() >= 97 {
-        tmp[81..97].fill(0);
-    }
-    let full = crypto.hmac_sha1(kck, &tmp[..eapol_frame.len()])?;
-    let mut mic = [0u8; 16];
-    mic.copy_from_slice(&full[..16]);
-    Ok(mic)
-}
-
-/// Verify an EAPOL-Key MIC in constant time.
-pub fn verify_eapol_key_mic(
-    kck: &[u8; 16],
-    eapol_frame: &[u8],
-    crypto: &mut impl CryptoBackend,
-) -> bool {
-    if eapol_frame.len() < 97 {
-        return false;
-    }
-    let Ok(expected) = eapol_key_mic(kck, eapol_frame, crypto) else {
-        return false;
-    };
-    bool::from(expected.ct_eq(&eapol_frame[81..97]))
+    let (ptk, _) = Ptk::read_from_prefix(&bytes[..]).map_err(|_| CryptoError::InvalidLength)?;
+    Ok(ptk)
 }
 
 /// RFC 3394 AES-128 Key Wrap. Returns the wrapped ciphertext length (`plain.len() + 8`)
@@ -527,70 +493,6 @@ pub fn aes_key_unwrap(
         out[..out_len].fill(0);
         None
     }
-}
-
-/// Parse a 16-byte CCMP GTK KDE (`DD <len> 00-0F-AC 01 <key_id_flags> 00 <gtk[16]>`) from
-/// unwrapped EAPOL-Key Message 3 Key Data.
-pub fn parse_gtk_kde(key_data: &[u8]) -> Option<(u8, [u8; 16])> {
-    let mut pos = 0usize;
-    while pos + 2 <= key_data.len() {
-        let tag = key_data[pos];
-        if tag == 0xDD {
-            let len = usize::from(key_data[pos + 1]);
-            if pos + 2 + len > key_data.len() {
-                break;
-            }
-            let body = &key_data[pos + 2..pos + 2 + len];
-            // OUI 00-0F-AC, Data Type 01 (GTK), 2-byte header (key_id & 3, reserved) + 16-byte key
-            if body.len() >= 22 && body[0..4] == [0x00, 0x0F, 0xAC, 0x01] {
-                let key_id = body[4] & 0x03;
-                let mut gtk = [0u8; 16];
-                gtk.copy_from_slice(&body[6..22]);
-                return Some((key_id, gtk));
-            }
-            pos += 2 + len;
-        } else if tag == 0x00 {
-            // Padding byte
-            pos += 1;
-        } else {
-            let len = usize::from(key_data[pos + 1]);
-            if pos + 2 + len > key_data.len() {
-                break;
-            }
-            pos += 2 + len;
-        }
-    }
-    None
-}
-
-/// Build a 22-byte WPA2-PSK RSN Information Element for Association Request and EAPOL Message 2.
-///
-/// `group_cipher` should match the AP's advertised Group Data Cipher Suite (usually `CIPHER_CCMP`).
-pub fn build_rsn_ie(group_cipher: [u8; 4]) -> [u8; 22] {
-    [
-        0x30,
-        0x14, // Element ID = 48 (RSN), Length = 20
-        0x01,
-        0x00, // Version = 1
-        group_cipher[0],
-        group_cipher[1],
-        group_cipher[2],
-        group_cipher[3], // Group Cipher
-        0x01,
-        0x00, // Pairwise Cipher Suite Count = 1
-        0x00,
-        0x0F,
-        0xAC,
-        0x04, // Pairwise Cipher = CCMP-128
-        0x01,
-        0x00, // AKM Suite Count = 1
-        0x00,
-        0x0F,
-        0xAC,
-        0x02, // AKM = PSK
-        0x00,
-        0x00, // RSN Capabilities
-    ]
 }
 
 /// Pairwise CCMP is either performed by the host or by the installed
