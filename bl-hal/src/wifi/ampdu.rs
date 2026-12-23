@@ -135,6 +135,24 @@ fn a_late_bitmap_start_does_not_ack_the_missing_prefix() {
     assert_eq!(missing, 0b11_0111_1111);
 }
 
+#[cfg(fuzzing)]
+pub(super) fn fuzz(data: &[u8]) {
+    let frames = Building {
+        ssn: 4090,
+        count: N,
+        ..Building::default()
+    };
+    let sent = (1 << frames.count) - 1;
+    for decode in [
+        Building::ack_bitmap,
+        |frames: &Building, body: &[u8], missing: &mut u16| frames.multi_sta(body, 1, missing),
+    ] {
+        let mut missing = sent;
+        decode(&frames, data, &mut missing);
+        assert_eq!(missing & !sent, 0);
+    }
+}
+
 pub(super) struct Flight {
     pool: u32,
     frames: Building,

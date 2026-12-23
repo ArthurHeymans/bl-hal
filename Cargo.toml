@@ -19,6 +19,7 @@ exclude = [
     "bl-hal/examples/bl618-usb-boot",
     "bl-hal/examples/bl618-wifi-ble-coex",
     "bl-hal/examples/bl618-wifi-ping",
+    "bl-hal/fuzz",
     "tools/bl-usb-load",
 ]
 

@@ -43,6 +43,8 @@ mod ampdu;
 mod amsdu;
 #[cfg(feature = "wifi-ht")]
 mod ba;
+#[cfg(fuzzing)]
+pub mod fuzz;
 pub mod softap;
 pub(crate) mod wire;
 #[cfg(feature = "wifi-ht")]
