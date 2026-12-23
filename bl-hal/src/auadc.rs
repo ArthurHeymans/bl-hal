@@ -11,14 +11,16 @@
 //!     pins (`P20` CH0, `P27` CH4, `P30` CH7), via [`Auadc::new_analog_single`],
 //!     [`Auadc::new_analog_diff`], and their blocking counterparts.
 
-use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::slice;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
 use embassy_hal_internal::Peri;
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::fifo;
 use crate::gpio::Pin;
 use crate::interrupt::typelevel::{AUPDM, Binding, Handler, Interrupt};
 use crate::mode::{Async, Blocking, Mode};
@@ -229,26 +231,34 @@ fn stop_auadc_hw() {
     });
 }
 
-struct RecordDropGuard {
-    active: bool,
+fn overflowed() -> bool {
+    pac::AUADC.rx_fifo_status().read().rxo_int() || OVERFLOW_LATCHED.load(Ordering::Acquire)
 }
 
-impl RecordDropGuard {
-    fn new() -> Self {
-        Self { active: true }
-    }
-
-    fn defuse(mut self) {
-        self.active = false;
+/// Fill slots until the RX FIFO is empty. Ready once all are filled or samples were lost.
+fn pull(slots: &mut slice::IterMut<'_, i16>) -> Poll<Result<(), Error>> {
+    // An overflow stops the pump, so no sample after the gap is stored.
+    let filled = fifo::pump(
+        slots,
+        || !overflowed() && pac::AUADC.rx_fifo_status().read().rxa_cnt() > 0,
+        |slot| *slot = pac::AUADC.rx_fifo_data().read() as i16,
+    );
+    if filled {
+        Poll::Ready(Ok(()))
+    } else if overflowed() {
+        Poll::Ready(Err(Error::FifoOverflow))
+    } else {
+        Poll::Pending
     }
 }
 
-impl Drop for RecordDropGuard {
-    fn drop(&mut self) {
-        if self.active {
-            stop_auadc_hw();
-        }
-    }
+fn set_rx_irqs(enabled: bool) {
+    critical_section::with(|_| {
+        pac::AUADC.rx_fifo_ctrl().modify(|w| {
+            w.set_rxa_int_en(enabled);
+            w.set_rxo_int_en(enabled);
+        });
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -357,27 +367,15 @@ impl<'d, I: InputMode> Auadc<'d, Blocking, I> {
             return Ok(());
         }
         self.flush_and_start();
-        let guard = RecordDropGuard::new();
+        let _stop = OnDrop::new(stop_auadc_hw);
 
-        for slot in buf.iter_mut() {
-            loop {
-                let st = pac::AUADC.rx_fifo_status().read();
-                if st.rxo_int() {
-                    self.stop();
-                    guard.defuse();
-                    return Err(Error::FifoOverflow);
-                }
-                if st.rxa_cnt() > 0 {
-                    *slot = pac::AUADC.rx_fifo_data().read() as i16;
-                    break;
-                }
-                core::hint::spin_loop();
+        let mut slots = buf.iter_mut();
+        loop {
+            if let Poll::Ready(result) = pull(&mut slots) {
+                return result;
             }
+            core::hint::spin_loop();
         }
-
-        self.stop();
-        guard.defuse();
-        Ok(())
     }
 }
 
@@ -465,65 +463,16 @@ impl<'d, I: InputMode> Auadc<'d, Async, I> {
             return Ok(());
         }
         self.flush_and_start();
-        let guard = RecordDropGuard::new();
-        let mut idx = 0usize;
+        let _stop = OnDrop::new(stop_auadc_hw);
 
-        while idx < buf.len() {
-            let res = poll_fn(|cx| {
-                WAKER.register(cx.waker());
-                loop {
-                    let st = pac::AUADC.rx_fifo_status().read();
-                    if st.rxo_int() || OVERFLOW_LATCHED.load(Ordering::Acquire) {
-                        return Poll::Ready(Err(Error::FifoOverflow));
-                    }
-                    if idx >= buf.len() || st.rxa_cnt() == 0 {
-                        break;
-                    }
-                    buf[idx] = pac::AUADC.rx_fifo_data().read() as i16;
-                    idx += 1;
-                }
-                if idx >= buf.len() {
-                    return Poll::Ready(Ok(()));
-                }
-                critical_section::with(|_| {
-                    pac::AUADC.rx_fifo_ctrl().modify(|w| {
-                        w.set_rxa_int_en(true);
-                        w.set_rxo_int_en(true);
-                    });
-                });
-                let st = pac::AUADC.rx_fifo_status().read();
-                if st.rxo_int() || OVERFLOW_LATCHED.load(Ordering::Acquire) {
-                    critical_section::with(|_| {
-                        pac::AUADC.rx_fifo_ctrl().modify(|w| {
-                            w.set_rxa_int_en(false);
-                            w.set_rxo_int_en(false);
-                        });
-                    });
-                    return Poll::Ready(Err(Error::FifoOverflow));
-                }
-                if st.rxa_cnt() > 0 {
-                    critical_section::with(|_| {
-                        pac::AUADC.rx_fifo_ctrl().modify(|w| {
-                            w.set_rxa_int_en(false);
-                        });
-                    });
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-
-            if let Err(e) = res {
-                self.stop();
-                guard.defuse();
-                return Err(e);
-            }
-        }
-
-        self.stop();
-        guard.defuse();
-        Ok(())
+        fifo::wait_irq(
+            &WAKER,
+            &mut buf.iter_mut(),
+            pull,
+            |_| set_rx_irqs(true),
+            || set_rx_irqs(false),
+        )
+        .await
     }
 }
 

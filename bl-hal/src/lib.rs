@@ -26,6 +26,7 @@ pub mod efuse;
 #[cfg(feature = "embassy-crypto")]
 pub mod embassy_crypto;
 pub mod exti;
+mod fifo;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;

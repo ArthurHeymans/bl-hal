@@ -10,13 +10,15 @@
 //!   - **GPDAC DSM analog output** (routed to internal GPADC loopback via
 //!     [`Audac::new_gpdac_internal`]).
 
-use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::slice;
 use core::task::Poll;
 
 use embassy_hal_internal::Peri;
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::fifo;
 use crate::interrupt::typelevel::{AUDIO, Binding, Handler, Interrupt};
 use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
@@ -149,26 +151,21 @@ fn stop_audac_hw() {
     });
 }
 
-struct PlayDropGuard {
-    active: bool,
+/// Push samples until the TX FIFO is full. Returns true once all are queued.
+fn push(samples: &mut slice::Iter<'_, i16>) -> bool {
+    fifo::pump(
+        samples,
+        || pac::AUDAC.fifo_status().read().txa_cnt() > 0,
+        |&sample| {
+            pac::AUDAC
+                .fifo_data()
+                .write_value(u32::from(sample.cast_unsigned()))
+        },
+    )
 }
 
-impl PlayDropGuard {
-    fn new() -> Self {
-        Self { active: true }
-    }
-
-    fn defuse(mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for PlayDropGuard {
-    fn drop(&mut self) {
-        if self.active {
-            stop_audac_hw();
-        }
-    }
+fn set_txa_irq(enabled: bool) {
+    critical_section::with(|_| pac::AUDAC.fifo_ctrl().modify(|w| w.set_txa_int_en(enabled)));
 }
 
 /// Audio DAC (AUDAC) driver.
@@ -253,68 +250,23 @@ impl<'d> Audac<'d, Async> {
             return;
         }
         self.flush_and_start();
-        let guard = PlayDropGuard::new();
-        let mut idx = 0usize;
+        let _stop = OnDrop::new(stop_audac_hw);
 
-        while idx < samples.len() {
-            poll_fn(|cx| {
-                WAKER.register(cx.waker());
-                while idx < samples.len() && pac::AUDAC.fifo_status().read().txa_cnt() > 0 {
-                    pac::AUDAC
-                        .fifo_data()
-                        .write_value(u32::from(samples[idx] as u16));
-                    idx += 1;
+        // Done once every sample is queued and 16 slots are free again.
+        fifo::wait_irq(
+            &WAKER,
+            &mut samples.iter(),
+            |samples| {
+                if push(samples) && pac::AUDAC.fifo_status().read().txa_cnt() >= 16 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
                 }
-                if idx >= samples.len() {
-                    return Poll::Ready(());
-                }
-                critical_section::with(|_| {
-                    pac::AUDAC.fifo_ctrl().modify(|w| w.set_txa_int_en(true));
-                });
-                if pac::AUDAC.fifo_status().read().txa_cnt() > 0 {
-                    critical_section::with(|_| {
-                        pac::AUDAC.fifo_ctrl().modify(|w| w.set_txa_int_en(false));
-                    });
-                    while idx < samples.len() && pac::AUDAC.fifo_status().read().txa_cnt() > 0 {
-                        pac::AUDAC
-                            .fifo_data()
-                            .write_value(u32::from(samples[idx] as u16));
-                        idx += 1;
-                    }
-                    if idx >= samples.len() {
-                        return Poll::Ready(());
-                    }
-                    critical_section::with(|_| {
-                        pac::AUDAC.fifo_ctrl().modify(|w| w.set_txa_int_en(true));
-                    });
-                }
-                Poll::Pending
-            })
-            .await;
-        }
-
-        // Wait for the TX FIFO to drain (txa_cnt reaches >= 16 free slots).
-        poll_fn(|cx| {
-            WAKER.register(cx.waker());
-            if pac::AUDAC.fifo_status().read().txa_cnt() >= 16 {
-                return Poll::Ready(());
-            }
-            critical_section::with(|_| {
-                pac::AUDAC.fifo_ctrl().modify(|w| w.set_txa_int_en(true));
-            });
-            if pac::AUDAC.fifo_status().read().txa_cnt() >= 16 {
-                critical_section::with(|_| {
-                    pac::AUDAC.fifo_ctrl().modify(|w| w.set_txa_int_en(false));
-                });
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
+            },
+            |_| set_txa_irq(true),
+            || set_txa_irq(false),
+        )
         .await;
-
-        self.stop();
-        guard.defuse();
     }
 }
 
@@ -459,11 +411,9 @@ impl<'d, M: Mode> Audac<'d, M> {
             return;
         }
         self.flush_and_start();
-        for &s in samples {
-            while pac::AUDAC.fifo_status().read().txa_cnt() == 0 {
-                core::hint::spin_loop();
-            }
-            pac::AUDAC.fifo_data().write_value(u32::from(s as u16));
+        let mut samples = samples.iter();
+        while !push(&mut samples) {
+            core::hint::spin_loop();
         }
         while pac::AUDAC.fifo_status().read().txa_cnt() < 16 {
             core::hint::spin_loop();

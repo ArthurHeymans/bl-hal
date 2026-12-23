@@ -1,15 +1,16 @@
 //! I2C controller driver (blocking `embedded-hal` 1.0 and async `embedded-hal-async` 1.0)
 //! for BL616/BL618 I2C v2.
 
-use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 use embedded_hal::i2c::{
     ErrorKind, ErrorType, I2c as I2cTrait, NoAcknowledgeSource, Operation, SevenBitAddress,
 };
 
+use crate::fifo;
 use crate::gpio::{self, PadDirection, Pin, Pull};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
@@ -262,28 +263,48 @@ fn plan_transaction(operations: &[Operation<'_>]) -> Result<TransactionPlan, Err
     }
 }
 
-/// Ensures an abandoned async I2C future masks interrupts and recovers the bus.
-struct CancelGuard {
-    regs: pac::i2c::I2c,
-    active: bool,
+/// Mask interrupts and recover the bus after a failed or abandoned transaction.
+fn abort(regs: pac::i2c::I2c) {
+    mask_all_interrupts(regs);
+    stop_and_recover(regs);
 }
 
-impl CancelGuard {
-    fn new(regs: pac::i2c::I2c) -> Self {
-        Self { regs, active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if self.active {
-            mask_all_interrupts(self.regs);
-            stop_and_recover(self.regs);
+/// The bytes of every write, packed little-endian into FIFO words.
+fn tx_words(operations: &[Operation<'_>]) -> impl Iterator<Item = u32> {
+    let mut bytes = operations
+        .iter()
+        .filter_map(|op| match op {
+            Operation::Write(bytes) => Some(bytes.iter().copied()),
+            Operation::Read(_) => None,
+        })
+        .flatten();
+    core::iter::from_fn(move || {
+        let mut word = [bytes.next()?, 0, 0, 0];
+        for (slot, byte) in word[1..].iter_mut().zip(&mut bytes) {
+            *slot = byte;
         }
+        Some(u32::from_le_bytes(word))
+    })
+}
+
+/// Every read buffer as one run of slots.
+fn rx_slots<'a>(operations: &'a mut [Operation<'_>]) -> impl Iterator<Item = &'a mut u8> {
+    operations
+        .iter_mut()
+        .filter_map(|op| match op {
+            Operation::Read(slots) => Some(slots.iter_mut()),
+            Operation::Write(_) => None,
+        })
+        .flatten()
+}
+
+/// Fill up to four slots from one FIFO word.
+fn unpack<'a>(word: u32, first: &'a mut u8, rest: &mut impl Iterator<Item = &'a mut u8>) {
+    let [byte, more @ ..] = word.to_le_bytes();
+    *first = byte;
+    // Take the byte first: `zip` would otherwise consume a slot after the fourth byte.
+    for (byte, slot) in more.into_iter().zip(rest) {
+        *slot = byte;
     }
 }
 
@@ -385,36 +406,28 @@ impl<'d, T: Instance> I2c<'d, T, Async> {
         wake_rxf: bool,
         ready: impl Fn() -> bool,
     ) -> Result<(), Error> {
-        poll_fn(|cx| {
-            if let Err(e) = check_errors(regs) {
-                mask_all_interrupts(regs);
-                return Poll::Ready(Err(e));
-            }
-            if ready() {
-                mask_all_interrupts(regs);
-                return Poll::Ready(Ok(()));
-            }
-            state.waker.register(cx.waker());
-            critical_section::with(|_| {
-                regs.int_sts().modify(|w| {
-                    w.set_end_mask(false);
-                    w.set_nack_mask(false);
-                    w.set_arb_mask(false);
-                    w.set_fer_mask(false);
-                    w.set_txf_mask(!wake_txf);
-                    w.set_rxf_mask(!wake_rxf);
+        fifo::wait_irq(
+            &state.waker,
+            &mut (),
+            |()| match check_errors(regs) {
+                Err(e) => Poll::Ready(Err(e)),
+                Ok(()) if ready() => Poll::Ready(Ok(())),
+                Ok(()) => Poll::Pending,
+            },
+            |()| {
+                critical_section::with(|_| {
+                    regs.int_sts().modify(|w| {
+                        w.set_end_mask(false);
+                        w.set_nack_mask(false);
+                        w.set_arb_mask(false);
+                        w.set_fer_mask(false);
+                        w.set_txf_mask(!wake_txf);
+                        w.set_rxf_mask(!wake_rxf);
+                    });
                 });
-            });
-            if let Err(e) = check_errors(regs) {
-                mask_all_interrupts(regs);
-                return Poll::Ready(Err(e));
-            }
-            if ready() {
-                mask_all_interrupts(regs);
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Pending
-        })
+            },
+            || mask_all_interrupts(regs),
+        )
         .await
     }
 
@@ -450,30 +463,14 @@ impl<'d, T: Instance> I2c<'d, T, Async> {
         total_len: usize,
         operations: &[Operation<'_>],
     ) -> Result<(), Error> {
-        let mut guard = CancelGuard::new(regs);
+        let guard = OnDrop::new(|| abort(regs));
         prepare_packet(regs, addr, false, total_len, None);
         let mut started = false;
-        let mut word = 0u32;
-        let mut byte_in_word = 0usize;
-
-        for op in operations {
-            if let Operation::Write(bytes) = op {
-                for &b in *bytes {
-                    word |= u32::from(b) << (byte_in_word * 8);
-                    byte_in_word += 1;
-                    if byte_in_word == 4 {
-                        Self::push_tx_word_async(regs, state, word, &mut started).await?;
-                        word = 0;
-                        byte_in_word = 0;
-                    }
-                }
-            }
-        }
-        if byte_in_word > 0 {
+        for word in tx_words(operations) {
             Self::push_tx_word_async(regs, state, word, &mut started).await?;
         }
         Self::wait_end_async(regs, state).await?;
-        guard.disarm();
+        guard.defuse();
         Ok(())
     }
 
@@ -485,32 +482,20 @@ impl<'d, T: Instance> I2c<'d, T, Async> {
         sub_addr: Option<(u32, u8)>,
         operations: &mut [Operation<'_>],
     ) -> Result<(), Error> {
-        let mut guard = CancelGuard::new(regs);
+        let guard = OnDrop::new(|| abort(regs));
         prepare_packet(regs, addr, true, total_len, sub_addr);
         regs.config().modify(|w| w.set_m_en(true));
 
-        let mut word = 0u32;
-        let mut remaining_in_word = 0usize;
-
-        for op in operations {
-            if let Operation::Read(buf) = op {
-                for slot in buf.iter_mut() {
-                    if remaining_in_word == 0 {
-                        Self::wait_event(regs, state, false, true, || {
-                            regs.fifo_config_1().read().rx_fifo_cnt() > 0
-                        })
-                        .await?;
-                        word = regs.fifo_rdata().read();
-                        remaining_in_word = 4;
-                    }
-                    *slot = word as u8;
-                    word >>= 8;
-                    remaining_in_word -= 1;
-                }
-            }
+        let mut slots = rx_slots(operations);
+        while let Some(first) = slots.next() {
+            Self::wait_event(regs, state, false, true, || {
+                regs.fifo_config_1().read().rx_fifo_cnt() > 0
+            })
+            .await?;
+            unpack(regs.fifo_rdata().read(), first, &mut slots);
         }
         Self::wait_end_async(regs, state).await?;
-        guard.disarm();
+        guard.defuse();
         Ok(())
     }
 
@@ -704,30 +689,14 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
         total_len: usize,
         operations: &[Operation<'_>],
     ) -> Result<(), Error> {
-        let mut guard = CancelGuard::new(regs);
+        let guard = OnDrop::new(|| abort(regs));
         prepare_packet(regs, addr, false, total_len, None);
         let mut started = false;
-        let mut word = 0u32;
-        let mut byte_in_word = 0usize;
-
-        for op in operations {
-            if let Operation::Write(bytes) = op {
-                for &b in *bytes {
-                    word |= u32::from(b) << (byte_in_word * 8);
-                    byte_in_word += 1;
-                    if byte_in_word == 4 {
-                        Self::push_tx_word_blocking(regs, word, &mut started)?;
-                        word = 0;
-                        byte_in_word = 0;
-                    }
-                }
-            }
-        }
-        if byte_in_word > 0 {
+        for word in tx_words(operations) {
             Self::push_tx_word_blocking(regs, word, &mut started)?;
         }
         Self::wait_end_blocking(regs)?;
-        guard.disarm();
+        guard.defuse();
         Ok(())
     }
 
@@ -738,36 +707,24 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M> {
         sub_addr: Option<(u32, u8)>,
         operations: &mut [Operation<'_>],
     ) -> Result<(), Error> {
-        let mut guard = CancelGuard::new(regs);
+        let guard = OnDrop::new(|| abort(regs));
         prepare_packet(regs, addr, true, total_len, sub_addr);
         regs.config().modify(|w| w.set_m_en(true));
 
-        let mut word = 0u32;
-        let mut remaining_in_word = 0usize;
-
-        for op in operations {
-            if let Operation::Read(buf) = op {
-                for slot in buf.iter_mut() {
-                    if remaining_in_word == 0 {
-                        let deadline = Deadline::after_ms(100);
-                        while regs.fifo_config_1().read().rx_fifo_cnt() == 0 {
-                            check_errors(regs)?;
-                            if deadline.expired() {
-                                return Err(Error::Timeout);
-                            }
-                            core::hint::spin_loop();
-                        }
-                        word = regs.fifo_rdata().read();
-                        remaining_in_word = 4;
-                    }
-                    *slot = word as u8;
-                    word >>= 8;
-                    remaining_in_word -= 1;
+        let mut slots = rx_slots(operations);
+        while let Some(first) = slots.next() {
+            let deadline = Deadline::after_ms(100);
+            while regs.fifo_config_1().read().rx_fifo_cnt() == 0 {
+                check_errors(regs)?;
+                if deadline.expired() {
+                    return Err(Error::Timeout);
                 }
+                core::hint::spin_loop();
             }
+            unpack(regs.fifo_rdata().read(), first, &mut slots);
         }
         Self::wait_end_blocking(regs)?;
-        guard.disarm();
+        guard.defuse();
         Ok(())
     }
 
@@ -849,5 +806,35 @@ impl<T: Instance> embedded_hal_async::i2c::I2c<SevenBitAddress> for I2c<'_, T, A
         operations: &mut [Operation<'_>],
     ) -> Result<(), Self::Error> {
         I2c::transaction(self, address, operations).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Words cross buffer boundaries, and a short last word fills only the slots that remain.
+    #[test]
+    fn fifo_words_cross_operation_buffers() {
+        let writes = [
+            Operation::Write(&[1, 2, 3]),
+            Operation::Write(&[4, 5]),
+            Operation::Write(&[6]),
+        ];
+        let words: [u32; 2] = core::array::from_fn({
+            let mut words = tx_words(&writes);
+            move |_| words.next().unwrap()
+        });
+        assert_eq!(words, [0x0403_0201, 0x0000_0605]);
+
+        let (mut a, mut b) = ([0; 1], [0; 5]);
+        let mut reads = [Operation::Read(&mut a), Operation::Read(&mut b)];
+        let mut slots = rx_slots(&mut reads);
+        for word in words {
+            unpack(word, slots.next().unwrap(), &mut slots);
+        }
+        assert!(slots.next().is_none());
+        drop(slots);
+        assert_eq!((a, b), ([1], [2, 3, 4, 5, 6]));
     }
 }

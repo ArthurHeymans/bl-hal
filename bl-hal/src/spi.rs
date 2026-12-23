@@ -1,14 +1,15 @@
 //! SPI controller driver (blocking `embedded-hal` 1.0 and async `embedded-hal-async` 1.0)
 //! for BL616/BL618 SPI v2.
 
-use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 use embedded_hal::spi::{ErrorKind, ErrorType, Mode as SpiMode, Phase, Polarity, SpiBus};
 
 use crate::dma::{self, DmaChannel};
+use crate::fifo;
 use crate::gpio::{self, PadDirection, Pin, Pull};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
@@ -152,65 +153,112 @@ fn mask_all_interrupts(regs: pac::spi::Spi) {
     });
 }
 
-struct CancelGuard {
-    regs: pac::spi::Spi,
-    active: bool,
+fn clear_fifos(regs: pac::spi::Spi) {
+    regs.fifo_config_0().modify(|w| {
+        w.set_tx_fifo_clr(true);
+        w.set_rx_fifo_clr(true);
+    });
 }
 
-impl CancelGuard {
-    fn new(regs: pac::spi::Spi) -> Self {
-        Self { regs, active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if self.active {
-            mask_all_interrupts(self.regs);
-            self.regs.fifo_config_0().modify(|w| {
-                w.set_tx_fifo_clr(true);
-                w.set_rx_fifo_clr(true);
-            });
-            for _ in 0..10_000 {
-                if !self.regs.bus_busy().read().busy() {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-            self.regs.fifo_config_0().modify(|w| {
-                w.set_tx_fifo_clr(true);
-                w.set_rx_fifo_clr(true);
-            });
+/// Abandon a transfer: stop feeding the bus, let the current frame end, drop what is left.
+fn abort(regs: pac::spi::Spi) {
+    mask_all_interrupts(regs);
+    clear_fifos(regs);
+    for _ in 0..10_000 {
+        if !regs.bus_busy().read().busy() {
+            break;
         }
+        core::hint::spin_loop();
     }
+    clear_fifos(regs);
 }
 
-struct SpiDmaGuard {
-    regs: pac::spi::Spi,
-}
-
-impl Drop for SpiDmaGuard {
-    fn drop(&mut self) {
-        self.regs.fifo_config_0().modify(|w| {
+/// Connect both FIFOs to the DMA controller until the returned guard drops.
+fn dma_enabled(regs: pac::spi::Spi) -> OnDrop<impl FnOnce()> {
+    regs.fifo_config_0().modify(|w| {
+        w.set_tx_fifo_clr(true);
+        w.set_rx_fifo_clr(true);
+        w.set_dma_tx_en(true);
+        w.set_dma_rx_en(true);
+    });
+    OnDrop::new(move || {
+        regs.fifo_config_0().modify(|w| {
             w.set_dma_tx_en(false);
             w.set_dma_rx_en(false);
-            w.set_tx_fifo_clr(true);
-            w.set_rx_fifo_clr(true);
         });
-        for _ in 0..10_000 {
-            if !self.regs.bus_busy().read().busy() {
-                break;
-            }
-            core::hint::spin_loop();
+        abort(regs);
+    })
+}
+
+/// Progress of a full-duplex transfer that is paced by the FIFOs.
+struct Exchange {
+    len: usize,
+    sent: usize,
+    received: usize,
+}
+
+impl Exchange {
+    /// Queue TX bytes without outrunning the RX FIFO, then take what has arrived.
+    fn step(&mut self, regs: pac::spi::Spi, data: &mut impl Duplex) -> Poll<()> {
+        while self.sent < self.len
+            && self.sent - self.received < SPI_FIFO_DEPTH
+            && regs.fifo_config_1().read().tx_fifo_cnt() > 0
+        {
+            regs.fifo_wdata().write_value(u32::from(data.tx(self.sent)));
+            self.sent += 1;
         }
-        self.regs.fifo_config_0().modify(|w| {
-            w.set_tx_fifo_clr(true);
-            w.set_rx_fifo_clr(true);
-        });
+        while self.received < self.len && regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
+            data.rx(self.received, regs.fifo_rdata().read() as u8);
+            self.received += 1;
+        }
+        if self.received == self.len {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// The bytes of a transfer by position. Dummy bytes are `0xFF`.
+trait Duplex {
+    fn len(&self) -> usize;
+    fn tx(&self, index: usize) -> u8;
+    fn rx(&mut self, index: usize, byte: u8);
+}
+
+/// Separate buffers. Missing TX bytes are padded and RX bytes past the end are discarded, so an
+/// empty slice makes a transfer one-way.
+struct Separate<'a> {
+    read: &'a mut [u8],
+    write: &'a [u8],
+}
+
+impl Duplex for Separate<'_> {
+    fn len(&self) -> usize {
+        self.read.len().max(self.write.len())
+    }
+    fn tx(&self, index: usize) -> u8 {
+        self.write.get(index).copied().unwrap_or(0xFF)
+    }
+    fn rx(&mut self, index: usize, byte: u8) {
+        if let Some(slot) = self.read.get_mut(index) {
+            *slot = byte;
+        }
+    }
+}
+
+/// One buffer. A byte is always sent before the reply overwrites it.
+struct InPlace<'a>(&'a mut [u8]);
+
+impl Duplex for InPlace<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn tx(&self, index: usize) -> u8 {
+        self.0[index]
+    }
+    fn rx(&mut self, index: usize, byte: u8) {
+        self.0[index] = byte;
     }
 }
 
@@ -282,60 +330,28 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         self
     }
 
-    async fn run_transfer_async(
-        &mut self,
-        len: usize,
-        mut next_tx: impl FnMut(usize) -> u8,
-        mut on_rx: impl FnMut(usize, u8),
-    ) -> Result<(), Error> {
+    async fn exchange(&mut self, mut data: impl Duplex) -> Result<(), Error> {
+        let len = data.len();
         if len == 0 {
             return Ok(());
         }
         let regs = T::regs();
-        let state = T::state();
-        let mut guard = CancelGuard::new(regs);
-        let mut tx_sent = 0usize;
-        let mut rx_recv = 0usize;
-
-        while rx_recv < len {
-            // Fill TX FIFO without exceeding RX FIFO depth.
-            while tx_sent < len
-                && (tx_sent - rx_recv) < SPI_FIFO_DEPTH
-                && regs.fifo_config_1().read().tx_fifo_cnt() > 0
-            {
-                regs.fifo_wdata().write_value(u32::from(next_tx(tx_sent)));
-                tx_sent += 1;
-            }
-
-            // Drain any received bytes.
-            while rx_recv < len && regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                let byte = regs.fifo_rdata().read() as u8;
-                on_rx(rx_recv, byte);
-                rx_recv += 1;
-            }
-
-            if rx_recv < len {
-                poll_fn(|cx| {
-                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                        mask_all_interrupts(regs);
-                        return Poll::Ready(());
-                    }
-                    state.waker.register(cx.waker());
-                    critical_section::with(|_| {
-                        regs.int_sts().modify(|w| w.set_rxf_mask(false));
-                    });
-                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                        mask_all_interrupts(regs);
-                        return Poll::Ready(());
-                    }
-                    Poll::Pending
-                })
-                .await;
-            }
-        }
-
+        let guard = OnDrop::new(|| abort(regs));
+        let progress = Exchange {
+            len,
+            sent: 0,
+            received: 0,
+        };
+        fifo::wait_irq(
+            &T::state().waker,
+            &mut (progress, &mut data),
+            |(progress, data)| progress.step(regs, *data),
+            |_| critical_section::with(|_| regs.int_sts().modify(|w| w.set_rxf_mask(false))),
+            || mask_all_interrupts(regs),
+        )
+        .await;
         self.flush().await?;
-        guard.disarm();
+        guard.defuse();
         Ok(())
     }
 
@@ -346,23 +362,21 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         }
         if let Some((tx_dma, rx_dma)) = self.dma.as_mut() {
             let regs = T::regs();
-            regs.fifo_config_0().modify(|w| {
-                w.set_tx_fifo_clr(true);
-                w.set_rx_fifo_clr(true);
-                w.set_dma_tx_en(true);
-                w.set_dma_rx_en(true);
-            });
-            let _guard = SpiDmaGuard { regs };
+            let _dma = dma_enabled(regs);
             // Schedule matched STAGE_BYTES chunks (RX armed first) so TX never outruns RX staging.
             for chunk in words.chunks_mut(dma::STAGE_BYTES) {
                 let len = chunk.len();
                 let rx_fut = unsafe {
-                    rx_dma.read_from_periph(T::rx_dma_request(), regs.fifo_rdata().as_ptr(), chunk)
+                    rx_dma.read_from_periph(
+                        T::rx_dma_request(),
+                        regs.fifo_rdata().as_ptr() as u32,
+                        chunk,
+                    )
                 };
                 let tx_fut = unsafe {
                     tx_dma.write_repeat_to_periph(
                         T::tx_dma_request(),
-                        regs.fifo_wdata().as_ptr(),
+                        regs.fifo_wdata().as_ptr() as u32,
                         0xFFu8,
                         len,
                     )
@@ -371,8 +385,11 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
             }
             return Self::wait_bus_idle_async(regs).await;
         }
-        self.run_transfer_async(words.len(), |_| 0xFF, |i, b| words[i] = b)
-            .await
+        self.exchange(Separate {
+            read: words,
+            write: &[],
+        })
+        .await
     }
 
     /// Async SPI write (discards received bytes; uses attached DMA channels if present).
@@ -382,30 +399,31 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
         }
         if let Some((tx_dma, rx_dma)) = self.dma.as_mut() {
             let regs = T::regs();
-            regs.fifo_config_0().modify(|w| {
-                w.set_tx_fifo_clr(true);
-                w.set_rx_fifo_clr(true);
-                w.set_dma_tx_en(true);
-                w.set_dma_rx_en(true);
-            });
-            let _guard = SpiDmaGuard { regs };
+            let _dma = dma_enabled(regs);
             for chunk in words.chunks(dma::STAGE_BYTES) {
                 let rx_fut = unsafe {
                     rx_dma.read_discard_from_periph::<u8>(
                         T::rx_dma_request(),
-                        regs.fifo_rdata().as_ptr(),
+                        regs.fifo_rdata().as_ptr() as u32,
                         chunk.len(),
                     )
                 };
                 let tx_fut = unsafe {
-                    tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), chunk)
+                    tx_dma.write_to_periph(
+                        T::tx_dma_request(),
+                        regs.fifo_wdata().as_ptr() as u32,
+                        chunk,
+                    )
                 };
                 try_join_dma(rx_fut, tx_fut).await?;
             }
             return Self::wait_bus_idle_async(regs).await;
         }
-        self.run_transfer_async(words.len(), |i| words[i], |_, _| {})
-            .await
+        self.exchange(Separate {
+            read: &mut [],
+            write: words,
+        })
+        .await
     }
 
     /// Async full-duplex SPI transfer (uses attached DMA channels for equal-length slices).
@@ -417,13 +435,7 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
             && let Some((tx_dma, rx_dma)) = self.dma.as_mut()
         {
             let regs = T::regs();
-            regs.fifo_config_0().modify(|w| {
-                w.set_tx_fifo_clr(true);
-                w.set_rx_fifo_clr(true);
-                w.set_dma_tx_en(true);
-                w.set_dma_rx_en(true);
-            });
-            let _guard = SpiDmaGuard { regs };
+            let _dma = dma_enabled(regs);
             for (r_chunk, w_chunk) in read
                 .chunks_mut(dma::STAGE_BYTES)
                 .zip(write.chunks(dma::STAGE_BYTES))
@@ -431,78 +443,27 @@ impl<'d, T: Instance> Spi<'d, T, Async> {
                 let rx_fut = unsafe {
                     rx_dma.read_from_periph(
                         T::rx_dma_request(),
-                        regs.fifo_rdata().as_ptr(),
+                        regs.fifo_rdata().as_ptr() as u32,
                         r_chunk,
                     )
                 };
                 let tx_fut = unsafe {
-                    tx_dma.write_to_periph(T::tx_dma_request(), regs.fifo_wdata().as_ptr(), w_chunk)
+                    tx_dma.write_to_periph(
+                        T::tx_dma_request(),
+                        regs.fifo_wdata().as_ptr() as u32,
+                        w_chunk,
+                    )
                 };
                 try_join_dma(rx_fut, tx_fut).await?;
             }
             return Self::wait_bus_idle_async(regs).await;
         }
-        let len = read.len().max(write.len());
-        self.run_transfer_async(
-            len,
-            |i| write.get(i).copied().unwrap_or(0xFF),
-            |i, b| {
-                if let Some(slot) = read.get_mut(i) {
-                    *slot = b;
-                }
-            },
-        )
-        .await
+        self.exchange(Separate { read, write }).await
     }
 
     /// Async in-place full-duplex SPI transfer.
     pub async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Error> {
-        // Keep TX/RX in lockstep per chunk <= FIFO depth so we never overwrite unread TX bytes.
-        let len = words.len();
-        if len == 0 {
-            return Ok(());
-        }
-        let regs = T::regs();
-        let state = T::state();
-        let mut guard = CancelGuard::new(regs);
-        let mut tx_sent = 0usize;
-        let mut rx_recv = 0usize;
-
-        while rx_recv < len {
-            while tx_sent < len
-                && (tx_sent - rx_recv) < SPI_FIFO_DEPTH
-                && regs.fifo_config_1().read().tx_fifo_cnt() > 0
-            {
-                regs.fifo_wdata().write_value(u32::from(words[tx_sent]));
-                tx_sent += 1;
-            }
-            while rx_recv < len && regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                words[rx_recv] = regs.fifo_rdata().read() as u8;
-                rx_recv += 1;
-            }
-            if rx_recv < len {
-                poll_fn(|cx| {
-                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                        mask_all_interrupts(regs);
-                        return Poll::Ready(());
-                    }
-                    state.waker.register(cx.waker());
-                    critical_section::with(|_| {
-                        regs.int_sts().modify(|w| w.set_rxf_mask(false));
-                    });
-                    if regs.fifo_config_1().read().rx_fifo_cnt() > 0 {
-                        mask_all_interrupts(regs);
-                        return Poll::Ready(());
-                    }
-                    Poll::Pending
-                })
-                .await;
-            }
-        }
-
-        self.flush().await?;
-        guard.disarm();
-        Ok(())
+        self.exchange(InPlace(words)).await
     }
 
     /// Wait until the SPI TX FIFO has drained and the bus is idle.
@@ -611,55 +572,41 @@ impl<'d, T: Instance, M: Mode> Spi<'d, T, M> {
         Ok(regs.fifo_rdata().read() as u8)
     }
 
-    fn run_transfer_blocking(
-        &mut self,
-        len: usize,
-        mut step: impl FnMut(&mut Self, usize) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        if len == 0 {
-            return Ok(());
+    fn blocking_exchange(&mut self, mut data: impl Duplex) -> Result<(), Error> {
+        for index in 0..data.len() {
+            let reply = self.exchange_byte(data.tx(index))?;
+            data.rx(index, reply);
         }
-        for i in 0..len {
-            step(self, i)?;
+        if data.len() == 0 {
+            return Ok(());
         }
         self.blocking_flush()
     }
 
     /// Blocking SPI read.
     pub fn blocking_read(&mut self, words: &mut [u8]) -> Result<(), Error> {
-        self.run_transfer_blocking(words.len(), |spi, i| {
-            words[i] = spi.exchange_byte(0xFF)?;
-            Ok(())
+        self.blocking_exchange(Separate {
+            read: words,
+            write: &[],
         })
     }
 
     /// Blocking SPI write.
     pub fn blocking_write(&mut self, words: &[u8]) -> Result<(), Error> {
-        self.run_transfer_blocking(words.len(), |spi, i| {
-            let _ = spi.exchange_byte(words[i])?;
-            Ok(())
+        self.blocking_exchange(Separate {
+            read: &mut [],
+            write: words,
         })
     }
 
     /// Blocking full-duplex SPI transfer.
     pub fn blocking_transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Error> {
-        let len = read.len().max(write.len());
-        self.run_transfer_blocking(len, |spi, i| {
-            let tx = write.get(i).copied().unwrap_or(0xFF);
-            let rx = spi.exchange_byte(tx)?;
-            if let Some(slot) = read.get_mut(i) {
-                *slot = rx;
-            }
-            Ok(())
-        })
+        self.blocking_exchange(Separate { read, write })
     }
 
     /// Blocking in-place full-duplex SPI transfer.
     pub fn blocking_transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Error> {
-        self.run_transfer_blocking(words.len(), |spi, i| {
-            words[i] = spi.exchange_byte(words[i])?;
-            Ok(())
-        })
+        self.blocking_exchange(InPlace(words))
     }
 
     /// Blocking wait until the SPI TX FIFO has drained and the bus is idle.

@@ -8,6 +8,7 @@ use core::task::Poll;
 
 use critical_section::Mutex;
 
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::{
     Direction, EndpointAddress, EndpointAllocError, EndpointError, EndpointInfo, EndpointType,
@@ -552,31 +553,12 @@ impl<D> embassy_usb_driver::Endpoint for Endpoint<'_, D> {
     }
 }
 
-struct FifoVdmaGuard {
-    fifo: usize,
-    armed: bool,
-}
-
-impl FifoVdmaGuard {
-    fn new(fifo: usize) -> Self {
-        Self { fifo, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for FifoVdmaGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let bit = 1u32 << self.fifo;
-            critical_section::with(|_| {
-                vdma_stop_fifo(self.fifo);
-                EP_DONE.fetch_and(!bit, Ordering::AcqRel);
-            });
-        }
-    }
+/// Stop an abandoned endpoint transfer.
+fn abort_fifo(fifo: usize) {
+    critical_section::with(|_| {
+        vdma_stop_fifo(fifo);
+        EP_DONE.fetch_and(!(1 << fifo), Ordering::AcqRel);
+    });
 }
 
 impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
@@ -594,7 +576,7 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
         EP_XFER_LEN[fifo].store(mps as u32, Ordering::Release);
         let dma_ptr = EP_BUFS[fifo].addr();
-        let mut guard = FifoVdmaGuard::new(fifo);
+        let guard = OnDrop::new(|| abort_fifo(fifo));
         vdma_start_fifo(fifo, dma_ptr, mps as u32, false);
 
         let res = poll_fn(|cx| {
@@ -612,7 +594,7 @@ impl embassy_usb_driver::EndpointOut for Endpoint<'_, Out> {
         })
         .await;
         if res.is_ok() {
-            guard.disarm();
+            guard.defuse();
         }
         res
     }
@@ -630,7 +612,7 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
         }
 
         EP_DONE.fetch_and(!bit, Ordering::AcqRel);
-        let mut guard = FifoVdmaGuard::new(fifo);
+        let guard = OnDrop::new(|| abort_fifo(fifo));
         if buf.is_empty() {
             pac::USB.dev_inmps(fifo).modify(|w| w.set_tx0byte(true));
         } else {
@@ -652,7 +634,7 @@ impl embassy_usb_driver::EndpointIn for Endpoint<'_, In> {
         })
         .await;
         if res.is_ok() {
-            guard.disarm();
+            guard.defuse();
         }
         res
     }
@@ -664,38 +646,20 @@ pub struct ControlPipe<'d> {
     _lifetime: PhantomData<&'d ()>,
 }
 
-struct CxfVdmaGuard {
-    armed: bool,
-}
-
-impl CxfVdmaGuard {
-    fn new() -> Self {
-        Self { armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CxfVdmaGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            critical_section::with(|cs| {
-                let cell = EP0_STATE.borrow(cs);
-                // Only stop the CXF engine if this data transfer still owns it.
-                if matches!(
-                    cell.get(),
-                    Ep0State::DataActive { .. } | Ep0State::DataDone { .. }
-                ) {
-                    let usb = pac::USB;
-                    usb.vdma_cxfps1().modify(|w| w.set_start(false));
-                    usb.dev_isg3().write_value(VDMA_CMPLT_CXF);
-                    cell.set(Ep0State::Idle);
-                }
-            });
+/// Stop an abandoned EP0 data stage, unless a new SETUP or a reset already took the engine.
+fn abort_cxf() {
+    critical_section::with(|cs| {
+        let cell = EP0_STATE.borrow(cs);
+        if matches!(
+            cell.get(),
+            Ep0State::DataActive { .. } | Ep0State::DataDone { .. }
+        ) {
+            let usb = pac::USB;
+            usb.vdma_cxfps1().modify(|w| w.set_start(false));
+            usb.dev_isg3().write_value(VDMA_CMPLT_CXF);
+            cell.set(Ep0State::Idle);
         }
-    }
+    });
 }
 
 impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
@@ -754,7 +718,7 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
         if !started {
             return Err(EndpointError::Disabled);
         }
-        let mut guard = CxfVdmaGuard::new();
+        let guard = OnDrop::new(abort_cxf);
 
         let res = poll_fn(|cx| {
             EP0_WAKER.register(cx.waker());
@@ -775,7 +739,7 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
         })
         .await;
         if res.is_ok() {
-            guard.disarm();
+            guard.defuse();
         }
         res
     }
@@ -802,7 +766,7 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
             if !started {
                 return Err(EndpointError::Disabled);
             }
-            let mut guard = CxfVdmaGuard::new();
+            let guard = OnDrop::new(abort_cxf);
 
             let res = poll_fn(|cx| {
                 EP0_WAKER.register(cx.waker());
@@ -820,7 +784,7 @@ impl embassy_usb_driver::ControlPipe for ControlPipe<'_> {
             })
             .await;
             if res.is_ok() {
-                guard.disarm();
+                guard.defuse();
             }
             res?;
         }

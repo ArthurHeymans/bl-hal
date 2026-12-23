@@ -19,6 +19,7 @@ use core::marker::PhantomData;
 use core::task::Poll;
 
 use embassy_hal_internal::Peri;
+use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt, SDH as SdhIrq};
@@ -349,33 +350,12 @@ fn abort_multi_block_transfer() {
     reset_cmd_dat_lines();
 }
 
-struct TransferDropGuard {
-    active: bool,
-    multi_block: bool,
-}
-
-impl TransferDropGuard {
-    fn new(multi_block: bool) -> Self {
-        Self {
-            active: true,
-            multi_block,
-        }
-    }
-
-    fn defuse(mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for TransferDropGuard {
-    fn drop(&mut self) {
-        if self.active {
-            if self.multi_block {
-                abort_multi_block_transfer();
-            } else {
-                reset_cmd_dat_lines();
-            }
-        }
+/// Return the controller, and for a multi-block transfer the card, to idle.
+fn abort_transfer(multi_block: bool) {
+    if multi_block {
+        abort_multi_block_transfer();
+    } else {
+        reset_cmd_dat_lines();
     }
 }
 
@@ -633,16 +613,13 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
     }
 
     async fn send_cmd(&mut self, cmd_idx: u8, arg: u32, resp: RespType) -> Result<[u32; 4], Error> {
-        let guard = TransferDropGuard::new(false);
+        let guard = OnDrop::new(move || abort_transfer(false));
         self.issue_command(cmd_idx, arg, resp, None)?;
 
         let wait_mask = (1 << 0) | cmd_err_mask() | data_err_mask();
         let st = self.wait_status(wait_mask).await;
         if (st & (cmd_err_mask() | data_err_mask())) != 0 {
-            let err = classify_error(st);
-            reset_cmd_dat_lines();
-            guard.defuse();
-            return Err(err);
+            return Err(classify_error(st));
         }
         pac::SDH.int_status().write_value(IntStatus(1 << 0));
 
@@ -650,10 +627,7 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
             let xfer_mask = (1 << 1) | data_err_mask();
             let st2 = self.wait_status(xfer_mask).await;
             if (st2 & data_err_mask()) != 0 {
-                let err = classify_error(st2);
-                reset_cmd_dat_lines();
-                guard.defuse();
-                return Err(err);
+                return Err(classify_error(st2));
             }
             pac::SDH.int_status().write_value(IntStatus(1 << 1));
         }
@@ -786,16 +760,6 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         })
     }
 
-    fn finish_error(&self, multi_block: bool, guard: TransferDropGuard, err: Error) -> Error {
-        if multi_block {
-            abort_multi_block_transfer();
-        } else {
-            reset_cmd_dat_lines();
-        }
-        guard.defuse();
-        err
-    }
-
     /// Asynchronously read one 512-byte sector at `lba`.
     pub async fn read_block(
         &mut self,
@@ -820,26 +784,26 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         let cmd = if multi { 18 } else { 17 };
 
         self.issue_command(cmd, addr, RespType::R1, Some((true, count)))?;
-        let guard = TransferDropGuard::new(multi);
+        let guard = OnDrop::new(move || abort_transfer(multi));
 
         // Wait command complete.
         let st = self
             .wait_status((1 << 0) | cmd_err_mask() | data_err_mask())
             .await;
         if (st & (cmd_err_mask() | data_err_mask())) != 0 {
-            return Err(self.finish_error(multi, guard, classify_error(st)));
+            return Err(classify_error(st));
         }
         let r1 = pac::SDH.resp(0).read();
         pac::SDH.int_status().write_value(IntStatus(1 << 0));
         if (r1 & R1_ERR_MASK) != 0 {
-            return Err(self.finish_error(multi, guard, Error::CardStatus(r1)));
+            return Err(Error::CardStatus(r1));
         }
 
         // Drain each 512-byte block via PIO `data_port` on `rx_rdy`.
         for blk in blocks.iter_mut() {
             let st = self.wait_status((1 << 5) | data_err_mask()).await;
             if (st & data_err_mask()) != 0 {
-                return Err(self.finish_error(multi, guard, classify_error(st)));
+                return Err(classify_error(st));
             }
             pac::SDH.int_status().write_value(IntStatus(1 << 5));
             for chunk in blk.as_chunks_mut::<4>().0 {
@@ -851,11 +815,11 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         // Wait transfer complete.
         let st = self.wait_status((1 << 1) | data_err_mask()).await;
         if (st & data_err_mask()) != 0 {
-            return Err(self.finish_error(multi, guard, classify_error(st)));
+            return Err(classify_error(st));
         }
         pac::SDH.int_status().write_value(IntStatus(1 << 1));
         if multi && (pac::SDH.host_ctrl2().read() & 0xFFFF) != 0 {
-            return Err(self.finish_error(true, guard, Error::CmdError));
+            return Err(Error::CmdError);
         }
         guard.defuse();
         Ok(())
@@ -888,33 +852,33 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         let cmd = if multi { 25 } else { 24 };
 
         self.issue_command(cmd, addr, RespType::R1, Some((false, count)))?;
-        let guard = TransferDropGuard::new(multi);
+        let guard = OnDrop::new(move || abort_transfer(multi));
 
         // Wait command complete.
         let st = self
             .wait_status((1 << 0) | cmd_err_mask() | data_err_mask())
             .await;
         if (st & (cmd_err_mask() | data_err_mask())) != 0 {
-            return Err(self.finish_error(multi, guard, classify_error(st)));
+            return Err(classify_error(st));
         }
         let r1 = pac::SDH.resp(0).read();
         pac::SDH.int_status().write_value(IntStatus(1 << 0));
         if (r1 & R1_ERR_MASK) != 0 {
-            return Err(self.finish_error(multi, guard, Error::CardStatus(r1)));
+            return Err(Error::CardStatus(r1));
         }
 
         // Push each 512-byte block via PIO `data_port`, pacing on `present_state.buf_wr_en()`.
         for blk in blocks.iter() {
             let st = self.wait_status((1 << 4) | data_err_mask()).await;
             if (st & data_err_mask()) != 0 {
-                return Err(self.finish_error(multi, guard, classify_error(st)));
+                return Err(classify_error(st));
             }
             pac::SDH.int_status().write_value(IntStatus(1 << 4));
             for chunk in blk.as_chunks::<4>().0 {
                 while !pac::SDH.present_state().read().buf_wr_en() {
                     let st = pac::SDH.int_status().read().0;
                     if (st & data_err_mask()) != 0 {
-                        return Err(self.finish_error(multi, guard, classify_error(st)));
+                        return Err(classify_error(st));
                     }
                     core::hint::spin_loop();
                 }
@@ -926,11 +890,11 @@ impl<'d, W: BusWidth> Sdh<'d, W> {
         // Wait transfer complete.
         let st = self.wait_status((1 << 1) | data_err_mask()).await;
         if (st & data_err_mask()) != 0 {
-            return Err(self.finish_error(multi, guard, classify_error(st)));
+            return Err(classify_error(st));
         }
         pac::SDH.int_status().write_value(IntStatus(1 << 1));
         if multi && (pac::SDH.host_ctrl2().read() & 0xFFFF) != 0 {
-            return Err(self.finish_error(true, guard, Error::CmdError));
+            return Err(Error::CmdError);
         }
         guard.defuse();
 
